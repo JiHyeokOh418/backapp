@@ -8,6 +8,7 @@ from app.infrastructure.redis import start_redis_client
 from app.infrastructure.s3 import start_s3_client
 from app.ml.emotion_analysis import EmotionAnalyzer
 import app.models
+from app.api import doctor_schedule_api
 from app.api import default_api, auth_api, user_api, memo_api, doctor_verification_api, doctor_api, mypage_api, mood_record_api, reflection_api, diary_api, calendar_api, care_task_api, point_api, llm_api, care_request_api, sleep_record_api, myroom_api, consent_api, admin_api, hospital_owner_api
 from app.dependencie.consent_dependency import require_signup_consents
 from app.service.schedule_reminder_service import run_schedule_reminder_loop
@@ -81,6 +82,7 @@ app.include_router(auth_api.router, prefix="/auth", tags=["auth"])
 app.include_router(user_api.router, prefix="/users", tags=["users"])
 app.include_router(consent_api.router, prefix="/consents", tags=["consents"])
 app.include_router(doctor_api.router, prefix="/doctor", tags=["doctor"], dependencies=SIGNUP_CONSENTS)
+app.include_router(doctor_schedule_api.router, prefix="/doctor", tags=["doctor-schedule"], dependencies=SIGNUP_CONSENTS)
 app.include_router(calendar_api.router, prefix="/calendar", tags=["calendar"], dependencies=SIGNUP_CONSENTS)
 app.include_router(memo_api.router, prefix="/doctor", tags=["memo"], dependencies=SIGNUP_CONSENTS)
 app.include_router(mypage_api.router, prefix="/mypage", tags=["mypage"], dependencies=SIGNUP_CONSENTS)
