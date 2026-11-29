@@ -18,15 +18,21 @@ from app.models.care_relation_model import CareRelation
 from app.models.emotion_analysis_model import EmotionAnalysis
 from app.models.risk_event_model import RiskEvent
 from app.models.guard_check_model import GuardCheck
+from app.models.user_model import User
 from app.enums.risk_event_enum import RiskEventOrigin
 from app.enums.guard_check_enum import GuardCheckGate
 from app.enums.chat_session_enum import ChatSessionStatus
 from app.enums.message_enum import MessageRole
 from app.enums.common_enum import ChecklistStatus
 from app.enums.session_checklist_enum import SessionChecklistSkipReason
-from sqlalchemy import select, update, func, exists
+from app.enums.user_enum import UserRole
+from sqlalchemy import select, update, insert, func, exists
 
 KST = timezone(timedelta(hours=9)) # UTC+9
+
+# 일일 세션 스케줄러 중복 실행 방지용 advisory lock 번호
+# (일정 알림 20261125, 진료 요청 20261126·20261127과 겹치지 않게)
+DAILY_SESSION_LOCK_KEY = 20261129
 
 
 # AI 상담(세션, 메시지, 체크리스트, LLM 호출) DB 접근
@@ -196,6 +202,106 @@ class LlmRepository:
 
         result = await self.db.execute(query)
         return result.rowcount or 0
+
+
+    # 일일 세션 자동 생성 (스케줄러용)
+    # 5-2. 이번 실행을 맡을 수 있는지 (다른 워커가 실행 중이면 False)
+    # - 트랜잭션 단위 잠금이라 commit / rollback 때 자동으로 풀린다.
+    # - 조회·생성·commit까지 같은 세션에서 이어서 해야 잠금이 유지된다.
+    async def try_acquire_daily_session_lock(self) -> bool:
+        result = await self.db.execute(
+            select(func.pg_try_advisory_xact_lock(DAILY_SESSION_LOCK_KEY))
+        )
+        return bool(result.scalar())
+
+
+    # 5-3. 기간(start ~ end)에 세션이 없는 환자 id 목록
+    # - 대상: role=patient, 탈퇴하지 않은 회원
+    # - 겹침 조건은 exists_overlapping_session과 같다. (취소된 세션 제외)
+    #   이미 만든 오늘 세션뿐 아니라 의사가 등록한 세션과 겹치는 환자도 빠진다. (중복 생성 방지)
+    async def find_patient_ids_without_session(self, start: datetime, end: datetime) -> list[int]:
+        has_session = exists().where(
+            ChatSession.user_id == User.id,
+            ChatSession.status != ChatSessionStatus.CANCELLED,
+            ChatSession.scheduled_at < end,
+            ChatSession.expires_at > start
+        )
+        query = (
+            select(User.id)
+            .where(
+                User.role == UserRole.PATIENT,
+                User.deleted_at.is_(None),
+                ~has_session
+            )
+            .order_by(User.id.asc())
+        )
+        result = await self.db.execute(query)
+        return list(result.scalars().all())
+
+
+    # 5-4. 주어진 체크리스트 항목이 붙은 세션 중 가장 늦은 예정 시각 (없으면 None)
+    # - PHQ-9 주기 판정용: 마지막으로 PHQ-9 세션을 등록한 날을 찾는다.
+    async def find_latest_scheduled_at_with_items(self, item_ids: list[int]) -> datetime | None:
+        if not item_ids:
+            return None
+
+        has_item = exists().where(
+            SessionChecklist.session_id == ChatSession.id,
+            SessionChecklist.item_id.in_(item_ids)
+        )
+        query = select(func.max(ChatSession.scheduled_at)).where(has_item)
+        result = await self.db.execute(query)
+        return result.scalar()
+
+
+    # 5-5. 환자별 가장 최근 세션 요약의 session_id -> {user_id: session_id}
+    # - find_latest_session_summary(20번)를 여러 환자에게 한 번에 하는 버전 (직전 세션 prev_session_id용)
+    # - 요약이 없는 환자는 결과에 없다.
+    async def find_latest_summary_session_ids(self, user_ids: list[int]) -> dict[int, int]:
+        if not user_ids:
+            return {}
+
+        query = (
+            select(ChatSession.user_id, SessionSummary.session_id)
+            .join(ChatSession, SessionSummary.session_id == ChatSession.id)
+            .where(ChatSession.user_id.in_(user_ids))
+            .order_by(ChatSession.user_id, SessionSummary.created_at.desc(), SessionSummary.id.desc())
+            .distinct(ChatSession.user_id) # PostgreSQL DISTINCT ON: 환자별 첫 행(가장 최근)만
+        )
+        result = await self.db.execute(query)
+        return {user_id: session_id for user_id, session_id in result.all()}
+
+
+    # 5-6. 여러 세션의 체크리스트를 한 번에 생성 (생성한 행 수 반환)
+    # - rows = [{"session_id": 1, "item_id": 3, "required": True, "sort_order": 1}, ...]
+    # - create_session_checklist(14번)의 여러 세션 버전. status=pending, ask_count=0으로 시작
+    async def bulk_create_session_checklist(self, rows: list[dict]) -> int:
+        if not rows:
+            return 0
+
+        await self.db.execute(
+            insert(SessionChecklist),
+            [{**row, "status": ChecklistStatus.PENDING, "ask_count": 0} for row in rows]
+        )
+        return len(rows)
+
+
+    # 5-7. 방치된 진행 중 세션 (status=ACTIVE이고 expires_at <= deadline)
+    # - 이탈 통지가 오지 않아(앱 강제 종료, 네트워크 끊김) ACTIVE로 남은 세션을 정리할 때 쓴다.
+    # - 행을 잠근다. 지금 메시지를 처리 중이라 잠겨 있는 세션은 기다리지 않고 건너뛴다. (다음 실행에서 다시 본다)
+    async def find_stale_active_sessions(self, deadline: datetime) -> list[ChatSession]:
+        query = (
+            select(ChatSession)
+            .where(
+                ChatSession.status == ChatSessionStatus.ACTIVE,
+                ChatSession.expires_at.is_not(None),
+                ChatSession.expires_at <= deadline
+            )
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+        result = await self.db.execute(query)
+        return list(result.scalars().all())
 
 
     # 메시지
