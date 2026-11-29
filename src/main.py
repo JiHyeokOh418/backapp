@@ -8,7 +8,7 @@ from app.infrastructure.redis import start_redis_client
 from app.infrastructure.s3 import start_s3_client
 from app.ml.emotion_analysis import EmotionAnalyzer
 import app.models
-from app.api import default_api, auth_api, user_api, memo_api, doctor_verification_api, doctor_api, mypage_api, mood_record_api, reflection_api, diary_api, calendar_api, care_task_api, point_api, llm_api, care_request_api, sleep_record_api
+from app.api import default_api, auth_api, user_api, memo_api, doctor_verification_api, doctor_api, mypage_api, mood_record_api, reflection_api, diary_api, calendar_api, care_task_api, point_api, llm_api, care_request_api, sleep_record_api, myroom_api
 from app.service.schedule_reminder_service import run_schedule_reminder_loop
 from app.service.care_request_service import run_care_request_expire_loop
 
@@ -87,3 +87,4 @@ app.include_router(llm_api.doctor_router, prefix="/doctor", tags=["doctor-chat"]
 app.include_router(point_api.router, prefix="/points", tags=["points"])
 app.include_router(care_request_api.router, prefix="/care-requests", tags=["care-requests"])
 app.include_router(care_request_api.doctor_router, prefix="/doctor", tags=["doctor-care-requests"])
+app.include_router(myroom_api.router, prefix="/myroom", tags=["myroom"])

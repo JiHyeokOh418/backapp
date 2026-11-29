@@ -1,0 +1,194 @@
+from datetime import datetime
+from pydantic import Field
+from app.schema.common_schema import BaseDTO
+from app.enums.item_enum import ItemCategory, ItemOwnershipType
+from app.enums.common_enum import Season
+from app.enums.expression_enum import ExpressionCategory
+
+# 마이룸(캐릭터·가구 배치·아이템 가방·상점·도감) 요청/응답 DTO
+# 규칙: BaseDTO 상속, XxxCreateDTO / XxxUpdateDTO / XxxResponseDTO 이름 사용
+# 좌표·크기는 모두 바닥 영역 기준 비율(0.0~1.0), (x, y)는 바닥 상자의 좌측 상단
+
+
+# ===== 요청 =====
+
+# 가구 배치 (추가 또는 좌표 변경)
+class PlacementUpdateDTO(BaseDTO):
+    item_id: int
+    x: float = Field(ge=0, le=1)
+    y: float = Field(ge=0, le=1)
+
+# 캐릭터 위치 변경
+class CharacterPositionUpdateDTO(BaseDTO):
+    x: float = Field(ge=0, le=1)
+    y: float = Field(ge=0, le=1)
+
+# 아이템 구매 (UNIQUE 아이템은 1개만)
+class PurchaseCreateDTO(BaseDTO):
+    item_id: int
+    quantity: int = Field(default=1, ge=1, le=99)
+
+# 아이템 사용 (간식 = 먹이기, 돌봄 = 씻기기)
+class ItemUseCreateDTO(BaseDTO):
+    item_id: int
+
+
+# ===== 캐릭터·마이룸 =====
+
+class PositionResponseDTO(BaseDTO):
+    x: float
+    y: float
+
+class FlowerSummaryResponseDTO(BaseDTO):
+    flower_id: int
+    name: str
+    image_url: str | None = None
+
+class ExpressionSummaryResponseDTO(BaseDTO):
+    expression_id: int
+    name: str
+    image_url: str | None = None
+
+# 캐릭터 상태
+class CharacterResponseDTO(BaseDTO):
+    character_id: int
+    name: str | None = None
+    level: int                  # 1 새싹 2 생장 3 꽃봉오리 4 만개
+    exp: int                    # 이번 꽃에서 모은 경험치
+    next_level_exp: int         # 다음 단계까지 필요한 누적 경험치 (4단계면 다시 1단계로 돌아가는 값)
+    hunger: int                 # 0~100
+    dirtiness: int              # 0~100
+    current_flower: FlowerSummaryResponseDTO | None = None
+    mood: ExpressionSummaryResponseDTO | None = None
+    position: PositionResponseDTO | None = None   # 아직 놓지 않았으면 None
+    footprint_w: float          # 캐릭터 바닥 상자 크기
+    footprint_h: float
+
+# 배치된 가구 1개
+class PlacementResponseDTO(BaseDTO):
+    item_id: int
+    name: str
+    image_url: str | None = None
+    x: float
+    y: float
+    footprint_w: float
+    footprint_h: float
+
+class PlacementListResponseDTO(BaseDTO):
+    placements: list[PlacementResponseDTO]
+
+
+# ===== 아이템·상점 =====
+
+# 가방 아이템 1개
+class BagItemResponseDTO(BaseDTO):
+    item_id: int
+    name: str
+    category: ItemCategory
+    image_url: str | None = None
+    description: str | None = None
+    quantity: int
+    footprint_w: float | None = None
+    footprint_h: float | None = None
+    placed: bool                # 가구가 마이룸에 놓여 있으면 True
+
+class BagResponseDTO(BaseDTO):
+    items: list[BagItemResponseDTO]
+
+# 상점 아이템 1개
+class ShopItemResponseDTO(BaseDTO):
+    item_id: int
+    name: str
+    category: ItemCategory
+    ownership_type: ItemOwnershipType
+    price: int
+    image_url: str | None = None
+    description: str | None = None
+    season: Season | None = None
+    unlock_level: int | None = None
+    footprint_w: float | None = None
+    footprint_h: float | None = None
+    locked: bool                # 계정 레벨이 모자라면 True
+    owned: bool                 # 이미 가진 UNIQUE 아이템이면 True (다시 살 수 없음)
+
+class ShopResponseDTO(BaseDTO):
+    season: Season              # 지금 계절
+    account_level: int
+    point_balance: int
+    items: list[ShopItemResponseDTO]
+
+# 구매 결과
+class PurchaseResponseDTO(BaseDTO):
+    item_id: int
+    quantity: int               # 구매 후 가방에 있는 개수
+    spent_point: int
+    point_balance: int
+
+
+# ===== 상호작용 =====
+
+# 상호작용 결과 (먹이기·씻기기·놀아주기)
+class InteractionResponseDTO(BaseDTO):
+    action_type: str            # snack / wash / play
+    exp_gained: int
+    hunger: int
+    dirtiness: int
+    account_level: int
+    account_exp: int
+    account_level_up: bool      # 이번에 계정 레벨이 올랐으면 True
+    character_level: int
+    character_exp: int
+    growth: str                 # none / grew(단계 상승) / bloomed(만개) / replanted(다시 1단계, 새 꽃)
+    bloomed_flower_id: int | None = None   # 이번에 만개한 꽃
+    new_flower_registered: bool = False    # 꽃 도감에 처음 등록됐으면 True
+    current_flower: FlowerSummaryResponseDTO | None = None
+    remaining_quantity: int | None = None  # 아이템을 썼으면 남은 개수
+    play_count_today: int | None = None    # 놀아주기면 오늘 횟수
+
+
+# ===== 도감 =====
+
+# 간식 도감 1개 (한 번이라도 얻은 간식, 다 써서 0개여도 남는다)
+class SnackCollectionItemResponseDTO(BaseDTO):
+    item_id: int
+    name: str
+    image_url: str | None = None
+    description: str | None = None
+    quantity: int
+    total_acquired: int
+    acquired_at: datetime
+
+class SnackCollectionResponseDTO(BaseDTO):
+    items: list[SnackCollectionItemResponseDTO]
+
+# 꽃 도감 1개 (못 모은 꽃도 보낸다)
+class FlowerCollectionItemResponseDTO(BaseDTO):
+    flower_id: int
+    flower_no: int
+    name: str
+    season: Season
+    image_url: str | None = None
+    flower_language: str | None = None
+    collected: bool
+    bloomed_at: datetime | None = None
+
+class FlowerCollectionResponseDTO(BaseDTO):
+    collected_count: int
+    total_count: int
+    flowers: list[FlowerCollectionItemResponseDTO]
+
+# 표정 도감 1개 (못 본 표정도 보낸다)
+class ExpressionCollectionItemResponseDTO(BaseDTO):
+    expression_id: int
+    name: str
+    category: ExpressionCategory
+    image_url: str | None = None
+    condition_text: str | None = None
+    collected: bool
+    first_seen_at: datetime | None = None
+    seen_count: int = 0
+
+class ExpressionCollectionResponseDTO(BaseDTO):
+    collected_count: int
+    total_count: int
+    expressions: list[ExpressionCollectionItemResponseDTO]
