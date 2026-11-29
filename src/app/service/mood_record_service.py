@@ -10,14 +10,23 @@ from app.schema.mood_record_schema import (
     MoodRecordResponseDTO,
     MoodRecordDetailResponseDTO,
 )
+import logging
+from app.service.care_task_service import CareTaskService, get_care_task_service
 
 PAST_DAYS_LIMIT = 7   # 지난 날짜는 7일 전까지 기록 가능 (일기와 같게)
+
+# '마음 기록' 일일목표 미션 번호
+# TODO: 지금은 임시로 내 로컬 DB 기준 번호(2)를 적음. DB마다 다를 수 있으니 배포 전에 팀과 맞춰야 함
+EMOTION_MISSION_ID = 2
+
+logger = logging.getLogger(__name__)   # 오류를 서버 터미널에 남기는 도구
 
 # 마음 기록 (마음 날씨/키워드/한 줄) 비즈니스 로직, 예외 처리, 트랜잭션 관리
 class MoodRecordService:
 
-    def __init__(self, repo: MoodRecordRepository):
+    def __init__(self, repo: MoodRecordRepository, care_task_service: CareTaskService):
         self.repo = repo
+        self.care_task_service = care_task_service
 
     # TODO: 서비스 메서드 추가
     
@@ -51,6 +60,12 @@ class MoodRecordService:
                 detail = "마음 기록을 찾을 수 없습니다."
             )
         return record
+    # 오늘 할 일 '마음 기록' 목표 완료 부탁 (실패해도 기록 저장은 성공으로 둔다)
+    async def _complete_goal(self, user_id: int) -> None:
+        try:
+            await self.care_task_service.complete_mission(user_id, EMOTION_MISSION_ID)
+        except Exception:
+            logger.exception("마음 기록 목표 완료 실패 user_id=%s", user_id)
 
     #----기능-----
     #1. 날짜로 내 기록 1개(없으면 None)
@@ -102,8 +117,12 @@ class MoodRecordService:
                 is_shared=is_shared
             ))
         #TODO : 오늘 기록이면 '마음 기록' 목표 자동 완료
+        response = self._to_response(record) # 목표 완료 전에 응답을 먼저 만들어 둔다
 
-        return self._to_response(record)
+        if day == today_kst():
+            await self._complete_goal(user_id)
+
+        return response
 
     # 5. 수정하기 · 선생님께 보여 주기 - 보낸 값만 바꾼다
     async def update(
@@ -138,5 +157,8 @@ class MoodRecordService:
 
 
 
-def get_mood_record_service(repo: MoodRecordRepository = Depends(get_mood_record_repository)) -> MoodRecordService:
-    return MoodRecordService(repo)
+def get_mood_record_service(
+    repo: MoodRecordRepository = Depends(get_mood_record_repository),
+    care_task_service: CareTaskService = Depends(get_care_task_service)
+) -> MoodRecordService:
+    return MoodRecordService(repo,care_task_service)
