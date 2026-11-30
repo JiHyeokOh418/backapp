@@ -39,10 +39,12 @@ class PositionResponseDTO(BaseDTO):
     x: float
     y: float
 
+# 꽃 에셋은 프론트가 가진다. 프론트는 (flower_no, 캐릭터 level)로 단계별 이미지를 고른다.
+# - flower_no는 기획이 정하는 고정 도감 번호라 DB마다 달라질 수 있는 flower_id 대신 에셋 키로 쓴다.
 class FlowerSummaryResponseDTO(BaseDTO):
     flower_id: int
+    flower_no: int
     name: str
-    image_url: str | None = None
 
 class ExpressionSummaryResponseDTO(BaseDTO):
     expression_id: int
@@ -140,6 +142,7 @@ class InteractionResponseDTO(BaseDTO):
     character_exp: int
     growth: str                 # none / grew(단계 상승) / bloomed(만개) / replanted(다시 1단계, 새 꽃)
     bloomed_flower_id: int | None = None   # 이번에 만개한 꽃
+    bloomed_flower_no: int | None = None   # 이번에 만개한 꽃의 도감 번호 (프론트 만개 연출 에셋 키)
     new_flower_registered: bool = False    # 꽃 도감에 처음 등록됐으면 True
     current_flower: FlowerSummaryResponseDTO | None = None
     remaining_quantity: int | None = None  # 아이템을 썼으면 남은 개수
@@ -167,7 +170,6 @@ class FlowerCollectionItemResponseDTO(BaseDTO):
     flower_no: int
     name: str
     season: Season
-    image_url: str | None = None
     flower_language: str | None = None
     collected: bool
     bloomed_at: datetime | None = None

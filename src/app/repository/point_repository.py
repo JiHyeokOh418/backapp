@@ -28,11 +28,15 @@ class PointRepository:
 
 
     #2. 회원 조회 + 잠금 (잔액을 바꾸는 동안 회원의 다른 요청은 기다린다 -> 이중 지급 및 차감 방지)
+    # - populate_existing: 같은 세션에서 이 회원을 먼저 잠금 없이 읽었으면(예: 상점 구매 검증)
+    #   identity map의 낡은 객체가 그대로 돌아온다. 잠금을 잡은 뒤의 최신 잔액으로 덮어써야
+    #   동시 요청의 차감이 사라지지 않는다.
     async def lock_user(self, user_id: int) -> User|None:
         query = (
             select(User)
             .where(User.id == user_id, User.deleted_at.is_(None))
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
         result = await self.db.execute(query)
         return result.scalar_one_or_none()

@@ -26,6 +26,10 @@ from app.service.care_notice_service import CARE_NOTICE_PREFIX, CareNoticeServic
 from app.service.user_service import UserService  # noqa: E402
 from app.service.llm_service import LlmService  # noqa: E402
 from app.repository.user_repository import UserRepository  # noqa: E402
+from app.service.myroom_service import MyroomService  # noqa: E402
+from app.service.point_service import PointService  # noqa: E402
+from app.repository.myroom_repository import MyroomRepository  # noqa: E402
+from app.repository.point_repository import PointRepository  # noqa: E402
 from app.repository.care_request_repository import CareRequestRepository  # noqa: E402
 from app.llm_call import llm_call  # noqa: E402
 from app.models.appointment_model import Appointment  # noqa: E402
@@ -230,7 +234,7 @@ async def run(c: httpx.AsyncClient, users: dict, ids: dict) -> None:
 
     # Redis 저장 실패: 탈퇴는 성공 (의사 B, 담당 환자 P4)
     async with AsyncSessionLocal() as db:
-        service = UserService(UserRepository(db), CareNoticeService(BrokenRedisRepository()))
+        service = UserService(UserRepository(db), CareNoticeService(BrokenRedisRepository()), MyroomService(MyroomRepository(db), PointService(PointRepository(db))))
         try:
             await service.withdraw(b.id)
             ok = True

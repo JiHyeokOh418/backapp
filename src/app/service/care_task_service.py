@@ -1,3 +1,4 @@
+import logging
 from datetime import date
 from fastapi import Depends
 from sqlalchemy.exc import IntegrityError
@@ -11,6 +12,8 @@ from app.schema.care_task_schema import (
     TodayCareTaskResponseDTO,
 )
 from app.util.date_util import today_kst, now_kst
+
+logger = logging.getLogger(__name__)
 
 
 # 완료 판정 - 완료 시각이 있고 취소되지 않음 (calendar_service.is_completed와 같은 기준)
@@ -127,6 +130,15 @@ class CareTaskService:
             bonus_completed=bonus_completed,
             earned_point=earned_point
         )
+
+
+    # 2-1. 기능 서비스용 미션 달성 - 실패해도 예외를 밖으로 내지 않는다 (기능 자체는 이미 commit돼 성공)
+    # - 부르기 전에 응답 DTO를 먼저 만들어 둔다. complete_mission이 rollback하면 같은 세션의 ORM 객체가 만료된다.
+    async def complete_mission_safely(self, user_id: int, mission_id: int) -> None:
+        try:
+            await self.complete_mission(user_id, mission_id)
+        except Exception:
+            logger.exception("미션 달성 실패 user_id=%s mission_id=%s", user_id, mission_id)
 
 
 def get_care_task_service(

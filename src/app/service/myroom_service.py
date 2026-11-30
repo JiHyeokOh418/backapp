@@ -3,6 +3,8 @@ from datetime import date, datetime, timedelta
 from fastapi import Depends, HTTPException, status
 from app.repository.myroom_repository import MyroomRepository, get_myroom_repository
 from app.service.point_service import PointService, get_point_service
+from app.service.care_task_service import CareTaskService, get_care_task_service
+from app.enums.mission_enum import PLAY_MISSION_ID
 from app.models.character_model import Character
 from app.models.care_action_log_model import CareActionLog
 from app.models.flower_model import Flower
@@ -133,7 +135,7 @@ def _grow_status(value: int, updated_at: datetime, now: datetime, amount: int, p
 def _flower_summary(flower: Flower | None) -> FlowerSummaryResponseDTO | None:
     if flower is None:
         return None
-    return FlowerSummaryResponseDTO(flower_id=flower.flower_id, name=flower.name, image_url=flower.image_url)
+    return FlowerSummaryResponseDTO(flower_id=flower.flower_id, flower_no=flower.flower_no, name=flower.name)
 
 
 # 마이룸(캐릭터·가구 배치·아이템 가방·상점·도감) 비즈니스 로직, 예외 처리, 트랜잭션 관리
@@ -141,9 +143,11 @@ def _flower_summary(flower: Flower | None) -> FlowerSummaryResponseDTO | None:
 # - commit은 이 서비스가 한다. 구매는 point_service.spend(flush까지)와 같은 세션이라 한 번에 commit된다.
 class MyroomService:
 
-    def __init__(self, repo: MyroomRepository, point_service: PointService):
+    # care_task_service: 놀아주면 '놀아주기' 일일목표 달성. None이면 달성 없이 진행 (직접 생성하는 테스트용 선택 인자)
+    def __init__(self, repo: MyroomRepository, point_service: PointService, care_task_service: CareTaskService | None = None):
         self.repo = repo
         self.point_service = point_service
+        self.care_task_service = care_task_service
 
 
     # ===== 내부: 조회 + 404 =====
@@ -206,6 +210,15 @@ class MyroomService:
             candidates = await self.repo.find_flowers_by_season(Season.COMMON)
         return random.choice(candidates) if candidates else None
 
+    # 가입 시 첫 꽃 - 다시 심기와 같은 규칙. 새 회원은 도감이 비어 있어 지금 계절 꽃 전부가 후보다.
+    # - 꽃 데이터가 없으면 None (캐릭터는 꽃 없이 만들어지고, 다시 심을 때 정해진다)
+    async def pick_first_flower_id(self) -> int | None:
+        today = today_kst()
+        candidates = await self.repo.find_flowers_by_season(_current_season(today))
+        if not candidates:
+            candidates = await self.repo.find_flowers_by_season(Season.COMMON)
+        return random.choice(candidates).flower_id if candidates else None
+
     # 다시 심기 - 1단계, 경험치 0, 새 꽃 (꽃이 하나도 없으면 지금 꽃 유지)
     async def _replant(self, character: Character, today: date) -> None:
         character.level = 1
@@ -229,6 +242,7 @@ class MyroomService:
             "account_level_up": user.account_level > before_account_level,
             "growth": "none",
             "bloomed_flower_id": None,
+            "bloomed_flower_no": None,
             "new_flower_registered": False,
         }
         if exp <= 0:
@@ -244,6 +258,7 @@ class MyroomService:
                 result["growth"] = "bloomed"
                 if character.current_flower_id is not None:
                     result["bloomed_flower_id"] = character.current_flower_id
+                    result["bloomed_flower_no"] = character.current_flower.flower_no
                     result["new_flower_registered"] = await self.repo.upsert_user_flower(
                         character.user_id, character.current_flower_id, now)
 
@@ -558,8 +573,13 @@ class MyroomService:
             user_id=user_id, action_type=CareActionLogActionType.PLAY, action_date=today, exp_gain=exp
         ))
         await self.repo.commit()
-        return self._to_interaction_response(
+        response = self._to_interaction_response(
             CareActionLogActionType.PLAY, exp, character, gained, play_count_today=count + 1)
+
+        # '놀아주기' 달성 (그날 두 번째부터는 complete_mission이 이미 완료로 보고 넘어간다)
+        if self.care_task_service is not None:
+            await self.care_task_service.complete_mission_safely(user_id, PLAY_MISSION_ID)
+        return response
 
 
     # ===== 4. 도감 =====
@@ -593,7 +613,6 @@ class MyroomService:
                     flower_no=f.flower_no,
                     name=f.name,
                     season=f.season,
-                    image_url=f.image_url,
                     flower_language=f.flower_language,
                     collected=f.flower_id in bloomed,
                     bloomed_at=bloomed.get(f.flower_id)
@@ -627,6 +646,7 @@ class MyroomService:
 
 def get_myroom_service(
     repo: MyroomRepository = Depends(get_myroom_repository),
-    point_service: PointService = Depends(get_point_service)
+    point_service: PointService = Depends(get_point_service),
+    care_task_service: CareTaskService = Depends(get_care_task_service)
 ) -> MyroomService:
-    return MyroomService(repo, point_service)
+    return MyroomService(repo, point_service, care_task_service)

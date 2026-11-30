@@ -2,6 +2,9 @@ import logging
 from fastapi import Depends, HTTPException, status
 from app.repository.user_repository import UserRepository, get_user_repository
 from app.service.care_notice_service import CareNoticeService, get_care_notice_service
+from app.service.myroom_service import MyroomService, get_myroom_service
+from app.service.care_task_service import CareTaskService, get_care_task_service
+from app.enums.mission_enum import DAILY_LOGIN_MISSION_ID
 from app.models.user_model import User
 from app.enums.user_enum import UserRole, UserSocialProvider
 from app.schema.user_schema import UserCreateDTO, UserClaimDTO, UserResponseDTO, UserUpdateDTO
@@ -15,9 +18,19 @@ logger = logging.getLogger(__name__)
 class UserService:
 
     # care_notice_service: 의사 탈퇴 시 담당 환자에게 전달할 진료 변경 안내 저장 (Redis)
-    def __init__(self, repo: UserRepository, care_notice_service: CareNoticeService):
+    # myroom_service: 가입 시 캐릭터의 첫 꽃을 정한다
+    # care_task_service: 내 정보 조회(앱 접속) 시 '일일 접속' 일일목표 달성. None이면 달성 없이 진행 (테스트용 선택 인자)
+    def __init__(
+        self,
+        repo: UserRepository,
+        care_notice_service: CareNoticeService,
+        myroom_service: MyroomService,
+        care_task_service: CareTaskService | None = None
+    ):
         self.repo = repo
         self.care_notice_service = care_notice_service
+        self.myroom_service = myroom_service
+        self.care_task_service = care_task_service
 
 
     # 회원 조회(id)
@@ -33,14 +46,23 @@ class UserService:
         return UserResponseDTO.model_validate(found_user)
 
 
+    # 내 정보 조회 (GET /users/me) - 앱 접속으로 보고 '일일 접속' 달성 (그날 두 번째부터는 이미 완료라 넘어간다)
+    async def get_me(self, id: int) -> UserResponseDTO:
+        found_user = await self.get_user_by_id(id)  # 응답 DTO를 먼저 만든다 (rollback 시 객체 만료 대비)
+        if self.care_task_service is not None:
+            await self.care_task_service.complete_mission_safely(id, DAILY_LOGIN_MISSION_ID)
+        return found_user
+
+
     # 회원 조회(social_provider, social_id) - 없으면 None
     async def get_user_by_social(self, social_provider: UserSocialProvider, social_id: str) -> User | None:
         return await self.repo.find_user_by_social(social_provider, social_id)
 
 
-    # 소셜 회원가입
+    # 소셜 회원가입 - users와 함께 user_settings, 캐릭터(+위치)를 한 트랜잭션으로 만든다
     async def join(self, user: UserCreateDTO) -> UserClaimDTO:
-        return await self.repo.create_user(user)
+        first_flower_id = await self.myroom_service.pick_first_flower_id()
+        return await self.repo.create_user(user, first_flower_id)
 
 
     # 회원 정보 수정
@@ -97,6 +119,7 @@ class UserService:
 # 레포지토리 주입 팩토리 함수
 def get_user_service(
     repo: UserRepository = Depends(get_user_repository),
-    care_notice_service: CareNoticeService = Depends(get_care_notice_service)
+    care_notice_service: CareNoticeService = Depends(get_care_notice_service),
+    myroom_service: MyroomService = Depends(get_myroom_service)
 ):
-    return UserService(repo, care_notice_service)
+    return UserService(repo, care_notice_service, myroom_service)
