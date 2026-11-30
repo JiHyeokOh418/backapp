@@ -1,4 +1,4 @@
-# 서버 시작 시 Base.metadata가 모든 테이블을 알도록 52개 모델을 모두 import 한다.
+# 서버 시작 시 Base.metadata가 모든 테이블을 알도록 53개 모델을 모두 import 한다.
 
 # 배치 1 — 회원·병원·권한
 from app.models.user_model import User
@@ -10,6 +10,7 @@ from app.models.doctor_profile_model import DoctorProfile
 from app.models.doctor_verification_model import DoctorVerification
 from app.models.patient_chart_model import PatientChart
 from app.models.care_relation_model import CareRelation
+from app.models.user_consent_model import UserConsent
 
 # 배치 2 — AI 상담
 from app.models.chat_session_model import ChatSession
@@ -66,7 +67,7 @@ from app.models.user_mission_log_model import UserMissionLog
 
 __all__ = [
     "User", "Admin", "UserSetting", "Hospital", "Room",
-    "DoctorProfile", "DoctorVerification", "PatientChart", "CareRelation",
+    "DoctorProfile", "DoctorVerification", "PatientChart", "CareRelation", "UserConsent",
     "ChatSession", "Message", "SessionSummary", "RagDocument", "RagChunk",
     "SessionDocument", "ChecklistItem", "SessionChecklist", "ChecklistEvent",
     "LlmCall", "GuardCheck", "EmotionAnalysis", "AssessmentResult",

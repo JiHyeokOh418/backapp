@@ -13,6 +13,8 @@ from app.schema.llm_schema import (
 )
 from app.schema.common_schema import ApiResponseDTO
 from app.dependencie.auth_dependency import get_current_user, get_current_doctor
+from app.dependencie.consent_dependency import require_consents
+from app.enums.consent_enum import ConsentType
 
 
 # AI 상담(LLM) API
@@ -38,6 +40,15 @@ LLM_FAILED = error_example("LLM 답변 생성 실패 (재시도 포함)", "llm�
 NOT_IN_CHARGE = error_example("의사가 아니거나 담당 환자가 아님", "담당 환자가 아닙니다.")
 INVALID_CHECKLIST = error_example("체크리스트 항목 오류", "존재하지 않거나 사용할 수 없는 체크리스트 항목이 포함되어 있습니다.")
 PERIOD_OVERLAP = error_example("기존 세션과 접속 기간이 겹침", "해당 환자의 다른 세션과 접속 기간이 겹칩니다.")
+AI_CONSENT_REQUIRED = error_example(
+    "AI 분석·국외 이전 동의 없음",
+    "CONSENT_REQUIRED AI 분석 (일기·상담 대화), 국외 이전 (해외 AI API로 일기·상담 대화 전송) 동의가 필요합니다."
+)
+
+# 상담 대화는 app/llm_call/llm_call.py에서 해외 AI API(anthropic)를 호출하므로
+# AI 분석 + 국외 이전 동의가 있어야 세션을 시작하고 메시지를 보낼 수 있다.
+# (조회·이탈 종료는 동의를 철회한 뒤에도 할 수 있도록 막지 않는다)
+CHAT_CONSENTS = require_consents(ConsentType.AI_ANALYSIS, ConsentType.OVERSEAS_TRANSFER)
 
 
 # ============================================================
@@ -89,7 +100,8 @@ async def get_past_sessions(
     "/sessions/{session_id}/start",
     summary="상담 세션 시작",
     response_model=ApiResponseDTO[ChatSessionResponseDTO],
-    responses={400: NOT_ACCESS_TIME, 404: SESSION_NOT_FOUND, 409: NOT_STARTABLE}
+    responses={400: NOT_ACCESS_TIME, 403: AI_CONSENT_REQUIRED, 404: SESSION_NOT_FOUND, 409: NOT_STARTABLE},
+    dependencies=[Depends(CHAT_CONSENTS)]
 )
 async def start_session(
     session_id: int,
@@ -166,7 +178,8 @@ async def get_messages(
     summary="상담 메시지 전송",
     status_code=status.HTTP_200_OK,
     response_model=ApiResponseDTO[SendMessageResponseDTO],
-    responses={404: SESSION_NOT_FOUND, 409: NOT_ACTIVE, 502: LLM_FAILED}
+    responses={403: AI_CONSENT_REQUIRED, 404: SESSION_NOT_FOUND, 409: NOT_ACTIVE, 502: LLM_FAILED},
+    dependencies=[Depends(CHAT_CONSENTS)]
 )
 async def send_message(
     session_id: int,
