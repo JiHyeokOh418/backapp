@@ -11,6 +11,7 @@ from app.models.admin_model import Admin
 from app.models.hospital_model import Hospital
 from app.models.doctor_profile_model import DoctorProfile
 from app.models.doctor_verification_model import DoctorVerification
+from app.models.user_consent_model import UserConsent
 from app.enums.user_enum import UserRole
 from app.enums.doctor_verification_enum import DoctorVerificationStatus
 from sqlalchemy import insert, select, update, exists
@@ -56,16 +57,27 @@ class DoctorVerificationRepository:
 
 
     # 4. 신청 저장 -> 새 신청 id
-    async def create_verification(self, user_id: int, verification_data: dict) -> int:
+    # - consent_row: 의사 면허 정보 동의 행 {"consent_type", "version", "agreed", "created_at"}
+    #   신청과 같은 트랜잭션(commit 1번)으로 user_consents에 저장한다. 예외가 나면 rollback 후 다시 던진다.
+    async def create_verification(self, user_id: int, verification_data: dict, consent_row: dict | None = None) -> int:
         query = (
             insert(DoctorVerification)
             .values(user_id=user_id, **verification_data)
         ).returning(DoctorVerification.id)
 
-        result = await self.db.execute(query)
-        verification_id = result.scalar_one()
-        await self.db.commit()
-        return verification_id
+        try:
+            result = await self.db.execute(query)
+            verification_id = result.scalar_one()
+
+            if consent_row is not None:
+                await self.db.execute(insert(UserConsent).values(user_id=user_id, **consent_row))
+
+            await self.db.commit()
+            return verification_id
+
+        except Exception:
+            await self.db.rollback()
+            raise
 
 
     # 5. 신청 1건 조회 (신청자·병원 이름 포함)

@@ -19,10 +19,15 @@ class DiaryRepository:
 
 
     # 1. 일기 작성
+    # - 같은 날짜에 삭제되지 않은 일기가 있으면 유니크 인덱스(uix_diaries_user_date_alive) 위반 -> rollback 후 다시 던진다.
     async def create_diary(self, user_id: int, diary_date: datetime, content: str) -> Diary:
         diary = Diary(user_id=user_id, diary_date=diary_date, content=content)
         self.db.add(diary)
-        await self.db.commit()
+        try:
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            raise
         await self.db.refresh(diary)
         return diary
 
@@ -62,6 +67,7 @@ class DiaryRepository:
 
 
     # 4. 일기 수정
+    # - 이미 일기가 있는 날짜로 바꾸면 유니크 인덱스 위반 -> rollback 후 다시 던진다.
     async def update_diary(self, user_id: int, diary_id: int, update_data: dict) -> Diary | None:
         if not update_data:
             return await self.find_diary(user_id, diary_id)
@@ -72,9 +78,13 @@ class DiaryRepository:
             .values(**update_data)
             .returning(Diary)
         )
-        result = await self.db.execute(query)
-        updated = result.scalar_one_or_none()
-        await self.db.commit()
+        try:
+            result = await self.db.execute(query)
+            updated = result.scalar_one_or_none()
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            raise
         return updated
 
 

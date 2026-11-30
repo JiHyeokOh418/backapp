@@ -43,6 +43,10 @@ from app.models.schedule_model import Schedule  # noqa: E402
 from app.models.mission_model import Mission  # noqa: E402
 from app.models.user_mission_log_model import UserMissionLog  # noqa: E402
 from app.models.diary_model import Diary  # noqa: E402
+from app.models.user_consent_model import UserConsent  # noqa: E402
+from app.enums.consent_enum import ConsentType  # noqa: E402
+from app.enums.user_enum import UserRole  # noqa: E402
+from app.service.consent_service import CONSENT_POLICIES, REQUIRED_FOR_PATIENT, REQUIRED_FOR_DOCTOR  # noqa: E402
 from app.schema.user_schema import UserClaimDTO  # noqa: E402
 from app.util.jwt_token_util import generate_access_token  # noqa: E402
 
@@ -54,6 +58,27 @@ ITEM_PREFIX = "test_"
 
 def at(day: date, hour: int, minute: int = 0) -> datetime:
     return datetime.combine(day, time(hour, minute), tzinfo=KST)
+
+
+# 테스트 회원 동의 행: 역할별 필수 동의 + 테스트에 필요한 선택 동의 (현재 정책 version)
+# - 동의가 없으면 회원 기능 API가 403 CONSENT_REQUIRED라서 회원을 만들 때 함께 넣는다.
+# - 의사 회원은 의사 면허 정보(DOCTOR_LICENSE) 동의도 넣는다.
+# - user_consents.user_id는 ON DELETE CASCADE라 reset()에서 회원과 함께 지워진다.
+TEST_OPTIONAL_CONSENTS = (
+    ConsentType.MEDICAL_STAFF_SHARING, ConsentType.AI_ANALYSIS, ConsentType.OVERSEAS_TRANSFER,
+    ConsentType.LOCATION, ConsentType.NEARBY_HOSPITAL_SHARING,
+)
+
+
+def consent_rows(user: User, now) -> list[UserConsent]:
+    is_doctor = user.role in (UserRole.DOCTOR, "doctor")
+    types = (REQUIRED_FOR_DOCTOR if is_doctor else REQUIRED_FOR_PATIENT) | set(TEST_OPTIONAL_CONSENTS)
+    if is_doctor:
+        types |= {ConsentType.DOCTOR_LICENSE}
+    return [
+        UserConsent(user_id=user.id, consent_type=t, version=CONSENT_POLICIES[t]["version"], agreed=True, created_at=now)
+        for t in sorted(types, key=lambda t: t.value)
+    ]
 
 
 async def reset(db) -> None:
@@ -107,6 +132,7 @@ async def seed(db) -> dict[str, User]:
     }
     db.add_all(users.values())
     await db.flush()
+    db.add_all(row for u in users.values() for row in consent_rows(u, now))
     a, b = users["doctor_a"], users["doctor_b"]
     p1, p2, p3, p4, p5 = (users[k] for k in ("p1", "p2", "p3", "p4", "p5"))
 

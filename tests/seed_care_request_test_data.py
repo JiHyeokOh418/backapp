@@ -13,7 +13,7 @@
 """
 import asyncio
 import sys
-from datetime import timedelta, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -30,6 +30,10 @@ from app.models.risk_event_model import RiskEvent  # noqa: E402
 from app.models.appointment_change_model import AppointmentChange  # noqa: E402
 from app.models.schedule_model import Schedule  # noqa: E402
 from app.models.request_message_model import RequestMessage  # noqa: E402
+from app.models.user_consent_model import UserConsent  # noqa: E402
+from app.enums.consent_enum import ConsentType  # noqa: E402
+from app.enums.user_enum import UserRole  # noqa: E402
+from app.service.consent_service import CONSENT_POLICIES, REQUIRED_FOR_PATIENT, REQUIRED_FOR_DOCTOR  # noqa: E402
 from app.enums.risk_event_enum import RiskEventLevel, RiskEventSource, RiskEventStatus  # noqa: E402
 from app.schema.user_schema import UserClaimDTO  # noqa: E402
 from app.util.jwt_token_util import generate_access_token  # noqa: E402
@@ -49,6 +53,27 @@ FAR_LON = Decimal("131.5000000")
 
 def north_of_base(km: float) -> Decimal:
     return (BASE_LAT + Decimal(km / KM_PER_LAT_DEGREE)).quantize(Decimal("0.0000001"))
+
+
+# 테스트 회원 동의 행: 역할별 필수 동의 + 테스트에 필요한 선택 동의 (현재 정책 version)
+# - 동의가 없으면 회원 기능 API가 403 CONSENT_REQUIRED라서 회원을 만들 때 함께 넣는다.
+# - 의사 회원은 의사 면허 정보(DOCTOR_LICENSE) 동의도 넣는다.
+# - user_consents.user_id는 ON DELETE CASCADE라 reset()에서 회원과 함께 지워진다.
+TEST_OPTIONAL_CONSENTS = (
+    ConsentType.MEDICAL_STAFF_SHARING, ConsentType.AI_ANALYSIS, ConsentType.OVERSEAS_TRANSFER,
+    ConsentType.LOCATION, ConsentType.NEARBY_HOSPITAL_SHARING,
+)
+
+
+def consent_rows(user: User, now) -> list[UserConsent]:
+    is_doctor = user.role in (UserRole.DOCTOR, "doctor")
+    types = (REQUIRED_FOR_DOCTOR if is_doctor else REQUIRED_FOR_PATIENT) | set(TEST_OPTIONAL_CONSENTS)
+    if is_doctor:
+        types |= {ConsentType.DOCTOR_LICENSE}
+    return [
+        UserConsent(user_id=user.id, consent_type=t, version=CONSENT_POLICIES[t]["version"], agreed=True, created_at=now)
+        for t in sorted(types, key=lambda t: t.value)
+    ]
 
 
 async def reset(db) -> None:
@@ -110,6 +135,8 @@ async def seed(db) -> dict:
     }
     db.add_all(users.values())
     await db.flush()
+    now = datetime.now(KST)
+    db.add_all(row for u in users.values() for row in consent_rows(u, now))
 
     profiles = [
         ("d1", "h1"), ("d1b", "h1"), ("d2", "h2"), ("d3", "h3"),
