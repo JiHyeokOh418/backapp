@@ -17,8 +17,8 @@ PAST_DAYS_LIMIT = 7   # 지난 날짜는 7일 전까지 기록 가능 (일기와
 
 # '마음 기록' 일일목표 미션 번호
 # TODO: 지금은 임시로 내 로컬 DB 기준 번호(2)를 적음. DB마다 다를 수 있으니 배포 전에 팀과 맞춰야 함
-EMOTION_MISSION_ID = 2
 
+from app.enums.mission_enum import EMOTION_MISSION_ID
 logger = logging.getLogger(__name__)   # 오류를 서버 터미널에 남기는 도구
 
 # 마음 기록 (마음 날씨/키워드/한 줄) 비즈니스 로직, 예외 처리, 트랜잭션 관리

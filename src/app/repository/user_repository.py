@@ -12,6 +12,9 @@ from app.models.appointment_change_model import AppointmentChange
 from app.models.schedule_model import Schedule
 from app.models.doctor_verification_model import DoctorVerification
 from app.models.doctor_profile_model import DoctorProfile
+from app.models.user_setting_model import UserSetting
+from app.models.character_model import Character
+from app.models.character_position_model import CharacterPosition
 from app.enums.user_enum import UserSocialProvider
 from app.enums.care_request_enum import CareRequestStatus
 from app.enums.appointment_enum import AppointmentStatus
@@ -27,6 +30,14 @@ KST = timezone(timedelta(hours=9)) # UTC+9
 # 탈퇴 시 users에 남기는 값
 WITHDRAWN_SOCIAL_ID_PREFIX = "withdrawn_"  # social_id = "withdrawn_{id}" (NOT NULL + 재가입 시 unique 충돌 회피)
 WITHDRAWN_NAME = "탈퇴 회원"
+
+# 가입 시 이름 규칙 (users.name은 String(50), NOT NULL)
+ANONYMOUS_NAME_PREFIX = "익명유저"  # 제공자가 이름을 주지 않으면 "익명유저{id}"
+NAME_MAX_LENGTH = 50
+
+# 가입 시 함께 만드는 기본값
+DEFAULT_CHARACTER_NAME = "마음이"
+DEFAULT_CHARACTER_POSITION = (0.5, 0.5)  # 마이룸 바닥 기준 비율 (x, y)
 
 # 탈퇴 시 취소하는 예약 상태 (아직 진료 전인 예약)
 CANCELLABLE_APPOINTMENT_STATUSES = (AppointmentStatus.BOOKED, AppointmentStatus.WAITING)
@@ -72,9 +83,16 @@ class UserRepository:
 
 
     # 3. 소셜 회원가입
-    async def create_user(self, user: UserCreateDTO) -> UserClaimDTO:
+    # - name은 NOT NULL. 제공자가 이름을 주지 않았으면(동의 거부 등) '익명유저'+회원 id로 채운다.
+    #   id는 INSERT 후에 정해지므로 임시값으로 넣고 같은 트랜잭션에서 바로 고친다.
+    # - users와 함께 user_settings(전부 false), 캐릭터("마음이", 첫 꽃), 캐릭터 위치(0.5, 0.5)를 만든다.
+    #   한 번에 commit하므로 하나라도 실패하면 가입 전체가 취소된다.
+    # - updated_at 등 시각 컬럼은 모두 이 함수를 실행한 시각 하나로 맞춘다.
+    async def create_user(self, user: UserCreateDTO, first_flower_id: int | None) -> UserClaimDTO:
         # pydantic -> dict
         new_user = user.model_dump()
+        name = (new_user.pop("name") or "").strip()[:NAME_MAX_LENGTH]
+        new_user["name"] = name or ANONYMOUS_NAME_PREFIX
         query = (
             insert(User)
             .values(**new_user)
@@ -89,6 +107,15 @@ class UserRepository:
         # 필요한 값을 리턴(id, email, role, social_provider)
         id, email, role, social_provider = result.first()
 
+        if not name:
+            await self.db.execute(
+                update(User)
+                .where(User.id == id)
+                .values(name=f"{ANONYMOUS_NAME_PREFIX}{id}")
+            )
+
+        await self._create_initial_rows(id, first_flower_id)
+
         payload = {
             "id": id,
             "email": email,
@@ -101,6 +128,41 @@ class UserRepository:
 
         await self.db.commit()
         return claim_dto
+
+
+    # 3-1. 가입 시 기본 데이터 (flush까지만, commit은 create_user가 한다)
+    async def _create_initial_rows(self, user_id: int, first_flower_id: int | None) -> None:
+        now = datetime.now(KST)
+
+        self.db.add(UserSetting(
+            user_id=user_id,
+            share_report=False,
+            share_diary=False,
+            diary_ai_consent=False,
+            hide_stats=False,
+            updated_at=now
+        ))
+
+        character = Character(
+            user_id=user_id,
+            name=DEFAULT_CHARACTER_NAME,
+            current_flower_id=first_flower_id,
+            created_at=now,
+            updated_at=now,
+            dirtiness_updated_at=now,
+            hunger_updated_at=now
+        )
+        self.db.add(character)
+        await self.db.flush()  # character_id 채우기
+
+        x, y = DEFAULT_CHARACTER_POSITION
+        self.db.add(CharacterPosition(
+            character_id=character.character_id,
+            x=x,
+            y=y,
+            updated_at=now
+        ))
+        await self.db.flush()
 
 
     # 4. 회원 정보 수정

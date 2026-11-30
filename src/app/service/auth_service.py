@@ -110,7 +110,8 @@ class AuthService:
             new_user = UserCreateDTO(
                 email=social_user.email,
                 social_provider=social_user.social_provider,
-                social_id=social_user.social_id
+                social_id=social_user.social_id,
+                name=social_user.name
             )
             claims = await self.user_service.join(new_user)
 

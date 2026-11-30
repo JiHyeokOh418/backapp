@@ -23,6 +23,8 @@ from app.repository.llm_repository import LlmRepository, get_llm_repository
 from app.repository.rag_repository import RagRepository
 from app.service.rag_service import RagService, get_rag_service
 from app.service.care_notice_service import CareNoticeService, get_care_notice_service
+from app.service.care_task_service import CareTaskService, get_care_task_service
+from app.enums.mission_enum import CHAT_MISSION_ID
 from app.ml.emotion_analysis import EmotionAnalyzer, get_emotion_analyzer
 from app.models.chat_session_model import ChatSession
 from app.models.message_model import Message
@@ -100,11 +102,14 @@ class LlmService:
         rag_service: RagService,
         emotion_analyzer: EmotionAnalyzer | None = None,
         care_notice_service: CareNoticeService | None = None,
+        care_task_service: CareTaskService | None = None,
     ):
         self.repo = repo
         self.rag_service = rag_service
         self.emotion_analyzer = emotion_analyzer
         self.care_notice_service = care_notice_service
+        # care_task_service: 세션의 첫 사용자 메시지가 저장되면 'AI 상담' 일일목표 달성. None이면 달성 없이 진행
+        self.care_task_service = care_task_service
 
 
     # 예외가 나면 rollback하고 다시 던진다. (HTTPException 포함. 잠금도 함께 풀린다)
@@ -388,6 +393,8 @@ class LlmService:
                 await self.repo.commit() # 변경 없이 잠금만 푼다.
                 return response
 
+            # 'AI 상담' 달성 판정 - 세션을 잠근 상태에서 센다 (동시 전송이어도 첫 메시지는 정확히 한 건)
+            is_first_user_message = await self.repo.count_user_messages(session_id) == 0
             user_message = await self.repo.create_message(
                 session_id,
                 MessageRole.USER,
@@ -405,6 +412,12 @@ class LlmService:
         # - 체크리스트도 검증에는 context.checklist(값 스냅샷)를 쓰고, 저장할 때는 트랜잭션 2에서 다시 읽는다.
         user_message_id = user_message.id
         prev_session_id = session.prev_session_id
+
+        # --- 'AI 상담' 일일목표 ---
+        # - 첫 메시지가 저장된 직후에 달성한다. 이후 LLM 오류(502)나 이탈로 세션이 끝나도 달성은 유지된다.
+        # - 위에서 값만 꺼내 두었으므로 complete_mission이 rollback해 ORM 객체가 만료돼도 이 턴은 계속된다.
+        if is_first_user_message and self.care_task_service is not None:
+            await self.care_task_service.complete_mission_safely(user_id, CHAT_MISSION_ID)
 
         # --- 사용자 발화 분석 ---
         # - 결과를 DB에 저장하면 아래 _build_prompt_context가 DB에서 일괄 조회해 프롬프트에 넣는다.
@@ -1361,5 +1374,6 @@ def get_llm_service(
     rag_service: RagService = Depends(get_rag_service),
     emotion_analyzer: EmotionAnalyzer | None = Depends(get_emotion_analyzer),
     care_notice_service: CareNoticeService = Depends(get_care_notice_service),
+    care_task_service: CareTaskService = Depends(get_care_task_service),
 ):
-    return LlmService(repo, rag_service, emotion_analyzer, care_notice_service)
+    return LlmService(repo, rag_service, emotion_analyzer, care_notice_service, care_task_service)

@@ -18,6 +18,7 @@ class UserCreateDTO(BaseModel):
     email: str
     social_provider: UserSocialProvider
     social_id: str
+    name: str | None = None  # 없으면 create_user가 '익명유저'+회원 id로 채운다
 
 
 # 사용자 정보 응답 (social_id 등 민감 정보는 제외)

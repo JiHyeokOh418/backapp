@@ -78,7 +78,8 @@ async def google_login_callback(
     user_params = {
         "email": user.get("email"),
         "social_provider": UserSocialProvider.GOOGLE.value,
-        "social_id": user.get("sub")
+        "social_id": user.get("sub"),
+        "name": user.get("name")
     }
 
     return await _handle_social_login_or_join(user_params, auth_service)
@@ -134,10 +135,12 @@ async def kakao_login_callback(
         )
 
     user = user_res.json()
+    kakao_account = user.get("kakao_account") or {}
     user_params = {
-        "email": (user.get("kakao_account") or {}).get("email"),
+        "email": kakao_account.get("email"),
         "social_provider": UserSocialProvider.KAKAO.value,
-        "social_id": str(user.get("id"))
+        "social_id": str(user.get("id")),
+        "name": kakao_account.get("name")  # 카카오 '이름' 동의항목 (비즈 앱 설정 필요)
     }
 
     return await _handle_social_login_or_join(user_params, auth_service)
@@ -197,7 +200,8 @@ async def naver_login_callback(
     user_params = {
         "email": user.get("email"),
         "social_provider": UserSocialProvider.NAVER.value,
-        "social_id": str(user.get("id"))
+        "social_id": str(user.get("id")),
+        "name": user.get("name")  # 네이버 '이름' 제공항목 (개발자센터 설정 필요)
     }
 
     return await _handle_social_login_or_join(user_params, auth_service)
