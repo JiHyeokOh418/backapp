@@ -25,4 +25,4 @@ class DiaryResponseDTO(BaseDTO):
     diary_date: date
     content: str
     created_at: datetime
-    updated_at: datetime
+    updated_at: datetime | None = None  # 수정한 적이 없으면 None (diaries.updated_at은 수정 시에만 채워진다)

@@ -149,7 +149,7 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     s, _ = await call("PUT", "/users/me", {"birthDate": (today + timedelta(days=30)).isoformat()})
     check("회원: 미래 생년월일 -> 4xx", 400 <= s < 500, s)
     s, d = await call("GET", "/mypage/profile")
-    check("[영향] 미래 생년월일 저장 후 마이페이지 나이가 음수", s == 200 and d["age"] is not None and d["age"] < 0, d.get("age") if d else s)
+    check("회원: 미래 생년월일은 저장되지 않음 -> 마이페이지 나이가 음수가 아님", s == 200 and (d["age"] is None or d["age"] >= 0), d.get("age") if d else s)
     await call("PUT", "/users/me", {"nickname": "민준", "birthDate": "1998-05-14"})
 
     # 탈퇴 (P3: 담당 끝난 환자)
@@ -259,12 +259,15 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     check("일기: 없는 일기 -> 404", s == 404, s)
 
     # ================= 5. 포인트 =================
-    # 포인트는 다른 서비스(오늘 할 일 등)가 PointService.earn/spend/cancel로 쌓는다. 먼저 서비스 함수를 직접 확인한다.
+    # 포인트는 다른 서비스(오늘 할 일 등)가 PointService.earn/spend로 쌓는다. 먼저 서비스 함수를 직접 확인한다.
+    # - PointService.cancel은 "체크 취소 기능을 쓰지 않기로 해서" 제거됐다. (9fbcade)
+    #   조회 API는 cancel 내역을 계속 보여 주므로(획득 탭, 음수 표시) 취소 내역은 DB에 직접 넣어 확인한다.
     async with AsyncSessionLocal() as db:
         svc = PointService(PointRepository(db))
         base_balance = (await svc.get_summary(p1.id)).point_balance
         try:
             await svc.earn(p1.id, 15, None, "[TEST] 마음이와 대화하기")
+            await db.commit()  # earn은 commit하지 않는다 (부른 쪽이 commit)
             service_ok, service_err = True, ""
         except Exception as e:
             service_ok, service_err = False, repr(e)
@@ -275,11 +278,15 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
         async with AsyncSessionLocal() as db:
             svc = PointService(PointRepository(db))
             h_cancel = await svc.earn(p1.id, 10, None, "[TEST] 한 줄 일기")
-            await svc.spend(p1.id, 5, None, "[TEST] 자장가")
-            await svc.cancel(p1.id, h_cancel.history_id)
+            h_spend = await svc.spend(p1.id, 5, None, "[TEST] 자장가")
+            from app.models.point_history_model import PointHistory
+            db.add(PointHistory(user_id=p1.id, history_type="cancel", amount=h_cancel.amount,
+                                balance_after=h_spend.balance_after - h_cancel.amount,
+                                reason="[TEST] 한 줄 일기 취소", base_date=h_cancel.base_date))
+            await db.execute(text("update users set point_balance = point_balance - :a where id = :u"),
+                             {"a": h_cancel.amount, "u": p1.id})
             await db.commit()
-            for name, fn in [("잔액보다 많이 쓰기 -> 400", lambda: svc.spend(p1.id, 10_000_000, None, "[TEST] 비싼 물건")),
-                             ("없는 내역 취소 -> 400", lambda: svc.cancel(p1.id, 999999999))]:
+            for name, fn in [("잔액보다 많이 쓰기 -> 400", lambda: svc.spend(p1.id, 10_000_000, None, "[TEST] 비싼 물건"))]:
                 try:
                     await fn(); code = "통과됨"
                 except Exception as e:
@@ -387,7 +394,7 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
 
     s, d = await call("GET", "/doctor/verifications/me", cookies=X)
     check("내 신청 상태: 신청 전 200", s == 200, (s, d))
-    body = {"hospitalId": h1_id, "licenseNumber": "TEST-12345", "specialty": "정신건강의학과"}
+    body = {"hospitalId": h1_id, "licenseNumber": "TEST-12345", "specialty": "정신건강의학과", "licenseConsent": True}
     s, v1 = await call("POST", "/doctor/verifications", body, cookies=X)
     check("의사 신청: 201 pending, 병원 이름", s == 201 and v1["status"] == "pending" and v1["hospitalName"] == "[TEST] 마음병원", v1)
     s, _ = await call("POST", "/doctor/verifications", body, cookies=X)
@@ -513,7 +520,8 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     check("상담 메인: 예정 세션 없음 -> data null", s == 200 and d is None, d)
 
     # ================= 9. 빈 라우터 / 미구현 =================
-    for path in ("/mood-records", "/reflections", "/care-tasks", "/defaults", "/myroom"):
+    # /mood-records는 감정 기록 API가 구현되어 목록에서 뺐다. (POST /mood-records가 있어 GET은 405)
+    for path in ("/reflections", "/care-tasks", "/defaults", "/myroom"):
         s, _ = await call("GET", path)
         check(f"[미구현] {path}: 엔드포인트 없음 -> 404", s == 404, s)
 

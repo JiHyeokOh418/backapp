@@ -2,6 +2,7 @@ import math
 from calendar import monthrange
 from datetime import date, datetime, timedelta, timezone
 from fastapi import Depends, HTTPException, status
+from sqlalchemy.exc import IntegrityError
 from app.repository.diary_repository import DiaryRepository, get_diary_repository
 from app.service.care_task_service import CareTaskService, get_care_task_service
 from app.enums.mission_enum import DIARY_MISSION_ID
@@ -51,7 +52,11 @@ class DiaryService:
                 detail="미래 날짜의 일기는 작성할 수 없습니다."
             )
 
-        diary = await self.repo.create_diary(user_id, self._to_kst_start(diary_date), dto.content)
+        try:
+            diary = await self.repo.create_diary(user_id, self._to_kst_start(diary_date), dto.content)
+        except IntegrityError:
+            # 같은 날짜에 이미 일기가 있음 (삭제되지 않은 일기 기준 유니크 인덱스)
+            raise self._date_conflict()
         response = self._to_response(diary)  # 미션 달성 전에 응답을 먼저 만든다 (rollback 시 객체 만료 대비)
 
         # 오늘 일기일 때만 '일기 쓰기' 달성 (지난 날짜 일기는 제외, 실패해도 일기 저장은 성공)
@@ -108,7 +113,11 @@ class DiaryService:
                 )
             update_data["diary_date"] = self._to_kst_start(update_data["diary_date"])
 
-        diary = await self.repo.update_diary(user_id, diary_id, update_data)
+        try:
+            diary = await self.repo.update_diary(user_id, diary_id, update_data)
+        except IntegrityError:
+            # 이미 일기가 있는 날짜로 바꾸려 함
+            raise self._date_conflict()
         if not diary:
             raise self._not_found()
         return self._to_response(diary)
@@ -118,6 +127,15 @@ class DiaryService:
     async def delete_diary(self, user_id: int, diary_id: int) -> None:
         if not await self.repo.delete_diary(user_id, diary_id, datetime.now(KST)):
             raise self._not_found()
+
+
+    # 같은 날짜에 이미 일기가 있으면 409 (하루에 일기 하나)
+    @staticmethod
+    def _date_conflict() -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="이미 해당 날짜에 작성한 일기가 있습니다."
+        )
 
 
     # 없거나 남의 일기이거나 삭제된 일기는 모두 404 (존재 여부를 노출하지 않는다.)

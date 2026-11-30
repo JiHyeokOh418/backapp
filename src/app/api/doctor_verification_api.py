@@ -13,6 +13,7 @@ from app.schema.doctor_verification_schema import (
 )
 from app.schema.common_schema import ApiResponseDTO
 from app.dependencie.auth_dependency import get_current_user
+from app.dependencie.consent_dependency import require_signup_consents
 
 
 # 의사 회원가입(승인 신청) - D-03, D-04
@@ -58,19 +59,23 @@ async def search_hospitals(
 
 
 # 의사 승인 신청 (D-03)
+# - 가입 필수 동의를 마친 회원만 신청할 수 있다. (require_signup_consents)
+# - licenseConsent(의사 면허 정보 수집·이용 동의)가 true여야 한다. 신청과 함께 동의 기록이 저장된다.
 @router.post(
     "/verifications",
     summary="의사 승인 신청",
     status_code=status.HTTP_201_CREATED,
     response_model=ApiResponseDTO[DoctorVerificationResponseDTO],
     responses={
+        400: error_example("의사 면허 정보 동의 없음", "의사 면허 정보 수집·이용 동의가 필요합니다."),
+        403: error_example("가입 필수 동의 없음", "CONSENT_REQUIRED 필수 동의가 필요합니다."),
         404: error_example("병원이 없음", "병원이 존재하지 않습니다."),
         409: error_example("이미 의사이거나 대기 중인 신청이 있음", "승인 대기 중인 신청이 이미 있습니다.")
     }
 )
 async def apply(
     verification: DoctorVerificationCreateDTO,
-    current_user: UserClaimDTO = Depends(get_current_user),
+    current_user: UserClaimDTO = Depends(require_signup_consents),
     service: DoctorVerificationService = Depends(get_doctor_verification_service)
 ):
     created = await service.apply(current_user, verification)

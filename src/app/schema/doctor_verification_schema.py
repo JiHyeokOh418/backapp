@@ -15,11 +15,14 @@ class HospitalResponseDTO(BaseDTO):
 
 # 의사 승인 신청 (D-03)
 # - license_file_url: 면허 사본 저장 위치가 미정(ERD)이라 업로드된 경로를 문자열로만 받는다.
+# - license_consent: 의사 면허 정보 수집·이용 동의 (true가 아니면 400). doctor_verifications 컬럼이 아니라
+#   user_consents에 DOCTOR_LICENSE 행으로 기록한다.
 class DoctorVerificationCreateDTO(BaseDTO):
     hospital_id: int
     license_number: str = Field(min_length=1, max_length=50)
     specialty: str | None = Field(default=None, max_length=50)
     license_file_url: str | None = Field(default=None, max_length=500)
+    license_consent: bool = False
 
 
 # 반려 요청 (관리자)

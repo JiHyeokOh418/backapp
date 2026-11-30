@@ -8,7 +8,7 @@ class SocialLoginRequestDTO(BaseModel):
     email: str
     social_provider: UserSocialProvider
     social_id: str
-    name: str | None = None  # 제공자가 준 이름 (동의 거부 등으로 없으면 None -> 가입 시 대체값)
+    name: str | None = None  # 제공자가 준 이름 (동의하지 않았거나 없으면 None)
 
 
 # 쿠키에서 꺼낸 토큰 묶음

@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from fastapi import Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from app.repository.doctor_verification_repository import (
@@ -6,6 +7,8 @@ from app.repository.doctor_verification_repository import (
 from app.models.doctor_verification_model import DoctorVerification
 from app.enums.user_enum import UserRole
 from app.enums.doctor_verification_enum import DoctorVerificationStatus
+from app.enums.consent_enum import ConsentType
+from app.service.consent_service import CONSENT_POLICIES
 from app.schema.user_schema import UserClaimDTO
 from app.schema.doctor_verification_schema import (
     HospitalResponseDTO,
@@ -13,6 +16,8 @@ from app.schema.doctor_verification_schema import (
     DoctorVerificationResponseDTO,
     MyVerificationResponseDTO,
 )
+
+KST = timezone(timedelta(hours=9)) # UTC+9
 
 
 # 의사 승인 흐름 (결정: 관리자가 면허 확인 후 승인 -> role=doctor, 승인 후 재로그인)
@@ -63,8 +68,18 @@ class DoctorVerificationService:
 
 
     # 2. 의사 승인 신청
+    # - 의사 면허 정보 수집·이용 동의(license_consent)가 없으면 400
     # - 이미 의사이거나 대기 중인 신청이 있으면 409
+    # - 동의 행(DOCTOR_LICENSE)은 신청 저장과 같은 트랜잭션으로 user_consents에 기록한다.
     async def apply(self, current_user: UserClaimDTO, verification: DoctorVerificationCreateDTO) -> DoctorVerificationResponseDTO:
+        now = datetime.now(KST)
+
+        if verification.license_consent is not True:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="의사 면허 정보 수집·이용 동의가 필요합니다."
+            )
+
         if current_user.role == UserRole.DOCTOR:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -85,7 +100,16 @@ class DoctorVerificationService:
             raise pending_conflict
 
         try:
-            verification_id = await self.repo.create_verification(current_user.id, verification.model_dump())
+            # license_consent는 doctor_verifications 컬럼이 아니므로 신청 데이터에서 뺀다.
+            consent_row = {
+                "consent_type": ConsentType.DOCTOR_LICENSE,
+                "version": CONSENT_POLICIES[ConsentType.DOCTOR_LICENSE]["version"],
+                "agreed": True,
+                "created_at": now
+            }
+            verification_id = await self.repo.create_verification(
+                current_user.id, verification.model_dump(exclude={"license_consent"}), consent_row
+            )
         except IntegrityError:
             # 동시에 두 번 신청한 경우 (pending 부분 유니크 인덱스)
             raise pending_conflict

@@ -1,12 +1,14 @@
+import asyncio
 import json
 import logging
 from dataclasses import replace
-from datetime import datetime
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, NoReturn
 
 from fastapi import Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.llm_call import llm_call
 from app.llm_call.llm_call import (
@@ -53,6 +55,7 @@ from app.schema.llm_schema import (
     MessageResponseDTO,
     MessageListResponseDTO,
     SendMessageResponseDTO,
+    DailySessionRunResultDTO,
 )
 
 # LLM 호출 + 검증을 반복하는 최대 횟수 (첫 호출 1회 + 재시도 1회)
@@ -74,6 +77,22 @@ EMOTION_FIELDS = ("anger", "joy", "anxiety", "embarrassment", "sadness", "hurt")
 
 # RAG 검색 질의에 합칠 최근 사용자 발화 수 ("네", "가끔요" 같은 짧은 답만으로는 검색이 어렵다)
 RAG_QUERY_USER_TURNS = 3
+
+# 일일 세션 자동 생성 (스케줄러, create_daily_sessions)
+# - 상담 템플릿: checklist_items.id 목록. 배열 순서가 sort_order가 되고, 모두 필수 항목으로 넣는다.
+# - 프론트는 세션 체크리스트의 id로 일반 상담 / 척도(PHQ-9) 상담을 구분한다.
+# TODO: checklist_items에 아래 id로 항목이 들어간다는 가정. 시드 확정 후 id 확인 필요
+BASIC_COUNSEL_CHECKLIST = [1, 2, 3, 4, 5]                 # 기본 상담 (안부, 수면시간, 기분 등)
+PHQ_COUNSEL_CHECKLIST = [6, 7, 8, 9, 10, 11, 12, 13, 14]  # PHQ-9 상담 (9문항)
+
+# PHQ-9 주기: 마지막으로 PHQ-9 세션을 등록한 날부터 14일마다 (PHQ-9는 "지난 2주간"을 묻는 검사)
+PHQ_INTERVAL_DAYS = 14
+
+# 방치된 ACTIVE 세션 정리 유예: 마감(expires_at) 후 1시간까지는 진행 중인 상담을 끊지 않는다.
+STALE_ACTIVE_GRACE = timedelta(hours=1)
+
+# 일일 세션 스케줄러 실행 간격 (00시 직후 첫 실행에 그날 세션을 만들고, 이후 실행은 낮에 가입한 환자 몫을 채운다)
+DAILY_SESSION_INTERVAL_SECONDS = 600
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +164,8 @@ class LlmService:
     #   sort_order는 NOT NULL이라, 요청에 없으면 요청 목록의 순서(1부터)로 채운다.
     # - summary_status는 넣지 않는다. (null, 세션이 종료될 때 PENDING이 된다)
     # - 한 트랜잭션으로 묶어 commit
+    # - 참고: 상담 세션은 일일 스케줄러(create_daily_sessions)가 매일 00~24시로 만든다. 지금은 프론트에서 부르지 않고 남겨 둔 함수다.
+    #   스케줄러 세션이 하루를 모두 차지하므로, 오늘 세션이 이미 있는 날짜로 부르면 접속 기간 중복(409)이 된다.
     async def create_scheduled_session(
         self,
         doctor_id: int,
@@ -1342,15 +1363,125 @@ class LlmService:
         return count
 
 
-    # 방치 세션 처리 (예외 상황, 지금은 다루지 않는다)
+    # 방치 세션 처리
     # - 설계: AI 상담은 접속하면 끝날 때까지 진행하고, 중간에 나가면 세션을 종료한다. (end_session)
     # - expires_at(필수)은 최초 접속(start_session) 때 한 번만 검증한다. 시작한 뒤에는 expires_at을 다시 검증하지 않는다.
     # - 세션 상태(status)는 외부 표시용이다. 접속 가능 여부의 검증 기준으로 쓰지 않는다.
-    # TODO: 이탈 통지가 오지 않는 경우(앱 강제 종료, 네트워크 끊김)는 아직 처리하지 않는다.
-    #   그런 세션은 ACTIVE로 남아, 환자당 ACTIVE 1개 제약(exists_active_session, uix_chat_sessions_user_active) 때문에
-    #   다음 세션 시작(start_session)이 409가 된다. expires_at은 시작할 때만 검증하므로 7번에서도 잡히지 않는다.
-    #   처리 방안 후보: 마지막 메시지 이후 일정 시간이 지나면 ENDED / TIMEOUT으로 정리,
-    #   또는 start_session에서 남아 있는 ACTIVE 세션을 먼저 닫고 새 세션을 연다.
+    # - 이탈 통지가 오지 않은 세션(앱 강제 종료, 네트워크 끊김)은 ACTIVE로 남아 다음 세션 시작을 409로 막는다.
+    #   (환자당 ACTIVE 1개 제약: exists_active_session, uix_chat_sessions_user_active)
+    #   -> 8번(create_daily_sessions)이 마감 + STALE_ACTIVE_GRACE(1시간)가 지난 ACTIVE 세션을 ENDED / TIMEOUT으로 정리한다.
+
+
+    # 8. 스케줄러: 일일 세션 자동 생성 (모든 환자 일괄, 한 트랜잭션)
+    # - 오늘(KST) 00:00 ~ 내일 00:00 접속 가능한 세션을, 오늘 기간에 세션이 없는 환자 모두에게 만든다.
+    #   반복 실행해도 이미 세션이 있는 환자는 빠지므로 중복 생성되지 않는다. (서버가 00시에 꺼져 있었거나 낮에 가입한 환자도 채워진다)
+    # - 상담 종류는 날짜로만 정한다. (환자 개개인의 이력은 보지 않는다)
+    #   PHQ-9 날: PHQ-9 세션을 마지막으로 등록한 날이 오늘이거나 PHQ_INTERVAL_DAYS 이상 지났으면 (한 번도 없었으면 오늘)
+    #   그 밖의 날은 기본 상담. 하루에 세션은 1개라 PHQ-9 날에는 기본 상담 대신 PHQ-9 상담이 등록된다.
+    # - 같은 실행에서 함께 정리한다.
+    #   (1) 방치된 ACTIVE 세션: 마감 + 1시간이 지났으면 ENDED / TIMEOUT. 요약이 없으면 summary_status=PENDING으로 두고,
+    #       commit 뒤에 루프(run_daily_session_loop)가 사후요약을 만든다.
+    #   (2) 마감이 지난 예정 세션: MISSED (process_session_timeouts와 같은 처리)
+    # - 템플릿 체크리스트 id가 DB에 없거나 비활성이면 세션은 만들지 않고 로그만 남긴다. (정리 작업은 그대로 commit)
+    async def create_daily_sessions(self, now: datetime | None = None) -> DailySessionRunResultDTO:
+        now = (now or datetime.now(KST)).astimezone(KST)
+        try:
+            if not await self.repo.try_acquire_daily_session_lock():
+                await self.repo.rollback() # 트랜잭션만 닫는다.
+                return DailySessionRunResultDTO(lock_acquired=False)
+
+            # (1) 방치된 ACTIVE 세션 정리
+            summary_session_ids: list[int] = []
+            stale_sessions = await self.repo.find_stale_active_sessions(now - STALE_ACTIVE_GRACE)
+            for session in stale_sessions:
+                fields: dict[str, Any] = {
+                    "status": ChatSessionStatus.ENDED,
+                    "end_reason": ChatSessionEndReason.TIMEOUT,
+                    "ended_at": now,
+                }
+                # 사후요약은 아직 없을 때만 만든다. (summary_status가 이미 있으면 건드리지 않는다)
+                if session.summary_status is None:
+                    fields["summary_status"] = ChatSessionSummaryStatus.PENDING
+                    summary_session_ids.append(session.id)
+                await self.repo.update_session(session, **fields)
+
+            # (2) 마감 지난 예정 세션 -> MISSED
+            missed_count = await self.repo.expire_scheduled_sessions(now)
+
+            # (3) 오늘 세션 생성
+            day_start = datetime.combine(now.date(), time.min, tzinfo=KST)
+            day_end = day_start + timedelta(days=1)
+            created_count = 0
+            is_phq_day: bool | None = None
+
+            user_ids = await self.repo.find_patient_ids_without_session(day_start, day_end)
+            if user_ids:
+                last_phq_at = await self.repo.find_latest_scheduled_at_with_items(PHQ_COUNSEL_CHECKLIST)
+                is_phq_day = self._is_phq_day(now.date(), last_phq_at)
+                item_ids = PHQ_COUNSEL_CHECKLIST if is_phq_day else BASIC_COUNSEL_CHECKLIST
+
+                if await self._is_valid_template(item_ids):
+                    created_count = await self._create_sessions_for(user_ids, item_ids, day_start, day_end)
+                else:
+                    logger.error(
+                        "일일 세션 템플릿의 체크리스트 항목이 없거나 비활성이라 세션을 만들지 않았습니다. (item_ids=%s)",
+                        item_ids
+                    )
+
+            await self.repo.commit()
+        except Exception as error:
+            await self._rollback_and_raise(error)
+
+        return DailySessionRunResultDTO(
+            lock_acquired=True,
+            created_count=created_count,
+            is_phq_day=is_phq_day,
+            timed_out_count=len(stale_sessions),
+            missed_count=missed_count,
+            summary_session_ids=summary_session_ids,
+        )
+
+
+    # 8-1. 일일 세션 내부: 오늘이 PHQ-9 날인지 (순수 함수)
+    # - 마지막 등록일이 오늘이면 True: 같은 날 다시 실행돼도(낮에 가입한 환자 등) 그날은 모두 PHQ-9로 맞춘다.
+    @staticmethod
+    def _is_phq_day(today: date, last_phq_at: datetime | None) -> bool:
+        if last_phq_at is None:
+            return True
+        last_date = last_phq_at.astimezone(KST).date()
+        return last_date == today or (today - last_date).days >= PHQ_INTERVAL_DAYS
+
+
+    # 8-2. 일일 세션 내부: 템플릿의 체크리스트 id가 모두 DB에 있고 활성인지
+    async def _is_valid_template(self, item_ids: list[int]) -> bool:
+        items = await self.repo.find_checklist_items(item_ids)
+        return len(items) == len(set(item_ids)) and all(item.is_active for item in items)
+
+
+    # 8-3. 일일 세션 내부: 환자들에게 세션 + 체크리스트 생성 (flush까지, commit은 8번에서)
+    # - prev_session_id: 환자별 가장 최근 세션 요약의 세션 (create_scheduled_session과 같은 규칙, 없으면 None)
+    async def _create_sessions_for(
+        self, user_ids: list[int], item_ids: list[int], day_start: datetime, day_end: datetime
+    ) -> int:
+        prev_session_ids = await self.repo.find_latest_summary_session_ids(user_ids)
+        sessions = [
+            ChatSession(
+                user_id=user_id,
+                prev_session_id=prev_session_ids.get(user_id),
+                status=ChatSessionStatus.SCHEDULED,
+                session_type=ChatSessionType.COUNSELING,
+                scheduled_at=day_start,
+                expires_at=day_end,
+            )
+            for user_id in user_ids
+        ]
+        await self.repo.create_sessions(sessions) # flush로 id가 채워진다.
+        await self.repo.bulk_create_session_checklist([
+            {"session_id": session.id, "item_id": item_id, "required": True, "sort_order": index}
+            for session in sessions
+            for index, item_id in enumerate(item_ids, start=1)
+        ])
+        return len(sessions)
 
 
 
@@ -1366,6 +1497,35 @@ async def run_session_summary(session_id: int) -> None:
             await service.create_session_summary(session_id)
     except Exception:
         logger.exception("세션 사후요약 생성 실패 (session_id=%s)", session_id)
+
+
+# 일일 세션 스케줄러 (일정 알림·진료 요청 무응답 스케줄러와 같은 방식: asyncio 루프 + advisory lock)
+# - main.py lifespan의 background_tasks에 등록해서 쓴다.
+# - 루프마다 세션을 새로 연다. (오래 열어 둔 세션·트랜잭션이 남지 않게)
+# - TIMEOUT으로 정리한 세션의 사후요약은 생성 트랜잭션을 commit한 뒤에 하나씩 만든다. (LLM 호출 동안 잠금을 잡지 않는다)
+async def run_daily_session_loop(
+    session_factory: async_sessionmaker[AsyncSession],
+    interval_seconds: int = DAILY_SESSION_INTERVAL_SECONDS
+) -> None:
+    while True:
+        try:
+            async with session_factory() as db:
+                service = LlmService(LlmRepository(db), RagService(RagRepository(db)))
+                result = await service.create_daily_sessions()
+
+            if result.created_count or result.timed_out_count or result.missed_count:
+                print(
+                    f"일일 세션: 생성 {result.created_count}건 (PHQ-9: {result.is_phq_day}), "
+                    f"방치 정리 {result.timed_out_count}건, 미접속 {result.missed_count}건"
+                )
+
+            for session_id in result.summary_session_ids:
+                await run_session_summary(session_id) # 예외를 밖으로 던지지 않는다.
+
+        except Exception:
+            logger.exception("일일 세션 스케줄러 실행 중 오류")
+
+        await asyncio.sleep(interval_seconds)
 
 
 # 레포지토리 주입 팩토리 함수

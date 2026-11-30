@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from app.models.doctor_verification_model import DoctorVerification
     from app.models.patient_chart_model import PatientChart
     from app.models.care_relation_model import CareRelation
+    from app.models.user_consent_model import UserConsent
     from app.models.chat_session_model import ChatSession
     from app.models.assessment_result_model import AssessmentResult
     from app.models.risk_event_model import RiskEvent
@@ -229,5 +230,9 @@ class User(Base):
     )
     user_mission_logs: Mapped[list["UserMissionLog"]] = relationship(
         "UserMissionLog", back_populates="user",
+        cascade="all, delete-orphan", passive_deletes=True
+    )
+    consents: Mapped[list["UserConsent"]] = relationship(
+        "UserConsent", back_populates="user",
         cascade="all, delete-orphan", passive_deletes=True
     )

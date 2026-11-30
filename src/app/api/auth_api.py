@@ -79,7 +79,7 @@ async def google_login_callback(
         "email": user.get("email"),
         "social_provider": UserSocialProvider.GOOGLE.value,
         "social_id": user.get("sub"),
-        "name": user.get("name")
+        "name": user.get("name")  # scope "profile"에 포함
     }
 
     return await _handle_social_login_or_join(user_params, auth_service)
@@ -140,7 +140,8 @@ async def kakao_login_callback(
         "email": kakao_account.get("email"),
         "social_provider": UserSocialProvider.KAKAO.value,
         "social_id": str(user.get("id")),
-        "name": kakao_account.get("name")  # 카카오 '이름' 동의항목 (비즈 앱 설정 필요)
+        # 실명(name)은 비즈 앱 동의항목이라 없을 수 있다 -> 없으면 프로필 닉네임
+        "name": kakao_account.get("name") or (kakao_account.get("profile") or {}).get("nickname")
     }
 
     return await _handle_social_login_or_join(user_params, auth_service)
@@ -201,7 +202,7 @@ async def naver_login_callback(
         "email": user.get("email"),
         "social_provider": UserSocialProvider.NAVER.value,
         "social_id": str(user.get("id")),
-        "name": user.get("name")  # 네이버 '이름' 제공항목 (개발자센터 설정 필요)
+        "name": user.get("name") or user.get("nickname")  # 이름 미동의 시 별명
     }
 
     return await _handle_social_login_or_join(user_params, auth_service)

@@ -15,6 +15,16 @@ TOKEN_BLACKLIST_PREFIX = os.getenv("TOKEN_BLACKLIST_PREFIX", "blacklist:")
 REFRESH_TOKEN_PREFIX = os.getenv("REFRESH_TOKEN_PREFIX", "refresh_token:")
 OAUTH_STATE_PREFIX = os.getenv("OAUTH_STATE_PREFIX", "oauth_state:")
 
+NAME_MAX_LENGTH = 50  # users.name String(50)
+
+
+# 소셜 제공자가 준 이름 정리: 앞뒤 공백 제거, 50자까지만, 비어 있으면 None (-> 레포지토리가 '익명유저{id}'로 채움)
+def clean_social_name(name: str | None) -> str | None:
+    if not isinstance(name, str):
+        return None
+    name = name.strip()[:NAME_MAX_LENGTH].strip()
+    return name or None
+
 # 예외처리
 # 트랜잭션 관리
 class AuthService:
@@ -111,7 +121,7 @@ class AuthService:
                 email=social_user.email,
                 social_provider=social_user.social_provider,
                 social_id=social_user.social_id,
-                name=social_user.name
+                name=clean_social_name(social_user.name)
             )
             claims = await self.user_service.join(new_user)
 

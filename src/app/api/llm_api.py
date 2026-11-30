@@ -13,6 +13,8 @@ from app.schema.llm_schema import (
 )
 from app.schema.common_schema import ApiResponseDTO
 from app.dependencie.auth_dependency import get_current_user, get_current_doctor
+from app.dependencie.consent_dependency import require_consents
+from app.enums.consent_enum import ConsentType
 
 
 # AI 상담(LLM) API
@@ -38,6 +40,15 @@ LLM_FAILED = error_example("LLM 답변 생성 실패 (재시도 포함)", "llm�
 NOT_IN_CHARGE = error_example("의사가 아니거나 담당 환자가 아님", "담당 환자가 아닙니다.")
 INVALID_CHECKLIST = error_example("체크리스트 항목 오류", "존재하지 않거나 사용할 수 없는 체크리스트 항목이 포함되어 있습니다.")
 PERIOD_OVERLAP = error_example("기존 세션과 접속 기간이 겹침", "해당 환자의 다른 세션과 접속 기간이 겹칩니다.")
+AI_CONSENT_REQUIRED = error_example(
+    "AI 분석·국외 이전 동의 없음",
+    "CONSENT_REQUIRED AI 분석 (일기·상담 대화), 국외 이전 (해외 AI API로 일기·상담 대화 전송) 동의가 필요합니다."
+)
+
+# 상담 대화는 app/llm_call/llm_call.py에서 해외 AI API(anthropic)를 호출하므로
+# AI 분석 + 국외 이전 동의가 있어야 세션을 시작하고 메시지를 보낼 수 있다.
+# (조회·이탈 종료는 동의를 철회한 뒤에도 할 수 있도록 막지 않는다)
+CHAT_CONSENTS = require_consents(ConsentType.AI_ANALYSIS, ConsentType.OVERSEAS_TRANSFER)
 
 
 # ============================================================
@@ -89,7 +100,8 @@ async def get_past_sessions(
     "/sessions/{session_id}/start",
     summary="상담 세션 시작",
     response_model=ApiResponseDTO[ChatSessionResponseDTO],
-    responses={400: NOT_ACCESS_TIME, 404: SESSION_NOT_FOUND, 409: NOT_STARTABLE}
+    responses={400: NOT_ACCESS_TIME, 403: AI_CONSENT_REQUIRED, 404: SESSION_NOT_FOUND, 409: NOT_STARTABLE},
+    dependencies=[Depends(CHAT_CONSENTS)]
 )
 async def start_session(
     session_id: int,
@@ -166,7 +178,8 @@ async def get_messages(
     summary="상담 메시지 전송",
     status_code=status.HTTP_200_OK,
     response_model=ApiResponseDTO[SendMessageResponseDTO],
-    responses={404: SESSION_NOT_FOUND, 409: NOT_ACTIVE, 502: LLM_FAILED}
+    responses={403: AI_CONSENT_REQUIRED, 404: SESSION_NOT_FOUND, 409: NOT_ACTIVE, 502: LLM_FAILED},
+    dependencies=[Depends(CHAT_CONSENTS)]
 )
 async def send_message(
     session_id: int,
@@ -219,3 +232,17 @@ async def create_scheduled_session(
         message="예정 상담 세션 생성 완료",
         data=session
     )
+
+
+# TODO: 의사에게 상담 데이터를 보내는 API (doctor_api.py, 담당자와 협의 필요)
+# - 상담 세션은 이제 일일 스케줄러(llm_service.create_daily_sessions)가 만든다. 위 5번(의사 예정 세션 생성)은 프론트에서 부르지 않고 남겨 둔다.
+# - 필요한 API 두 개 중 doctor_api.py에 이미 비슷한 것이 있다.
+#   (1) 유저 id -> 이전 세션 목록: GET /doctor/patients/{patient_id}/chat-sessions
+#       지금은 시작한 세션(started_at 있음)만 나온다. 미접속(MISSED) 세션도 보여 줄지 정해야 한다.
+#   (2) 세션 id -> 메시지 + 세션 체크리스트 + 감정분석 + 위험분석: GET /doctor/chat-sessions/{session_id}
+#       메시지·메시지별 감정분석·메시지별 위험 등급·사후요약은 있다. 아래 두 가지가 없다.
+#       - 세션 체크리스트 (session_checklist + checklist_items). 프론트가 체크리스트 id로 일반 상담 / PHQ-9 상담을 구분하므로 item_id가 필요하다.
+#         llm_repository.find_session_checklist(session_id)를 그대로 쓸 수 있다.
+#       - 위험분석 행 전체 (risk_events: level, category, evidence, status 등). 지금은 메시지별 최고 등급만 내려간다.
+#         llm_repository.find_session_risk_events(session_id)를 그대로 쓸 수 있다.
+#   기존 응답 필드는 그대로 두고 ChatSessionDetailResponseDTO에 checklists, risk_events 필드를 추가하는 방식을 제안한다.
