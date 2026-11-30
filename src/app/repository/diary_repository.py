@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from sqlalchemy import select, update, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import Depends
@@ -6,6 +6,8 @@ from app.infrastructure.postgresql import get_postgresql_db
 
 # 모델, ORM
 from app.models.diary_model import Diary
+from app.models.emotion_record_model import EmotionRecord
+from app.models.user_model import User
 
 
 # 마음 일기 DB 접근 (조회/저장만 담당, 비즈니스 규칙은 service에서 처리)
@@ -86,6 +88,39 @@ class DiaryRepository:
         result = await self.db.execute(query)
         await self.db.commit()
         return result.rowcount > 0
+
+
+    # 6. 해당 날짜들의 내 감정 기록 (삭제 제외)
+    # - 환자 본인 화면이라 is_shared(의사 공유 여부)는 보지 않는다.
+    async def find_emotion_records(self, user_id: int, dates: list[date]) -> list[EmotionRecord]:
+        if not dates:
+            return []
+
+        query = select(EmotionRecord).where(
+            EmotionRecord.user_id == user_id,
+            EmotionRecord.deleted_at.is_(None),
+            EmotionRecord.record_date.in_(dates)
+        )
+        result = await self.db.execute(query)
+        return list(result.scalars().all())
+
+
+    # 7. 닉네임 조회
+    async def find_nickname(self, user_id: int) -> str | None:
+        return await self.db.scalar(select(User.nickname).where(User.id == user_id))
+
+    # 8. 일기 수 (= 도장 수) - 삭제한 일기 제외, 기간(start 이상 end 미만) 선택
+    async def count_diaries(
+        self, user_id: int, start: datetime | None = None, end: datetime | None = None
+    ) -> int:
+        conditions = [Diary.user_id == user_id, Diary.deleted_at.is_(None)]
+        if start is not None:
+            conditions.append(Diary.diary_date >= start)
+        if end is not None:
+            conditions.append(Diary.diary_date < end)
+
+        total = await self.db.scalar(select(func.count()).select_from(Diary).where(*conditions))
+        return total or 0
 
 
 
