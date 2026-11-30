@@ -18,6 +18,8 @@ from app.schema.doctor_schema import AppointmentDetailResponseDTO
 from app.schema.common_schema import ApiResponseDTO
 from app.enums.care_request_enum import CareRequestStatus
 from app.dependencie.auth_dependency import get_current_user, get_current_doctor
+from app.dependencie.consent_dependency import require_consents
+from app.enums.consent_enum import ConsentType
 
 
 # 진료 연결 API (연결-01 ~ 연결-10)
@@ -40,6 +42,14 @@ REQUEST_NOT_FOUND = error_example("요청이 없거나 본인 요청이 아님",
 NO_DOCTOR_PROFILE = error_example("의사 프로필 없음", "의사 프로필이 없습니다.")
 NOT_CHAT_MEMBER = error_example("요청한 환자나 연결된 병원 의사가 아님", "채팅 참여자가 아닙니다.")
 REQUEST_NOT_EXISTS = error_example("요청 없음", "진료 요청이 존재하지 않습니다.")
+# 기능별 동의 (없으면 403 "CONSENT_REQUIRED {항목 이름} 동의가 필요합니다.") (요청을 만들 때만 검사한다. 취소·조회·채팅은 동의를 철회한 뒤에도 정리할 수 있도록 막지 않는다)
+# - 근처 병원 진료 요청: 의료진 제공 + 근처 병원 정보 제공 + 위치정보
+#   (CareRequestCreateDTO는 latitude·longitude가 필수이고 항상 근처 병원 모드라서 위치정보 동의를 항상 확인한다)
+NEARBY_REQUEST_CONSENTS = require_consents(
+    ConsentType.MEDICAL_STAFF_SHARING, ConsentType.NEARBY_HOSPITAL_SHARING, ConsentType.LOCATION
+)
+# - 담당 의사에게 빠른 진료 요청 / 진료 후 담당 의사 등록: 의료진 제공
+MEDICAL_STAFF_CONSENTS = require_consents(ConsentType.MEDICAL_STAFF_SHARING)
 
 # 요청 결과 상태별 안내 문구 (위기 상태여도 위험도 문구는 쓰지 않는다, 공통-05)
 CREATE_MESSAGES = {
@@ -63,7 +73,8 @@ CREATE_MESSAGES = {
     responses={
         403: NOT_PATIENT,
         409: error_example("진행 중인 요청이 있음", "진행 중인 진료 요청이 있습니다."),
-    }
+    },
+    dependencies=[Depends(NEARBY_REQUEST_CONSENTS)]
 )
 async def create_care_request(
     dto: CareRequestCreateDTO,
@@ -134,7 +145,8 @@ async def cancel_care_request(
     responses={
         403: NOT_PATIENT,
         409: error_example("진행 중인 요청이 있음 / 담당 의사 없음", "담당 의사가 없습니다."),
-    }
+    },
+    dependencies=[Depends(MEDICAL_STAFF_CONSENTS)]
 )
 async def create_direct_care_request(
     dto: CareRequestDirectCreateDTO,
@@ -160,7 +172,8 @@ async def create_direct_care_request(
         403: NOT_PATIENT,
         404: error_example("예약이 없거나 내 예약이 아님", "예약이 존재하지 않습니다."),
         409: error_example("진료를 마치지 않은 예약", "진료를 마친 예약만 선택할 수 있습니다."),
-    }
+    },
+    dependencies=[Depends(MEDICAL_STAFF_CONSENTS)]
 )
 async def register_after_visit(
     appointment_id: int,

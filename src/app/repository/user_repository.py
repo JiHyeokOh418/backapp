@@ -12,6 +12,7 @@ from app.models.appointment_change_model import AppointmentChange
 from app.models.schedule_model import Schedule
 from app.models.doctor_verification_model import DoctorVerification
 from app.models.doctor_profile_model import DoctorProfile
+from app.models.user_consent_model import UserConsent
 from app.enums.user_enum import UserSocialProvider
 from app.enums.care_request_enum import CareRequestStatus
 from app.enums.appointment_enum import AppointmentStatus
@@ -19,6 +20,7 @@ from app.enums.appointment_change_enum import AppointmentChangeType
 from app.enums.common_enum import RequestedBy
 from app.enums.doctor_verification_enum import DoctorVerificationStatus
 from app.repository.care_request_repository import ACTIVE_STATUSES
+from app.repository.consent_repository import select_latest_consents
 from app.schema.user_schema import UserCreateDTO, UserClaimDTO
 from sqlalchemy import insert, select, update, delete, func
 
@@ -27,6 +29,9 @@ KST = timezone(timedelta(hours=9)) # UTC+9
 # 탈퇴 시 users에 남기는 값
 WITHDRAWN_SOCIAL_ID_PREFIX = "withdrawn_"  # social_id = "withdrawn_{id}" (NOT NULL + 재가입 시 unique 충돌 회피)
 WITHDRAWN_NAME = "탈퇴 회원"
+
+# 가입 시 소셜 제공자가 이름을 주지 않으면 users.name = "익명유저{id}"
+ANONYMOUS_NAME_PREFIX = "익명유저"
 
 # 탈퇴 시 취소하는 예약 상태 (아직 진료 전인 예약)
 CANCELLABLE_APPOINTMENT_STATUSES = (AppointmentStatus.BOOKED, AppointmentStatus.WAITING)
@@ -72,9 +77,15 @@ class UserRepository:
 
 
     # 3. 소셜 회원가입
+    # - users.name은 NOT NULL이다. 이름이 없으면 임시 값으로 넣은 뒤, 받은 id로 '익명유저{id}'를 채운다.
+    #   (id는 INSERT 후에야 알 수 있다. 두 쿼리는 같은 트랜잭션이라 commit 1번)
     async def create_user(self, user: UserCreateDTO) -> UserClaimDTO:
         # pydantic -> dict
         new_user = user.model_dump()
+        has_name = bool(new_user.get("name"))
+        if not has_name:
+            new_user["name"] = ANONYMOUS_NAME_PREFIX
+
         query = (
             insert(User)
             .values(**new_user)
@@ -88,6 +99,14 @@ class UserRepository:
         result = await self.db.execute(query)
         # 필요한 값을 리턴(id, email, role, social_provider)
         id, email, role, social_provider = result.first()
+
+        # 이름이 없으면 '익명유저{id}'
+        if not has_name:
+            await self.db.execute(
+                update(User)
+                .where(User.id == id)
+                .values(name=f"{ANONYMOUS_NAME_PREFIX}{id}")
+            )
 
         payload = {
             "id": id,
@@ -204,9 +223,29 @@ class UserRepository:
         return [(patient_id, scheduled_at) for _, patient_id, scheduled_at in appointments]
 
 
+    # 5-0-2. 공통: 동의 철회 기록
+    # - 소프트 삭제라 user_consents가 남으므로, 현재 동의 상태인 항목(타입별 최신 행 agreed=True)마다 agreed=False 행을 추가한다.
+    # - version은 그 행의 version 그대로, created_at은 탈퇴 시각(now)
+    async def _withdraw_all_consents(self, id: int, now: datetime) -> None:
+        result = await self.db.execute(select_latest_consents(id))
+        rows = [
+            {
+                "user_id": id,
+                "consent_type": consent.consent_type,
+                "version": consent.version,
+                "agreed": False,
+                "created_at": now
+            }
+            for consent in result.scalars().all()
+            if consent.agreed
+        ]
+        if rows:
+            await self.db.execute(insert(UserConsent), rows)
+
+
     # 5-1. 환자 탈퇴
     # 1) users 업데이트  2) 진행 중인 진료 요청 취소  3) 담당 관계 종료
-    # 4) 다가오는 예약 취소  5) 대기 중인 의사 인증 신청 반려  6) commit
+    # 4) 다가오는 예약 취소  5) 대기 중인 의사 인증 신청 반려  6) 동의 철회 기록  7) commit
     async def withdraw_patient(self, id: int) -> bool:
         now = datetime.now(KST)
 
@@ -255,7 +294,10 @@ class UserRepository:
                 )
             )
 
-            # 6) commit
+            # 6) 동의 철회 기록
+            await self._withdraw_all_consents(id, now)
+
+            # 7) commit
             await self.db.commit()
             return True
 
@@ -266,7 +308,7 @@ class UserRepository:
 
     # 5-2. 의사 탈퇴
     # 1) users 업데이트  2) 담당 관계 종료  3) 다가오는 예약 취소  4) 이 의사를 지정한 진료 요청 취소
-    # 5) doctor_profiles 삭제 (병원 연결 후보에서 빠진다. 반드시 2) 이후)  6) commit
+    # 5) doctor_profiles 삭제 (병원 연결 후보에서 빠진다. 반드시 2) 이후)  6) 동의 철회 기록  7) commit
     # - Notification은 만들지 않는다. (환자 안내는 서비스가 Redis에 저장해 캐릭터 대화로 전달)
     # - doctor_verifications, doctor_memos, risk_events.reviewed_by 등 기록은 그대로 둔다.
     # - 반환: 실패 시 None, 성공 시 영향받은 환자별 결과
@@ -321,7 +363,10 @@ class UserRepository:
             # 5) doctor_profiles 삭제 (병원 연결 쿼리가 doctor_profiles 기준이라 후보에서 자동으로 빠진다)
             await self.db.execute(delete(DoctorProfile).where(DoctorProfile.user_id == id))
 
-            # 6) commit
+            # 6) 동의 철회 기록
+            await self._withdraw_all_consents(id, now)
+
+            # 7) commit
             await self.db.commit()
             return results
 
