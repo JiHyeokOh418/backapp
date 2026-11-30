@@ -85,7 +85,9 @@ RAG_QUERY_USER_TURNS = 3
 BASIC_COUNSEL_CHECKLIST = [1, 2, 3, 4, 5]                 # 기본 상담 (안부, 수면시간, 기분 등)
 PHQ_COUNSEL_CHECKLIST = [6, 7, 8, 9, 10, 11, 12, 13, 14]  # PHQ-9 상담 (9문항)
 
-# PHQ-9 주기: 마지막으로 PHQ-9 세션을 등록한 날부터 14일마다 (PHQ-9는 "지난 2주간"을 묻는 검사)
+# PHQ-9 주기 (환자 개개인 기준): 그 환자가 마지막으로 접속한 PHQ-9 상담의 접속일부터 14일마다
+# - PHQ-9는 "지난 2주간"을 묻는 검사. 접속하지 않고 MISSED가 되면 다음 날 다시 PHQ-9 (접속할 때까지)
+# - 신규 환자(접속한 PHQ-9가 없음)의 첫 상담은 PHQ-9. 사전문진(INTAKE)은 기준일에 넣지 않는다.
 PHQ_INTERVAL_DAYS = 14
 
 # 방치된 ACTIVE 세션 정리 유예: 마감(expires_at) 후 1시간까지는 진행 중인 상담을 끊지 않는다.
@@ -1375,14 +1377,16 @@ class LlmService:
     # 8. 스케줄러: 일일 세션 자동 생성 (모든 환자 일괄, 한 트랜잭션)
     # - 오늘(KST) 00:00 ~ 내일 00:00 접속 가능한 세션을, 오늘 기간에 세션이 없는 환자 모두에게 만든다.
     #   반복 실행해도 이미 세션이 있는 환자는 빠지므로 중복 생성되지 않는다. (서버가 00시에 꺼져 있었거나 낮에 가입한 환자도 채워진다)
-    # - 상담 종류는 날짜로만 정한다. (환자 개개인의 이력은 보지 않는다)
-    #   PHQ-9 날: PHQ-9 세션을 마지막으로 등록한 날이 오늘이거나 PHQ_INTERVAL_DAYS 이상 지났으면 (한 번도 없었으면 오늘)
-    #   그 밖의 날은 기본 상담. 하루에 세션은 1개라 PHQ-9 날에는 기본 상담 대신 PHQ-9 상담이 등록된다.
+    # - 상담 종류는 환자 개개인의 PHQ-9 접속 이력으로 정한다.
+    #   PHQ-9: 접속한 PHQ-9 상담이 없거나(신규 환자 첫 상담), 마지막 접속일부터 PHQ_INTERVAL_DAYS 이상 지났으면
+    #   그 밖의 환자는 기본 상담. 하루에 세션은 1개라 PHQ-9 대상에게는 기본 상담 대신 PHQ-9 상담이 등록된다.
+    #   접속 = started_at이 있음 (중간 이탈·TIMEOUT도 접속. 접속 없이 MISSED가 된 세션은 제외)
     # - 같은 실행에서 함께 정리한다.
     #   (1) 방치된 ACTIVE 세션: 마감 + 1시간이 지났으면 ENDED / TIMEOUT. 요약이 없으면 summary_status=PENDING으로 두고,
     #       commit 뒤에 루프(run_daily_session_loop)가 사후요약을 만든다.
     #   (2) 마감이 지난 예정 세션: MISSED (process_session_timeouts와 같은 처리)
-    # - 템플릿 체크리스트 id가 DB에 없거나 비활성이면 세션은 만들지 않고 로그만 남긴다. (정리 작업은 그대로 commit)
+    # - 템플릿 체크리스트 id가 DB에 없거나 비활성이면 그 템플릿 대상 환자의 세션은 만들지 않고 로그만 남긴다.
+    #   (다른 템플릿 대상 환자와 정리 작업은 그대로 commit)
     async def create_daily_sessions(self, now: datetime | None = None) -> DailySessionRunResultDTO:
         now = (now or datetime.now(KST)).astimezone(KST)
         try:
@@ -1411,22 +1415,18 @@ class LlmService:
             # (3) 오늘 세션 생성
             day_start = datetime.combine(now.date(), time.min, tzinfo=KST)
             day_end = day_start + timedelta(days=1)
-            created_count = 0
-            is_phq_day: bool | None = None
+            phq_count = 0
+            basic_count = 0
 
             user_ids = await self.repo.find_patient_ids_without_session(day_start, day_end)
             if user_ids:
-                last_phq_at = await self.repo.find_latest_scheduled_at_with_items(PHQ_COUNSEL_CHECKLIST)
-                is_phq_day = self._is_phq_day(now.date(), last_phq_at)
-                item_ids = PHQ_COUNSEL_CHECKLIST if is_phq_day else BASIC_COUNSEL_CHECKLIST
+                last_attended = await self.repo.find_last_attended_at_by_user(user_ids, PHQ_COUNSEL_CHECKLIST)
+                phq_users = [u for u in user_ids if self._is_phq_due(now.date(), last_attended.get(u))]
+                phq_user_set = set(phq_users)
+                basic_users = [u for u in user_ids if u not in phq_user_set]
 
-                if await self._is_valid_template(item_ids):
-                    created_count = await self._create_sessions_for(user_ids, item_ids, day_start, day_end)
-                else:
-                    logger.error(
-                        "일일 세션 템플릿의 체크리스트 항목이 없거나 비활성이라 세션을 만들지 않았습니다. (item_ids=%s)",
-                        item_ids
-                    )
+                phq_count = await self._create_sessions_if_valid(phq_users, PHQ_COUNSEL_CHECKLIST, day_start, day_end)
+                basic_count = await self._create_sessions_if_valid(basic_users, BASIC_COUNSEL_CHECKLIST, day_start, day_end)
 
             await self.repo.commit()
         except Exception as error:
@@ -1434,22 +1434,40 @@ class LlmService:
 
         return DailySessionRunResultDTO(
             lock_acquired=True,
-            created_count=created_count,
-            is_phq_day=is_phq_day,
+            created_count=phq_count + basic_count,
+            phq_count=phq_count,
+            basic_count=basic_count,
             timed_out_count=len(stale_sessions),
             missed_count=missed_count,
             summary_session_ids=summary_session_ids,
         )
 
 
-    # 8-1. 일일 세션 내부: 오늘이 PHQ-9 날인지 (순수 함수)
-    # - 마지막 등록일이 오늘이면 True: 같은 날 다시 실행돼도(낮에 가입한 환자 등) 그날은 모두 PHQ-9로 맞춘다.
+    # 8-1. 일일 세션 내부: 이 환자에게 오늘 PHQ-9를 줄 차례인지 (순수 함수)
+    # - last_attended_at: 그 환자가 마지막으로 접속한 PHQ-9 상담의 started_at (없으면 None -> 신규 환자, PHQ-9)
+    # - 접속일(KST 날짜)부터 PHQ_INTERVAL_DAYS 이상 지났으면 PHQ-9
     @staticmethod
-    def _is_phq_day(today: date, last_phq_at: datetime | None) -> bool:
-        if last_phq_at is None:
+    def _is_phq_due(today: date, last_attended_at: datetime | None) -> bool:
+        if last_attended_at is None:
             return True
-        last_date = last_phq_at.astimezone(KST).date()
-        return last_date == today or (today - last_date).days >= PHQ_INTERVAL_DAYS
+        last_date = last_attended_at.astimezone(KST).date()
+        return (today - last_date).days >= PHQ_INTERVAL_DAYS
+
+
+    # 8-1-1. 일일 세션 내부: 템플릿이 유효하면 대상 환자의 세션을 만든다 -> 만든 수
+    # - 템플릿 체크리스트 id가 DB에 없거나 비활성이면 만들지 않고 로그만 남긴다. (다른 템플릿 대상은 영향 없음)
+    async def _create_sessions_if_valid(
+        self, user_ids: list[int], item_ids: list[int], day_start: datetime, day_end: datetime
+    ) -> int:
+        if not user_ids:
+            return 0
+        if not await self._is_valid_template(item_ids):
+            logger.error(
+                "일일 세션 템플릿의 체크리스트 항목이 없거나 비활성이라 세션을 만들지 않았습니다. (item_ids=%s, 대상 %s명)",
+                item_ids, len(user_ids)
+            )
+            return 0
+        return await self._create_sessions_for(user_ids, item_ids, day_start, day_end)
 
 
     # 8-2. 일일 세션 내부: 템플릿의 체크리스트 id가 모두 DB에 있고 활성인지
@@ -1515,7 +1533,7 @@ async def run_daily_session_loop(
 
             if result.created_count or result.timed_out_count or result.missed_count:
                 print(
-                    f"일일 세션: 생성 {result.created_count}건 (PHQ-9: {result.is_phq_day}), "
+                    f"일일 세션: 생성 {result.created_count}건 (PHQ-9 {result.phq_count}, 기본 {result.basic_count}), "
                     f"방치 정리 {result.timed_out_count}건, 미접속 {result.missed_count}건"
                 )
 
