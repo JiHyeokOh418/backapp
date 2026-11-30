@@ -204,3 +204,18 @@ class SendMessageRequestDTO(BaseDTO):
         if not value:
             raise ValueError("메시지 내용을 입력하세요.")
         return value
+
+
+# ============================================================
+# 4. 스케줄러 실행 결과 (내부용, 프론트로 내려가지 않는다)
+# ============================================================
+
+# 일일 세션 스케줄러 1회 실행 결과 (create_daily_sessions)
+# - summary_session_ids: 이번에 TIMEOUT으로 정리한 세션 중 사후요약을 만들 세션 (commit 뒤에 만든다)
+class DailySessionRunResultDTO(BaseDTO):
+    lock_acquired: bool                 # 다른 워커가 실행 중이라 건너뛰었으면 False
+    created_count: int = 0              # 이번에 만든 세션 수
+    is_phq_day: bool | None = None      # 이번에 만든 세션이 PHQ-9 상담인지 (만들 대상이 없었으면 None)
+    timed_out_count: int = 0            # 방치된 ACTIVE 세션을 ENDED / TIMEOUT으로 정리한 수
+    missed_count: int = 0               # 마감이 지난 예정 세션을 MISSED로 바꾼 수
+    summary_session_ids: list[int] = Field(default_factory=list)
