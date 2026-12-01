@@ -14,7 +14,9 @@ from app.models.doctor_verification_model import DoctorVerification
 from app.models.user_consent_model import UserConsent
 from app.models.hospital_owner_model import HospitalOwner
 from app.models.owner_application_model import OwnerApplication
-from app.enums.admin_enum import VerificationRequestType
+from app.models.member_action_log_model import MemberActionLog
+from app.models.notification_model import Notification
+from app.enums.admin_enum import VerificationRequestType, MemberActorType, MemberActionTargetType, MemberAction
 from app.enums.user_enum import UserRole
 from app.enums.doctor_verification_enum import DoctorVerificationStatus
 from sqlalchemy import insert, select, update, exists
@@ -62,6 +64,13 @@ class DoctorVerificationRepository:
         query = select(exists().where(HospitalOwner.hospital_id == hospital_id))
         result = await self.db.execute(query)
         return result.scalar()
+
+
+    # 1-2. 병원 오너의 회원 id (없으면 None)
+    async def find_owner_user_id(self, hospital_id: int) -> int | None:
+        query = select(HospitalOwner.user_id).where(HospitalOwner.hospital_id == hospital_id)
+        result = await self.db.execute(query)
+        return result.scalar_one_or_none()
 
 
     # 2. 병원 존재 확인
@@ -170,6 +179,18 @@ class DoctorVerificationRepository:
         return [tuple(row) for row in result.all()]
 
 
+    # 7-1. 같은 회원의 다른 신청 (최근 신청부터) - 신청 상세의 history
+    async def find_user_history(self, user_id: int, exclude_id: int) -> list[VerificationRow]:
+        query = (
+            self._verification_query()
+            .where(DoctorVerification.user_id == user_id, DoctorVerification.id != exclude_id)
+            .order_by(DoctorVerification.created_at.desc(), DoctorVerification.id.desc())
+        )
+
+        result = await self.db.execute(query)
+        return [tuple(row) for row in result.all()]
+
+
     # 8. 관리자 id 조회 (관리자가 아니면 None)
     async def find_admin_id(self, user_id: int) -> int | None:
         query = select(Admin.id).where(Admin.user_id == user_id)
@@ -179,8 +200,15 @@ class DoctorVerificationRepository:
 
     # 9. 승인 (한 트랜잭션)
     # - 대기 중인 신청만 승인 -> users.role=doctor -> doctor_profiles 생성(이미 있으면 병원·분야 갱신)
+    # - 오너 신청(owner_applications 행 있음)이면 hospital_owners도 만든다. 병원에 이미 오너가 있거나
+    #   신청자가 다른 병원의 오너면 unique 위반(IntegrityError) -> 전체 rollback 후 다시 던진다.
+    # - member_action_logs에 처리 기록 1건 (action=approve)
+    # - 처리자: 관리자면 reviewed_by=admin_id, 오너면 admin_id=None이라 reviewed_by는 NULL
+    #   (reviewed_by는 admins.id FK라 오너 id를 넣을 수 없다. 오너 처리자는 처리 기록에 남는다)
     # - 이미 처리된 신청이면 False (동시에 두 관리자가 눌러도 한 번만 처리된다)
-    async def approve_verification(self, verification_id: int, admin_id: int) -> bool:
+    async def approve_verification(
+        self, verification_id: int, actor_user_id: int, actor_type: MemberActorType, admin_id: int | None
+    ) -> bool:
         now = datetime.now(KST)
         query = (
             update(DoctorVerification)
@@ -192,33 +220,56 @@ class DoctorVerificationRepository:
             .returning(DoctorVerification.user_id, DoctorVerification.hospital_id, DoctorVerification.specialty)
         )
 
-        row = (await self.db.execute(query)).first()
-        if not row:
-            await self.db.rollback()
-            return False
+        try:
+            row = (await self.db.execute(query)).first()
+            if not row:
+                await self.db.rollback()
+                return False
 
-        user_id, hospital_id, specialty = row
+            user_id, hospital_id, specialty = row
 
-        await self.db.execute(
-            update(User).where(User.id == user_id).values(role=UserRole.DOCTOR)
-        )
-
-        profile_query = pg_insert(DoctorProfile).values(
-            user_id=user_id, hospital_id=hospital_id, specialty=specialty, created_at=now
-        )
-        await self.db.execute(
-            profile_query.on_conflict_do_update(
-                index_elements=[DoctorProfile.user_id],
-                set_={"hospital_id": hospital_id, "specialty": specialty}
+            await self.db.execute(
+                update(User).where(User.id == user_id).values(role=UserRole.DOCTOR)
             )
-        )
 
-        await self.db.commit()
-        return True
+            profile_query = pg_insert(DoctorProfile).values(
+                user_id=user_id, hospital_id=hospital_id, specialty=specialty, created_at=now
+            )
+            await self.db.execute(
+                profile_query.on_conflict_do_update(
+                    index_elements=[DoctorProfile.user_id],
+                    set_={"hospital_id": hospital_id, "specialty": specialty}
+                )
+            )
+
+            is_owner_request = (await self.db.execute(
+                select(exists().where(OwnerApplication.verification_id == verification_id))
+            )).scalar()
+            if is_owner_request:
+                await self.db.execute(insert(HospitalOwner).values(
+                    hospital_id=hospital_id, user_id=user_id, assigned_by=admin_id, assigned_at=now
+                ))
+
+            await self.db.execute(insert(MemberActionLog).values(
+                actor_user_id=actor_user_id, actor_type=actor_type,
+                target_type=MemberActionTargetType.VERIFICATION, target_id=verification_id,
+                action=MemberAction.APPROVE, created_at=now
+            ))
+
+            await self.db.commit()
+            return True
+
+        except Exception:
+            await self.db.rollback()
+            raise
 
 
-    # 10. 반려 (대기 중인 신청만)
-    async def reject_verification(self, verification_id: int, admin_id: int, reject_reason: str) -> bool:
+    # 10. 반려 (대기 중인 신청만) + 처리 기록 (action=reject, reason=반려 사유)
+    async def reject_verification(
+        self, verification_id: int, actor_user_id: int, actor_type: MemberActorType, admin_id: int | None,
+        reject_reason: str
+    ) -> bool:
+        now = datetime.now(KST)
         query = (
             update(DoctorVerification)
             .where(
@@ -229,13 +280,38 @@ class DoctorVerificationRepository:
                 status=DoctorVerificationStatus.REJECTED,
                 reject_reason=reject_reason,
                 reviewed_by=admin_id,
-                reviewed_at=datetime.now(KST)
+                reviewed_at=now
             )
         )
 
-        result = await self.db.execute(query)
-        await self.db.commit()
-        return result.rowcount > 0
+        try:
+            result = await self.db.execute(query)
+            if result.rowcount == 0:
+                await self.db.rollback()
+                return False
+
+            await self.db.execute(insert(MemberActionLog).values(
+                actor_user_id=actor_user_id, actor_type=actor_type,
+                target_type=MemberActionTargetType.VERIFICATION, target_id=verification_id,
+                action=MemberAction.REJECT, reason=reject_reason, created_at=now
+            ))
+
+            await self.db.commit()
+            return True
+
+        except Exception:
+            await self.db.rollback()
+            raise
+
+
+    # 11. 알림 1건 저장 (승인·반려 결과를 신청자에게)
+    async def create_notification(self, row: dict) -> None:
+        try:
+            await self.db.execute(insert(Notification).values(**row))
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            raise
 
 
 

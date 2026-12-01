@@ -79,6 +79,90 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
     s, d = await call("GET", "/doctor/verifications/me", cookies=AP[3])
     check("내 신청 상태: 오너 있는 병원 hospitalHasOwner=true", s == 200 and d["hospitalHasOwner"] is True, d)
 
+    # ================= ③ 관리자 목록·상세·승인·반려 =================
+    s, d = await call("POST", "/doctor/verifications", owner_body("h3"), cookies=AP[5])
+    check("같은 병원(h3) 두 번째 owner 신청: 아직 오너가 없으니 201", s == 201, s)
+    data["v_owner2"] = d and d["id"]
+
+    s, d = await call("GET", "/admin/doctor-verifications")
+    ids = [x["id"] for x in d or []]
+    check("관리자 목록: 파라미터 없음 -> 배열, owner·doctor 신청 모두 포함",
+          s == 200 and isinstance(d, list) and {data["v_owner1"], data["v_doc_h1"]} <= set(ids), d)
+    s, d = await call("GET", "/admin/doctor-verifications", requestType="owner", q="[ADMINTEST]")
+    check("관리자 목록: requestType=owner + q -> owner 신청만",
+          s == 200 and {x["id"] for x in d} == {data["v_owner1"], data["v_owner2"]}, d)
+    s, d = await call("GET", "/admin/doctor-verifications", requestType="doctor", q="빈병원")
+    check("관리자 목록: requestType=doctor + q=빈병원 -> h3 일반 신청만",
+          s == 200 and [x["id"] for x in d] == [data["v_doc_h3"]], d)
+    s, _ = await call("GET", "/admin/doctor-verifications", cookies=P)
+    check("8. 관리자 아닌 회원: 신청 목록 403", s == 403, s)
+
+    s, d = await call("GET", f"/admin/doctor-verifications/{data['v_owner1']}")
+    check("관리자 상세: verification·hospital(ownerId null)·history·보기 URL null",
+          s == 200 and d["verification"]["requestType"] == "owner" and d["hospital"]["hospitalId"] == h["h3"]
+          and d["hospital"]["ownerId"] is None and d["history"] == [] and d["licenseFileViewUrl"] is None, d)
+    s, _ = await call("GET", "/admin/doctor-verifications/999999999")
+    check("관리자 상세: 없는 신청 404", s == 404, s)
+    s, _ = await call("GET", f"/admin/doctor-verifications/{data['v_owner1']}", cookies=P)
+    check("8. 관리자 아닌 회원: 신청 상세 403", s == 403, s)
+
+    ap1 = u["ap1"].id
+    s, d = await call("POST", f"/admin/doctor-verifications/{data['v_owner1']}/approve")
+    check("3. 관리자 owner 승인 200 approved", s == 200 and d["status"] == "approved", (s, d))
+    role = await scalar("select role from users where id = :i", i=ap1)
+    prof = await scalar("select hospital_id from doctor_profiles where user_id = :i", i=ap1)
+    owner = await scalar("select user_id from hospital_owners where hospital_id = :h and assigned_by = :a",
+                         h=h["h3"], a=data["admin_id"])
+    reviewed_by = await scalar("select reviewed_by from doctor_verifications where id = :i", i=data["v_owner1"])
+    check("3. DB: role=doctor, doctor_profiles(h3), hospital_owners(h3, assigned_by=관리자), reviewed_by=관리자",
+          str(role).endswith("doctor") and prof == h["h3"] and owner == ap1 and reviewed_by == data["admin_id"],
+          (role, prof, owner, reviewed_by))
+    logs = await scalar("select count(*) from member_action_logs where target_type='verification' and target_id=:i "
+                        "and action='approve' and actor_type='admin' and actor_user_id=:a",
+                        i=data["v_owner1"], a=u["admin"].id)
+    check("3. DB: 처리 기록 1건 (actor_type=admin)", logs == 1, logs)
+    noti = await scalar("select count(*) from notifications where user_id=:i and notification_type='system'", i=ap1)
+    check("3. DB: 신청자에게 system 알림 1건", noti == 1, noti)
+
+    s, d = await call("POST", f"/admin/doctor-verifications/{data['v_owner2']}/approve")
+    check("4. 같은 병원 owner 승인 두 번째 -> 409", s == 409, (s, d))
+    st = await scalar("select status from doctor_verifications where id = :i", i=data["v_owner2"])
+    role5 = await scalar("select role from users where id = :i", i=u["ap5"].id)
+    prof5 = await scalar("select count(*) from doctor_profiles where user_id = :i", i=u["ap5"].id)
+    owner = await scalar("select user_id from hospital_owners where hospital_id = :h", h=h["h3"])
+    logs5 = await scalar("select count(*) from member_action_logs where target_id = :i and target_type='verification'",
+                         i=data["v_owner2"])
+    check("4. DB: 두 번째는 전부 롤백 (pending, patient, 프로필 없음, 오너는 첫 번째, 기록 없음)",
+          str(st).endswith("pending") and str(role5).endswith("patient") and prof5 == 0 and owner == ap1 and logs5 == 0,
+          (st, role5, prof5, owner, logs5))
+
+    s, d = await call("POST", f"/admin/doctor-verifications/{data['v_owner2']}/reject", {"rejectReason": "오너 중복"})
+    check("관리자 반려 200 rejected", s == 200 and d["status"] == "rejected", (s, d))
+    reason = await scalar("select reason from member_action_logs where target_id=:i and action='reject' "
+                          "and actor_type='admin'", i=data["v_owner2"])
+    noti = await scalar("select count(*) from notifications where user_id=:i and notification_type='system'",
+                        i=u["ap5"].id)
+    check("반려 DB: 처리 기록(reason=반려 사유) + 알림 1건", reason == "오너 중복" and noti == 1, (reason, noti))
+    s, d = await call("GET", f"/admin/doctor-verifications/{data['v_owner1']}")
+    check("관리자 상세: 승인 후 hospital.ownerId = 신청자", s == 200 and d["hospital"]["ownerId"] == ap1, d)
+
+    # 13. 알림 저장이 실패해도 승인은 유지 (레포지토리의 알림 저장 함수를 예외로 바꿔치기)
+    from app.repository.doctor_verification_repository import DoctorVerificationRepository
+    original = DoctorVerificationRepository.create_notification
+
+    async def broken(self, row):
+        raise RuntimeError("알림 저장 실패 (테스트)")
+
+    DoctorVerificationRepository.create_notification = broken
+    try:
+        s, d = await call("POST", f"/admin/doctor-verifications/{data['v_doc_h3']}/approve")
+    finally:
+        DoctorVerificationRepository.create_notification = original
+    st = await scalar("select status from doctor_verifications where id = :i", i=data["v_doc_h3"])
+    noti = await scalar("select count(*) from notifications where user_id=:i", i=u["ap4"].id)
+    check("13. 알림 저장 실패해도 승인 200, DB approved, 알림 0건",
+          s == 200 and str(st).endswith("approved") and noti == 0, (s, st, noti))
+
 
 async def main() -> int:
     async with app.router.lifespan_context(app):

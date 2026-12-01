@@ -62,3 +62,23 @@ class MyVerificationResponseDTO(BaseDTO):
     verification: DoctorVerificationResponseDTO | None = None
     relogin_required: bool = False
     hospital_has_owner: bool = False  # 신청한 병원에 오너가 있는지 (없으면 "이 병원은 아직 오너가 없습니다" 안내)
+
+
+# 신청 상세의 병원 정보 (관리자)
+class VerificationHospitalDTO(BaseDTO):
+    hospital_id: int
+    name: str
+    address: str | None = None
+    owner_id: int | None = None  # 오너 회원 id (없으면 null)
+
+
+# 신청 상세 (관리자 C3, 오너 B2)
+# - history: 같은 회원의 다른 신청 (최근 신청부터)
+# - *_file_view_url: 서류 보기용 서명 URL (서류 업로드 단계 전에는 null)
+# - hospital: 관리자 상세에서만 채운다
+class VerificationDetailResponseDTO(BaseDTO):
+    verification: DoctorVerificationResponseDTO
+    license_file_view_url: str | None = None
+    employment_file_view_url: str | None = None
+    history: list[DoctorVerificationResponseDTO] = []
+    hospital: VerificationHospitalDTO | None = None
