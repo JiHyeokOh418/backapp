@@ -234,6 +234,120 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
     check("C11 정지된 의사를 오너로 지정 400", s == 400, s)
     await call("POST", f"/admin/doctors/{u['doc_a2'].id}/resume")
 
+    # ================= ⑤ 오너 API (/doctor/hospital/*) =================
+    s, d = await call("POST", "/doctor/verifications", body("h2"), cookies=AP[6])
+    data["v_doc_h2"] = d and d["id"]
+    s, d = await call("POST", "/doctor/verifications", body("h1"), cookies=AP[2])
+    data["v_doc_h1_b"] = d and d["id"]
+    s, d = await call("POST", "/doctor/verifications", body("h1"), cookies=AP[7])
+    data["v_owner_h1"] = d and d["id"]
+    async with AsyncSessionLocal() as db:  # 오너 신청이 오너 병원에 있는 상황을 DB로 만든다 (API로는 409라 생길 수 없음)
+        from sqlalchemy import text
+        await db.execute(text("insert into owner_applications values (:i, 'verifications/x/e.pdf')"), {"i": data["v_owner_h1"]})
+        await db.commit()
+
+    for who, ck in (("일반 의사", A2), ("다른 병원 의사", B), ("환자", P), ("관리자(의사 아님)", ADMIN)):
+        s, _ = await call("GET", "/doctor/hospital/verifications", cookies=ck)
+        check(f"7. 오너 아닌 {who}: /doctor/hospital/verifications 403", s == 403, s)
+    s, _ = await call("GET", "/doctor/hospital/doctors", cookies=A2)
+    check("7. 오너 아닌 의사: /doctor/hospital/doctors 403", s == 403, s)
+
+    s, d = await call("GET", "/doctor/hospital/verifications", cookies=OWNER)
+    ids = [x["id"] for x in (d or {}).get("items", [])]
+    check("B1 신청 목록: 자기 병원 pending doctor 신청만 (오너 신청·다른 병원 제외), 페이지 형식",
+          s == 200 and ids == [data["v_doc_h1"], data["v_doc_h1_b"]] and d["totalCount"] == 2, d)
+    s, d = await call("GET", "/doctor/hospital/verifications", cookies=OWNER, limit=1, offset=1)
+    check("B1 offset·limit", s == 200 and [x["id"] for x in d["items"]] == [data["v_doc_h1_b"]] and d["totalPages"] == 2, d)
+
+    s, d = await call("GET", f"/doctor/hospital/verifications/{data['v_doc_h1']}", cookies=OWNER)
+    check("B2 신청 상세: verification + history 배열, hospital 없음",
+          s == 200 and d["verification"]["id"] == data["v_doc_h1"] and d["history"] == [] and d["hospital"] is None, d)
+    s, _ = await call("GET", f"/doctor/hospital/verifications/{data['v_doc_h2']}", cookies=OWNER)
+    check("6. 다른 병원 신청 상세 404", s == 404, s)
+    s, _ = await call("POST", f"/doctor/hospital/verifications/{data['v_doc_h2']}/approve", cookies=OWNER)
+    check("6. 다른 병원 신청 승인 404", s == 404, s)
+    st = await scalar("select status from doctor_verifications where id = :i", i=data["v_doc_h2"])
+    check("6. DB: 다른 병원 신청은 그대로 pending", str(st).endswith("pending"), st)
+    s, _ = await call("POST", f"/doctor/hospital/verifications/{data['v_owner_h1']}/approve", cookies=OWNER)
+    check("오너 신청을 오너가 승인 -> 403", s == 403, s)
+    s, _ = await call("POST", "/doctor/hospital/verifications/999999999/approve", cookies=OWNER)
+    check("없는 신청 승인 404", s == 404, s)
+
+    ap3 = u["ap3"].id
+    s, d = await call("POST", f"/doctor/hospital/verifications/{data['v_doc_h1']}/approve", cookies=OWNER)
+    check("5. 오너가 자기 병원 일반 신청 승인 200", s == 200 and d["status"] == "approved", (s, d))
+    role = await scalar("select role from users where id = :i", i=ap3)
+    prof = await scalar("select hospital_id from doctor_profiles where user_id = :i", i=ap3)
+    rb = await scalar("select coalesce(reviewed_by, -1) from doctor_verifications where id = :i", i=data["v_doc_h1"])
+    logs = await scalar("select count(*) from member_action_logs where target_type='verification' and target_id=:i "
+                        "and actor_type='owner' and actor_user_id=:o and action='approve'",
+                        i=data["v_doc_h1"], o=u["owner_a"].id)
+    noti = await scalar("select count(*) from notifications where user_id=:i and notification_type='system'", i=ap3)
+    check("5. DB: role=doctor, 프로필(h1), reviewed_by NULL, 처리 기록 actor_type=owner, 알림 1건",
+          str(role).endswith("doctor") and prof == h["h1"] and rb == -1 and logs == 1 and noti == 1,
+          (role, prof, rb, logs, noti))
+    s, _ = await call("POST", f"/doctor/hospital/verifications/{data['v_doc_h1']}/approve", cookies=OWNER)
+    check("이미 처리된 신청 승인 409", s == 409, s)
+
+    s, _ = await call("POST", f"/doctor/hospital/verifications/{data['v_doc_h1_b']}/reject", {"rejectReason": ""}, cookies=OWNER)
+    check("B4 빈 반려 사유 422", s == 422, s)
+    s, d = await call("POST", f"/doctor/hospital/verifications/{data['v_doc_h1_b']}/reject",
+                      {"rejectReason": "재직 확인 불가"}, cookies=OWNER)
+    check("B4 오너 반려 200 rejected", s == 200 and d["status"] == "rejected", (s, d))
+    reason = await scalar("select reason from member_action_logs where target_id=:i and action='reject' and actor_type='owner'",
+                          i=data["v_doc_h1_b"])
+    check("B4 DB: 처리 기록 actor_type=owner, reason", reason == "재직 확인 불가", reason)
+    s, _ = await call("POST", f"/doctor/hospital/verifications/{data['v_doc_h1_b']}/reject", {"rejectReason": "x"}, cookies=OWNER)
+    check("이미 처리된 신청 반려 409", s == 409, s)
+    s, d = await call("GET", "/doctor/hospital/verifications", cookies=OWNER, status="rejected")
+    check("B1 status=rejected", s == 200 and [x["id"] for x in d["items"]] == [data["v_doc_h1_b"]], d)
+
+    s, d = await call("GET", "/doctor/hospital/doctors", cookies=OWNER)
+    docs = {x["doctorId"]: x for x in (d or {}).get("items", [])}
+    check("B5 소속 의사 목록: 오너·h1의사·새 의사 3명, isOwner는 오너만",
+          s == 200 and d["totalCount"] == 3 and set(docs) == {u["owner_a"].id, u["doc_a2"].id, ap3}
+          and docs[u["owner_a"].id]["isOwner"] is True and docs[u["doc_a2"].id]["isOwner"] is False
+          and all(x["isSuspended"] is False and x["joinedAt"] for x in docs.values()), d)
+
+    # 9. 의사 정지 -> 오너의 의사 목록 isSuspended, 오너 본인 정지 -> /doctor/hospital/* 403, 해제 -> 200
+    await call("POST", f"/admin/doctors/{u['doc_a2'].id}/suspend", {"reason": "면허 확인"})
+    s, d = await call("GET", "/doctor/hospital/doctors", cookies=OWNER)
+    flags = {x["doctorId"]: x["isSuspended"] for x in d["items"]}
+    check("9. 의사 정지 -> 오너의 의사 목록에서 그 의사만 isSuspended=true",
+          s == 200 and flags[u["doc_a2"].id] is True and flags[u["owner_a"].id] is False, d)
+    await call("POST", f"/admin/doctors/{u['doc_a2'].id}/resume")
+    s, _ = await call("POST", f"/admin/doctors/{u['owner_a'].id}/suspend", {"reason": "확인 중"})
+    s1, _ = await call("GET", "/doctor/hospital/verifications", cookies=OWNER)
+    s2, _ = await call("GET", "/doctor/hospital/doctors", cookies=OWNER)
+    check("9. 오너 본인 정지 -> /doctor/hospital/* 403", s == 200 and s1 == 403 and s2 == 403, (s, s1, s2))
+    s3, _ = await call("GET", "/doctor/patients", cookies=OWNER)
+    check("[관찰] 정지된 오너도 /doctor/* (환자 목록)는 아직 200 (get_current_doctor 미연결, 이번 범위 밖)", s3 == 200, s3)
+    await call("POST", f"/admin/doctors/{u['owner_a'].id}/resume")
+    s, _ = await call("GET", "/doctor/hospital/verifications", cookies=OWNER)
+    check("9. 오너 정지 해제 -> 다시 200", s == 200, s)
+    await call("POST", f"/admin/hospitals/{h['h1']}/suspend", {"reason": "병원 점검"})
+    s, _ = await call("GET", "/doctor/hospital/verifications", cookies=OWNER)
+    check("9. 오너 병원 정지 -> /doctor/hospital/* 403", s == 403, s)
+    await call("POST", f"/admin/hospitals/{h['h1']}/resume")
+    s, _ = await call("GET", "/doctor/hospital/verifications", cookies=OWNER)
+    check("9. 병원 정지 해제 -> 다시 200", s == 200, s)
+
+    # 12. 오너 재지정: 같은 병원 의사 지정 200, 이전 오너 403, 새 오너 200
+    s, d = await call("PUT", f"/admin/hospitals/{h['h1']}/owner", {"doctorId": u["doc_a2"].id})
+    check("12. 같은 병원 의사를 오너로 재지정 200", s == 200 and d["ownerId"] == u["doc_a2"].id, (s, d))
+    owner = await scalar("select user_id from hospital_owners where hospital_id = :h", h=h["h1"])
+    cnt = await scalar("select count(*) from hospital_owners where hospital_id = :h", h=h["h1"])
+    log = await scalar("select count(*) from member_action_logs where target_type='hospital' and target_id=:h "
+                       "and action='assign_owner' and actor_type='admin'", h=h["h1"])
+    check("12. DB: hospital_owners 1행(새 오너), 처리 기록 assign_owner 1건",
+          owner == u["doc_a2"].id and cnt == 1 and log == 1, (owner, cnt, log))
+    s, _ = await call("GET", "/doctor/hospital/verifications", cookies=OWNER)
+    check("12. 이전 오너 /doctor/hospital/* 403", s == 403, s)
+    s, _ = await call("GET", "/doctor/hospital/verifications", cookies=A2)
+    check("12. 새 오너 /doctor/hospital/* 200", s == 200, s)
+    s, d = await call("GET", "/admin/hospitals", q="오너병원")
+    check("12. 관리자 병원 목록 ownerId = 새 오너", s == 200 and d["items"][0]["ownerId"] == u["doc_a2"].id, d)
+
 
 async def main() -> int:
     async with app.router.lifespan_context(app):
