@@ -2,9 +2,9 @@ from datetime import datetime, timedelta, timezone
 from fastapi import Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from app.repository.doctor_verification_repository import (
-    DoctorVerificationRepository, get_doctor_verification_repository
+    DoctorVerificationRepository, get_doctor_verification_repository, VerificationRow
 )
-from app.models.doctor_verification_model import DoctorVerification
+from app.enums.admin_enum import VerificationRequestType
 from app.enums.user_enum import UserRole
 from app.enums.doctor_verification_enum import DoctorVerificationStatus
 from app.enums.consent_enum import ConsentType
@@ -29,8 +29,10 @@ class DoctorVerificationService:
 
 
     # ORM -> 응답 DTO (신청자·병원 이름을 채운다)
+    # - row: (신청, 재직증명서 경로). 재직증명서가 있으면(owner_applications 행) 오너 신청이다.
     @staticmethod
-    def _to_response(verification: DoctorVerification) -> DoctorVerificationResponseDTO:
+    def _to_response(row: VerificationRow) -> DoctorVerificationResponseDTO:
+        verification, employment_file_url = row
         return DoctorVerificationResponseDTO(
             id=verification.id,
             user_id=verification.user_id,
@@ -38,9 +40,13 @@ class DoctorVerificationService:
             user_email=verification.user.email if verification.user else None,
             hospital_id=verification.hospital_id,
             hospital_name=verification.hospital.name if verification.hospital else None,
+            request_type=(
+                VerificationRequestType.OWNER if employment_file_url is not None else VerificationRequestType.DOCTOR
+            ),
             license_number=verification.license_number,
             specialty=verification.specialty,
             license_file_url=verification.license_file_url,
+            employment_file_url=employment_file_url,
             status=verification.status,
             reject_reason=verification.reject_reason,
             reviewed_at=verification.reviewed_at,
@@ -64,13 +70,19 @@ class DoctorVerificationService:
     # 1. 병원 검색
     async def search_hospitals(self, keyword: str, limit: int) -> list[HospitalResponseDTO]:
         hospitals = await self.repo.find_hospitals(keyword, limit)
-        return [HospitalResponseDTO.model_validate(hospital) for hospital in hospitals]
+        return [
+            HospitalResponseDTO.model_validate(hospital).model_copy(update={"has_owner": has_owner})
+            for hospital, has_owner in hospitals
+        ]
 
 
     # 2. 의사 승인 신청
     # - 의사 면허 정보 수집·이용 동의(license_consent)가 없으면 400
     # - 이미 의사이거나 대기 중인 신청이 있으면 409
     # - 동의 행(DOCTOR_LICENSE)은 신청 저장과 같은 트랜잭션으로 user_consents에 기록한다.
+    # - 오너 신청(request_type=owner): 재직증명서가 없으면 400, 이미 오너가 있는 병원이면 409.
+    #   오너 신청 정보(owner_applications)도 같은 트랜잭션으로 저장한다.
+    # - 일반 신청(doctor)은 오너가 없는 병원이어도 받는다 (오너가 생기면 그 오너의 승인 목록에 나타난다).
     async def apply(self, current_user: UserClaimDTO, verification: DoctorVerificationCreateDTO) -> DoctorVerificationResponseDTO:
         now = datetime.now(KST)
 
@@ -78,6 +90,13 @@ class DoctorVerificationService:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="의사 면허 정보 수집·이용 동의가 필요합니다."
+            )
+
+        is_owner_request = verification.request_type == VerificationRequestType.OWNER
+        if is_owner_request and not verification.employment_file_url:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="오너 신청에는 재직증명서가 필요합니다."
             )
 
         if current_user.role == UserRole.DOCTOR:
@@ -92,6 +111,12 @@ class DoctorVerificationService:
                 detail="병원이 존재하지 않습니다."
             )
 
+        if is_owner_request and await self.repo.exists_owner(verification.hospital_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="이미 오너가 있는 병원입니다."
+            )
+
         pending_conflict = HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="승인 대기 중인 신청이 이미 있습니다."
@@ -100,7 +125,7 @@ class DoctorVerificationService:
             raise pending_conflict
 
         try:
-            # license_consent는 doctor_verifications 컬럼이 아니므로 신청 데이터에서 뺀다.
+            # license_consent·request_type·employment_file_url은 doctor_verifications 컬럼이 아니므로 신청 데이터에서 뺀다.
             consent_row = {
                 "consent_type": ConsentType.DOCTOR_LICENSE,
                 "version": CONSENT_POLICIES[ConsentType.DOCTOR_LICENSE]["version"],
@@ -108,7 +133,10 @@ class DoctorVerificationService:
                 "created_at": now
             }
             verification_id = await self.repo.create_verification(
-                current_user.id, verification.model_dump(exclude={"license_consent"}), consent_row
+                current_user.id,
+                verification.model_dump(exclude={"license_consent", "request_type", "employment_file_url"}),
+                consent_row,
+                employment_file_url=verification.employment_file_url if is_owner_request else None
             )
         except IntegrityError:
             # 동시에 두 번 신청한 경우 (pending 부분 유니크 인덱스)
@@ -128,8 +156,9 @@ class DoctorVerificationService:
         return MyVerificationResponseDTO(
             verification=self._to_response(latest),
             relogin_required=(
-                latest.status == DoctorVerificationStatus.APPROVED and current_user.role != UserRole.DOCTOR
-            )
+                latest[0].status == DoctorVerificationStatus.APPROVED and current_user.role != UserRole.DOCTOR
+            ),
+            hospital_has_owner=await self.repo.exists_owner(latest[0].hospital_id)
         )
 
 
@@ -137,7 +166,7 @@ class DoctorVerificationService:
     async def get_verifications(self, user_id: int, verification_status: DoctorVerificationStatus | None) -> list[DoctorVerificationResponseDTO]:
         await self._get_admin_id(user_id)
         verifications = await self.repo.find_verifications(verification_status)
-        return [self._to_response(verification) for verification in verifications]
+        return [self._to_response(row) for row in verifications]
 
 
     # 대기 중인 신청인지 확인 (승인·반려 실패 시 404/409 구분)
