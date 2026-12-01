@@ -163,6 +163,77 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
     check("13. 알림 저장 실패해도 승인 200, DB approved, 알림 0건",
           s == 200 and str(st).endswith("approved") and noti == 0, (s, st, noti))
 
+    # ================= ④ 관리자 API (확인·병원 목록·정지·오너 재지정) =================
+    s, d = await call("GET", "/admin/me")
+    check("C1 /admin/me: 관리자 200 {adminId, userId, name}",
+          s == 200 and d["adminId"] == data["admin_id"] and d["userId"] == u["admin"].id and d["name"] == "관리자", d)
+    for who, ck in (("일반 회원", P), ("의사", A2), ("오너", OWNER)):
+        s, _ = await call("GET", "/admin/me", cookies=ck)
+        check(f"8. /admin/me: {who} 403", s == 403, s)
+    for method, path in (("GET", "/admin/hospitals"), ("POST", f"/admin/doctors/{u['doc_b'].id}/suspend"),
+                         ("POST", f"/admin/hospitals/{h['h2']}/resume"), ("PUT", f"/admin/hospitals/{h['h1']}/owner")):
+        s, _ = await call(method, path, {"reason": "x", "doctorId": u["doc_b"].id}, cookies=P)
+        check(f"8. 관리자 아닌 회원: {method} {path.split('/')[2]}/.../{path.split('/')[-1]} 403", s == 403, s)
+
+    s, d = await call("GET", "/admin/hospitals", q="[ADMINTEST]")
+    rows = {x["name"]: x for x in (d or {}).get("items", [])}
+    h1row = rows.get("[ADMINTEST] 오너병원", {})
+    check("C6 병원 목록: 페이지 형식, 3곳, h1 오너·의사 수",
+          s == 200 and d["totalCount"] == 3 and d["totalPages"] == 1 and len(rows) == 3
+          and h1row.get("ownerId") == u["owner_a"].id and h1row.get("ownerName") == "오너의사"
+          and h1row.get("doctorCount") == 2 and h1row.get("isSuspended") is False, d)
+    s, d = await call("GET", "/admin/hospitals", q="[ADMINTEST]", offset=1, limit=1)
+    check("C6 병원 목록: offset·limit", s == 200 and d["totalCount"] == 3 and d["totalPages"] == 3 and len(d["items"]) == 1, d)
+
+    # 11. 병원 정지·해제
+    s, d = await call("POST", f"/admin/hospitals/{h['h2']}/suspend", {"reason": "민원"})
+    check("11. 병원 정지 200", s == 200 and d["targetType"] == "hospital" and d["targetId"] == h["h2"]
+          and d["liftedAt"] is None, (s, d))
+    s, d = await call("GET", "/admin/hospitals", q="[ADMINTEST]", suspended="true")
+    check("11. 병원 목록 suspended=true -> 다른병원만 isSuspended=true",
+          s == 200 and [(x["name"], x["isSuspended"]) for x in d["items"]] == [("[ADMINTEST] 다른병원", True)], d)
+    s, _ = await call("POST", f"/admin/hospitals/{h['h2']}/suspend", {"reason": "민원"})
+    check("10. 같은 병원 두 번 정지 409", s == 409, s)
+    s, _ = await call("POST", f"/admin/hospitals/{h['h2']}/suspend", {"reason": ""})
+    check("정지 사유 빈 값 422", s == 422, s)
+    s, _ = await call("POST", "/admin/hospitals/999999999/suspend", {"reason": "x"})
+    check("없는 병원 정지 404", s == 404, s)
+    s, d = await call("POST", f"/admin/hospitals/{h['h2']}/resume")
+    check("11. 병원 정지 해제 200 liftedAt", s == 200 and d["liftedAt"] is not None, (s, d))
+    s, d = await call("GET", "/admin/hospitals", q="[ADMINTEST]", suspended="false")
+    check("11. 해제 후 suspended=false 목록에 3곳", s == 200 and d["totalCount"] == 3, d)
+    s, _ = await call("POST", f"/admin/hospitals/{h['h2']}/resume")
+    check("10. 정지 중 아닌 병원 해제 409", s == 409, s)
+    logs = await scalar("select string_agg(action, ',' order by id) from member_action_logs "
+                        "where target_type='hospital' and target_id=:i", i=h["h2"])
+    check("DB: 병원 정지·해제 처리 기록 suspend,resume", logs == "suspend,resume", logs)
+
+    # 10. 의사 정지 중복·해제
+    s, d = await call("POST", f"/admin/doctors/{u['doc_b'].id}/suspend", {"reason": "면허 확인"})
+    check("의사 정지 200", s == 200 and d["targetType"] == "doctor", (s, d))
+    s, _ = await call("POST", f"/admin/doctors/{u['doc_b'].id}/suspend", {"reason": "면허 확인"})
+    check("10. 같은 의사 두 번 정지 409", s == 409, s)
+    s, _ = await call("POST", f"/admin/doctors/{u['patient'].id}/suspend", {"reason": "x"})
+    check("의사 아닌 회원 정지 404", s == 404, s)
+    s, _ = await call("POST", f"/admin/doctors/{u['doc_b'].id}/resume")
+    check("의사 정지 해제 200", s == 200, s)
+    s, _ = await call("POST", f"/admin/doctors/{u['doc_b'].id}/resume")
+    check("10. 정지 중 아닌 의사 해제 409", s == 409, s)
+    active = await scalar("select count(*) from suspensions where target_type='doctor' and target_id=:i", i=u["doc_b"].id)
+    check("DB: 정지 기록은 지우지 않고 남음 (1행, 해제됨)", active == 1, active)
+
+    # 12. 오너 재지정 (규칙 확인. 실제 교체와 이전 오너 403은 ⑤ 끝에서)
+    s, _ = await call("PUT", f"/admin/hospitals/{h['h1']}/owner", {"doctorId": u["doc_b"].id})
+    check("12. 다른 병원 의사를 오너로 지정 400", s == 400, s)
+    s, _ = await call("PUT", "/admin/hospitals/999999999/owner", {"doctorId": u["doc_b"].id})
+    check("C11 없는 병원 404", s == 404, s)
+    s, d = await call("PUT", f"/admin/hospitals/{h['h3']}/owner", {"doctorId": u["ap1"].id})
+    check("C11 이미 그 병원 오너 -> 200 그대로", s == 200 and d["ownerId"] == u["ap1"].id, (s, d))
+    s, _ = await call("POST", f"/admin/doctors/{u['doc_a2'].id}/suspend", {"reason": "x"})
+    s, _ = await call("PUT", f"/admin/hospitals/{h['h1']}/owner", {"doctorId": u["doc_a2"].id})
+    check("C11 정지된 의사를 오너로 지정 400", s == 400, s)
+    await call("POST", f"/admin/doctors/{u['doc_a2'].id}/resume")
+
 
 async def main() -> int:
     async with app.router.lifespan_context(app):
