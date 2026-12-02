@@ -1,6 +1,6 @@
 import os
 from dotenv import load_dotenv
-from fastapi import APIRouter, Depends, Response, Request, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Response, Request, HTTPException, Query
 from app.schema.common_schema import ApiResponseDTO
 from app.schema.user_schema import UserClaimDTO
 from app.enums.user_enum import UserSocialProvider, UserSignupChannel
@@ -28,14 +28,28 @@ COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true" # 운영(H
 CLIENT_QUERY_DESCRIPTION = "web(기본, 쿠키 + FRONTEND_URL) 또는 mobile(1회용 코드 + 앱 딥링크)"
 REDIRECT_URI_QUERY_DESCRIPTION = "client=mobile일 때 필수. 로그인 후 돌아갈 앱 딥링크 (MOBILE_REDIRECT_URI_PREFIXES로 시작해야 함)"
 
-# 모바일 로그인 실패 시 딥링크로 넘기는 error 코드
-MOBILE_ERROR_CANCELLED = "cancelled"                 # 사용자가 취소했거나 제공자가 code 없이 돌려보냄
-MOBILE_ERROR_SOCIAL_INFO = "social_info_missing"     # 이메일 미동의 등 소셜 계정 정보 부족
-MOBILE_ERROR_LOGIN_FAILED = "login_failed"           # 회원 조회/가입·코드 발급 중 서버 오류
-MOBILE_ERROR_DOCTOR_ACCOUNT = "doctor_account"       # 의사 계정·웹으로 가입한 계정 (앱은 환자 전용)
+# 소셜 로그인 실패 시 넘기는 error 코드
+# - 웹: FRONTEND_URL/login?error=...  / 모바일: redirect_uri?error=...
+LOGIN_ERROR_CANCELLED = "cancelled"                  # 사용자가 취소했거나 제공자가 code 없이 돌려보냄
+LOGIN_ERROR_SOCIAL_INFO = "social_info_missing"      # 이메일 미동의 등 소셜 계정 정보 부족
+LOGIN_ERROR_FAILED = "login_failed"                  # state 검증 실패, 제공처 응답 실패, 회원 조회/가입 중 서버 오류
+LOGIN_ERROR_DOCTOR_ACCOUNT = "doctor_account"        # (모바일) 의사 계정·웹으로 가입한 계정 (앱은 환자 전용)
+LOGIN_ERROR_PATIENT_ACCOUNT = "patient_account"      # (웹) 앱으로 가입한 환자 계정 (웹은 의사 전용)
 
-# 웹 로그인 실패 시 FRONTEND_URL/login?error=... 로 넘기는 error 코드
-WEB_ERROR_PATIENT_ACCOUNT = "patient_account"        # 앱으로 가입한 환자 계정 (웹은 의사 전용)
+# 소셜 로그인 콜백 응답 설명 (Swagger). 콜백은 성공·실패 모두 307 리다이렉트로 끝난다.
+CALLBACK_RESPONSES = {
+    307: {
+        "description": (
+            "성공: 웹은 토큰 쿠키 + FRONTEND_URL, 모바일은 redirect_uri?code=... (POST /auth/mobile/token으로 교환)\n\n"
+            "실패: 웹은 FRONTEND_URL/login?error=..., 모바일은 redirect_uri?error=...\n"
+            "- cancelled: 사용자가 취소했거나 인가 코드 없음\n"
+            "- social_info_missing: 이메일 제공 미동의\n"
+            "- login_failed: state 만료·재사용(이 경우는 항상 웹 로그인 화면), 제공처 응답 실패, 서버 오류\n"
+            "- patient_account: (웹) 앱으로 가입한 환자 계정\n"
+            "- doctor_account: (모바일) 의사 계정 또는 웹으로 가입한 계정"
+        )
+    }
+}
 
 
 # 구글 로그인
@@ -66,15 +80,17 @@ async def google_login(
 
 
 # /auth/google/callback
-@router.get("/google/callback", summary="구글 로그인 콜백")
+@router.get("/google/callback", summary="구글 로그인 콜백", status_code=307, responses=CALLBACK_RESPONSES)
 async def google_login_callback(
     code: str | None = None,
     state: str | None = None,
     auth_service: AuthService = Depends(get_auth_service)
 ):
     oauth_context = await auth_service.validate_oauth_state(state)
+    if oauth_context is None:  # state 없음·만료·재사용 -> 어느 클라이언트인지 모르므로 웹 로그인 화면
+        return _redirect_login_error(None, LOGIN_ERROR_FAILED)
     if not code:  # 사용자가 취소했거나 제공자가 error로 돌려보낸 경우
-        return _handle_missing_code(oauth_context)
+        return _redirect_login_error(oauth_context, LOGIN_ERROR_CANCELLED)
 
     async with httpx.AsyncClient() as client:
         token_res = await client.post(
@@ -132,15 +148,17 @@ async def kakao_login(
 
 
 # /auth/kakao/callback
-@router.get("/kakao/callback", summary="카카오 로그인 콜백")
+@router.get("/kakao/callback", summary="카카오 로그인 콜백", status_code=307, responses=CALLBACK_RESPONSES)
 async def kakao_login_callback(
     code: str | None = None,
     state: str | None = None,
     auth_service: AuthService = Depends(get_auth_service)
 ):
     oauth_context = await auth_service.validate_oauth_state(state)
+    if oauth_context is None:  # state 없음·만료·재사용 -> 어느 클라이언트인지 모르므로 웹 로그인 화면
+        return _redirect_login_error(None, LOGIN_ERROR_FAILED)
     if not code:  # 사용자가 취소했거나 제공자가 error로 돌려보낸 경우
-        return _handle_missing_code(oauth_context)
+        return _redirect_login_error(oauth_context, LOGIN_ERROR_CANCELLED)
 
     async with httpx.AsyncClient() as client:
         token_res = await client.post(
@@ -200,15 +218,17 @@ async def naver_login(
 
 
 # /auth/naver/callback
-@router.get("/naver/callback", summary="네이버 로그인 콜백")
+@router.get("/naver/callback", summary="네이버 로그인 콜백", status_code=307, responses=CALLBACK_RESPONSES)
 async def naver_login_callback(
     code: str | None = None,
     state: str | None = None,
     auth_service: AuthService = Depends(get_auth_service)
 ):
     oauth_context = await auth_service.validate_oauth_state(state)
+    if oauth_context is None:  # state 없음·만료·재사용 -> 어느 클라이언트인지 모르므로 웹 로그인 화면
+        return _redirect_login_error(None, LOGIN_ERROR_FAILED)
     if not code:  # 사용자가 취소했거나 제공자가 error로 돌려보낸 경우
-        return _handle_missing_code(oauth_context)
+        return _redirect_login_error(oauth_context, LOGIN_ERROR_CANCELLED)
 
     async with httpx.AsyncClient() as client:
         token_res = await client.post(
@@ -349,61 +369,47 @@ async def exchange_mobile_token(
 # 소셜 로그인 공통 처리: 회원 조회/가입 -> 클라이언트별로 돌려보내기
 # - 웹: 토큰 쿠키 -> FRONTEND_URL
 # - 모바일: 1회용 코드 발급 -> 앱 딥링크(redirect_uri?code=...)
+# - 실패는 웹·모바일 모두 JSON 대신 로그인 화면/딥링크로 error 코드를 넘긴다. (_redirect_login_error)
 async def _handle_social_login_or_join(user_params: dict, auth_service: AuthService, oauth_context: dict):
     is_mobile = oauth_context.get("client") == OAUTH_CLIENT_MOBILE
 
     if not user_params.get("email") or not user_params.get("social_id"):
-        if is_mobile:
-            return _redirect_mobile_error(oauth_context, MOBILE_ERROR_SOCIAL_INFO)
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="소셜 계정 정보를 가져오지 못했습니다. 이메일 제공 동의를 확인해주세요."
-        )
+        return _redirect_login_error(oauth_context, LOGIN_ERROR_SOCIAL_INFO)
 
     social_user = SocialLoginRequestDTO.model_validate(user_params)
 
-    # 웹: 앱으로 가입한 환자 계정은 토큰을 발급하지 않고 로그인 화면으로 돌려보낸다. (웹은 의사 전용)
-    if not is_mobile:
-        if not await auth_service.can_login_from(social_user, OAUTH_CLIENT_WEB):
-            login_url = f"{FRONTEND_URL.rstrip('/')}/login"
-            return RedirectResponse(url=_append_query(login_url, {"error": WEB_ERROR_PATIENT_ACCOUNT}))
-
-        tokens = await auth_service.social_login_or_join(social_user, UserSignupChannel.WEB)
-
-        redirect_response = RedirectResponse(url=FRONTEND_URL)
-        _set_token_cookies(redirect_response, tokens)
-        return redirect_response
-
-    # 모바일: 인앱 브라우저에 JSON 에러 화면이 남지 않게 실패도 딥링크로 보낸다.
-    # 의사·웹으로 가입한 계정은 토큰을 발급하지 않고 돌려보낸다. (앱은 환자 전용)
-    if not await auth_service.can_login_from(social_user, OAUTH_CLIENT_MOBILE):
-        return _redirect_mobile_error(oauth_context, MOBILE_ERROR_DOCTOR_ACCOUNT)
+    # 가입한 곳(웹/앱)이 다른 계정은 토큰을 발급하지 않고 돌려보낸다. (웹은 의사 전용, 앱은 환자 전용)
+    if not await auth_service.can_login_from(social_user, OAUTH_CLIENT_MOBILE if is_mobile else OAUTH_CLIENT_WEB):
+        return _redirect_login_error(
+            oauth_context, LOGIN_ERROR_DOCTOR_ACCOUNT if is_mobile else LOGIN_ERROR_PATIENT_ACCOUNT
+        )
 
     try:
-        tokens = await auth_service.social_login_or_join(social_user, UserSignupChannel.APP)
-        code = await auth_service.issue_mobile_login_code(tokens)
+        if is_mobile:
+            tokens = await auth_service.social_login_or_join(social_user, UserSignupChannel.APP)
+            code = await auth_service.issue_mobile_login_code(tokens)
+        else:
+            tokens = await auth_service.social_login_or_join(social_user, UserSignupChannel.WEB)
     except HTTPException:
-        return _redirect_mobile_error(oauth_context, MOBILE_ERROR_LOGIN_FAILED)
+        return _redirect_login_error(oauth_context, LOGIN_ERROR_FAILED)
 
-    return RedirectResponse(url=_append_query(oauth_context["redirectUri"], {"code": code}))
+    if is_mobile:
+        return RedirectResponse(url=_append_query(oauth_context["redirectUri"], {"code": code}))
 
-
-# 콜백에 code가 없을 때 (사용자 취소, 제공자 오류)
-# - 웹: 기존처럼 422 (예전에는 code 필수 파라미터라 FastAPI가 422를 냈다)
-# - 모바일: redirect_uri?error=cancelled
-def _handle_missing_code(oauth_context: dict):
-    if oauth_context.get("client") == OAUTH_CLIENT_MOBILE:
-        return _redirect_mobile_error(oauth_context, MOBILE_ERROR_CANCELLED)
-
-    raise HTTPException(
-        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-        detail="소셜 로그인이 취소되었거나 인가 코드가 없습니다."
-    )
+    redirect_response = RedirectResponse(url=FRONTEND_URL)
+    _set_token_cookies(redirect_response, tokens)
+    return redirect_response
 
 
-# 모바일 실패: 앱 딥링크로 error 코드만 넘긴다. (redirect_uri는 state 발급 때 허용 목록 검사를 마친 값)
-def _redirect_mobile_error(oauth_context: dict, error: str) -> RedirectResponse:
-    return RedirectResponse(url=_append_query(oauth_context["redirectUri"], {"error": error}))
+# 로그인 실패: error 코드를 붙여 돌려보낸다.
+# - 모바일: 앱 딥링크 (redirect_uri는 state 발급 때 허용 목록 검사를 마친 값)
+# - 웹, 그리고 state가 없어 클라이언트를 모를 때(oauth_context=None): FRONTEND_URL/login
+def _redirect_login_error(oauth_context: dict | None, error: str) -> RedirectResponse:
+    if oauth_context and oauth_context.get("client") == OAUTH_CLIENT_MOBILE:
+        return RedirectResponse(url=_append_query(oauth_context["redirectUri"], {"error": error}))
+
+    login_url = f"{FRONTEND_URL.rstrip('/')}/login"
+    return RedirectResponse(url=_append_query(login_url, {"error": error}))
 
 
 # redirect_uri에 이미 쿼리가 있으면 &로 이어 붙인다. (exp://host/--/auth?x=1 같은 개발용 주소)

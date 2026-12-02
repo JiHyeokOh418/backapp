@@ -11,8 +11,9 @@
 - 확인 항목
   1) 웹: client 없이 시작 -> state 값 {"client": "web"}, 콜백 -> 쿠키(설정값 그대로) + FRONTEND_URL (기존 동작 불변)
   2) 모바일 시작: redirect_uri 없음/허용 안 됨/모르는 client -> 400, 허용 -> state에 client·redirectUri 저장
-  3) state 1회용, 깨진 state -> 400
-  4) 모바일 콜백: 쿠키 없이 redirect_uri?code=..., 토큰은 URL에 없음, 코드 1분 만료
+  3) state 1회용, 깨진 state -> 서비스 None, 콜백은 웹 /login?error=login_failed
+  4) 웹 콜백 실패도 FRONTEND_URL/login?error=... (취소 cancelled, 이메일 없음 social_info_missing)
+     모바일 콜백: 쿠키 없이 redirect_uri?code=..., 토큰은 URL에 없음, 코드 1분 만료
      취소(code 없음) -> error=cancelled, 이메일 없음 -> error=social_info_missing
   5) 코드 교환 1회용 (두 번째 401), 없는 코드 401
   6) Bearer 헤더 인증 (get_current_user, get_optional_user, 쿠키 우선), 로그아웃
@@ -97,6 +98,16 @@ def near(value: int, expected: int) -> bool:
     return expected - 5 <= value <= expected
 
 
+# 웹 로그인 실패 리다이렉트 주소: FRONTEND_URL/login?error=...
+def web_login_error(error: str) -> str:
+    return f"{auth_api.FRONTEND_URL.rstrip('/')}/login?error={error}"
+
+
+# 307 + 기대한 주소 + 쿠키 없음
+def is_redirect(r, location: str) -> bool:
+    return r.status_code == 307 and r.headers.get("location") == location and not r.headers.get_list("set-cookie")
+
+
 def make_request(cookies: dict | None = None, headers: dict | None = None) -> Request:
     raw_headers = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
     if cookies:
@@ -162,11 +173,9 @@ async def run(c: httpx.AsyncClient) -> None:
     context = await service.validate_oauth_state(state)
     check("state 검증: 저장한 dict 반환", context == {"client": "mobile", "redirectUri": MOBILE_REDIRECT}, context)
     check("state 검증: 검증 후 삭제", not await redis_client.exists(f"{OAUTH_STATE_PREFIX}{state}"))
-    try:
-        await service.validate_oauth_state(state)
-        check("state 검증: 두 번째 -> 400", False, "예외 없음")
-    except Exception as e:
-        check("state 검증: 두 번째 -> 400", getattr(e, "status_code", None) == 400, repr(e))
+    context = await service.validate_oauth_state(state)
+    check("state 검증: 두 번째 -> None", context is None, context)
+    check("state 검증: state 없음 -> None", await service.validate_oauth_state(None) is None)
 
     legacy_state = "mobileauth-legacy-state"
     created_keys.add(f"{OAUTH_STATE_PREFIX}{legacy_state}")
@@ -175,9 +184,14 @@ async def run(c: httpx.AsyncClient) -> None:
     check("state 검증: 배포 전 값 '1' -> 웹으로 처리", context == {"client": "web"}, context)
 
     r = await callback("google", code="x", state="no-such-state")
-    check("콜백: 없는 state -> 400", r.status_code == 400, r.status_code)
+    check("콜백: 틀린 state -> 웹 /login?error=login_failed", is_redirect(r, web_login_error("login_failed")),
+          (r.status_code, r.headers.get("location")))
     r = await callback("google", code="x")
-    check("콜백: state 없음 -> 400", r.status_code == 400, r.status_code)
+    check("콜백: state 없음 -> 웹 /login?error=login_failed", is_redirect(r, web_login_error("login_failed")),
+          (r.status_code, r.headers.get("location")))
+    r = await callback("kakao", error="access_denied")
+    check("콜백: state도 code도 없음 -> 웹 /login?error=login_failed", is_redirect(r, web_login_error("login_failed")),
+          (r.status_code, r.headers.get("location")))
 
     # ===== 4-1) 웹 콜백: 기존 동작 그대로 =====
     fake_userinfo = google_user("web")
@@ -207,18 +221,23 @@ async def run(c: httpx.AsyncClient) -> None:
           bool(web_refresh_token) and near(seconds_left(web_refresh_token), REFRESH_TOKEN_EXPIRE_SECONDS))
     ttl = await redis_client.ttl(f"{REFRESH_TOKEN_PREFIX}{web_user_id}")
     check("만료: redis refresh TTL 14일", near(ttl, REFRESH_TOKEN_EXPIRE_SECONDS), ttl)
+    c.cookies.clear()
     r = await callback("google", code="provider-code", state=state)
-    check("웹 콜백: 같은 state 재사용 -> 400", r.status_code == 400, r.status_code)
+    check("웹 콜백: 같은 state 재사용 -> /login?error=login_failed", is_redirect(r, web_login_error("login_failed")),
+          (r.status_code, r.headers.get("location")))
 
     _, _, state = await start("kakao")
     r = await callback("kakao", error="access_denied", state=state)
-    check("웹 콜백: code 없음(취소) -> 422", r.status_code == 422, r.status_code)
+    check("웹 콜백: code 없음(취소) -> /login?error=cancelled", is_redirect(r, web_login_error("cancelled")),
+          (r.status_code, r.headers.get("location")))
 
     fake_userinfo = google_user("web-noemail", email=False)
     _, _, state = await start("google")
     r = await callback("google", code="provider-code", state=state)
-    check("웹 콜백: 이메일 없음 -> 400 (기존 메시지)",
-          r.status_code == 400 and "이메일 제공 동의" in r.json().get("detail", ""), (r.status_code, r.text))
+    check("웹 콜백: 이메일 없음 -> /login?error=social_info_missing", is_redirect(r, web_login_error("social_info_missing")),
+          (r.status_code, r.headers.get("location")))
+    check("웹 콜백: 이메일 없으면 회원을 만들지 않음",
+          not await scalar("SELECT count(*) FROM users WHERE social_id = 'mobileauth-web-noemail'"))
 
     # ===== 4-2) 모바일 콜백 =====
     c.cookies.clear()  # 웹 콜백이 구운 쿠키를 httpx가 기억하므로 지운다 (이후는 앱처럼 쿠키 없이)
@@ -261,7 +280,7 @@ async def run(c: httpx.AsyncClient) -> None:
     fake_userinfo = google_user("mobile")
     _, _, state = await start("google")
     r = await callback("google", code="provider-code", state=state)
-    expected = f"{auth_api.FRONTEND_URL.rstrip('/')}/login?error=patient_account"
+    expected = web_login_error("patient_account")
     check("웹 콜백: 앱 가입 환자 -> /login?error=patient_account",
           r.status_code == 307 and r.headers.get("location") == expected, r.headers.get("location"))
     check("웹 콜백: 앱 가입 환자는 쿠키를 굽지 않음", not r.headers.get_list("set-cookie"), r.headers.get_list("set-cookie"))

@@ -139,13 +139,11 @@ class AuthService:
 
 
     # 콜백으로 돌아온 state 검증 (1회용) -> 발급할 때 저장한 oauth_context 반환
-    async def validate_oauth_state(self, state: str | None) -> dict:
+    # - state가 없거나 만료·재사용이면 None (라우터가 로그인 화면으로 돌려보낸다)
+    async def validate_oauth_state(self, state: str | None) -> dict | None:
         saved = await self.redis_repo.pop(f"{OAUTH_STATE_PREFIX}{state}") if state else None
         if saved is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="validate_oauth_state 유효하지 않은 요청입니다."
-            )
+            return None
 
         # 배포 직전에 발급된 state는 값이 "1"이다 -> 웹으로 처리
         try:
