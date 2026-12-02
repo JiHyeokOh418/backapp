@@ -1,6 +1,7 @@
 from datetime import datetime
 from pydantic import Field
 from app.enums.doctor_verification_enum import DoctorVerificationStatus
+from app.enums.admin_enum import VerificationRequestType
 from app.schema.common_schema import BaseDTO
 
 
@@ -11,6 +12,7 @@ class HospitalResponseDTO(BaseDTO):
     address: str | None = None
     sido: str | None = None
     sigungu: str | None = None
+    has_owner: bool = False  # 오너가 있는 병원인지 (hospital_owners)
 
 
 # 의사 승인 신청 (D-03)
@@ -23,6 +25,10 @@ class DoctorVerificationCreateDTO(BaseDTO):
     specialty: str | None = Field(default=None, max_length=50)
     license_file_url: str | None = Field(default=None, max_length=500)
     license_consent: bool = False
+    # 오너 신청 (기본 doctor: 기존 요청 본문 그대로 동작)
+    # - owner면 employment_file_url(재직증명서)이 필수다 (없으면 400). doctor 신청이면 무시한다.
+    request_type: VerificationRequestType = VerificationRequestType.DOCTOR
+    employment_file_url: str | None = Field(default=None, max_length=500)
 
 
 # 반려 요청 (관리자)
@@ -38,9 +44,11 @@ class DoctorVerificationResponseDTO(BaseDTO):
     user_email: str | None = None
     hospital_id: int
     hospital_name: str | None = None
+    request_type: VerificationRequestType = VerificationRequestType.DOCTOR  # owner_applications 행이 있으면 owner
     license_number: str
     specialty: str | None = None
     license_file_url: str | None = None
+    employment_file_url: str | None = None  # 오너 신청일 때만 값이 있다
     status: DoctorVerificationStatus
     reject_reason: str | None = None
     reviewed_at: datetime | None = None
@@ -53,3 +61,24 @@ class DoctorVerificationResponseDTO(BaseDTO):
 class MyVerificationResponseDTO(BaseDTO):
     verification: DoctorVerificationResponseDTO | None = None
     relogin_required: bool = False
+    hospital_has_owner: bool = False  # 신청한 병원에 오너가 있는지 (없으면 "이 병원은 아직 오너가 없습니다" 안내)
+
+
+# 신청 상세의 병원 정보 (관리자)
+class VerificationHospitalDTO(BaseDTO):
+    hospital_id: int
+    name: str
+    address: str | None = None
+    owner_id: int | None = None  # 오너 회원 id (없으면 null)
+
+
+# 신청 상세 (관리자 C3, 오너 B2)
+# - history: 같은 회원의 다른 신청 (최근 신청부터)
+# - *_file_view_url: 서류 보기용 서명 URL (서류 업로드 단계 전에는 null)
+# - hospital: 관리자 상세에서만 채운다
+class VerificationDetailResponseDTO(BaseDTO):
+    verification: DoctorVerificationResponseDTO
+    license_file_view_url: str | None = None
+    employment_file_view_url: str | None = None
+    history: list[DoctorVerificationResponseDTO] = []
+    hospital: VerificationHospitalDTO | None = None

@@ -8,7 +8,7 @@ from app.infrastructure.redis import start_redis_client
 from app.infrastructure.s3 import start_s3_client
 from app.ml.emotion_analysis import EmotionAnalyzer
 import app.models
-from app.api import default_api, auth_api, user_api, memo_api, doctor_verification_api, doctor_api, mypage_api, mood_record_api, reflection_api, diary_api, calendar_api, care_task_api, point_api, llm_api, care_request_api, sleep_record_api, myroom_api, consent_api
+from app.api import default_api, auth_api, user_api, memo_api, doctor_verification_api, doctor_api, mypage_api, mood_record_api, reflection_api, diary_api, calendar_api, care_task_api, point_api, llm_api, care_request_api, sleep_record_api, myroom_api, consent_api, admin_api, hospital_owner_api
 from app.dependencie.consent_dependency import require_signup_consents
 from app.service.schedule_reminder_service import run_schedule_reminder_loop
 from app.service.care_request_service import run_care_request_expire_loop
@@ -91,6 +91,8 @@ app.include_router(sleep_record_api.router, prefix="/sleep-records", tags=["slee
 app.include_router(care_task_api.router, prefix="/care-tasks", tags=["care-tasks"], dependencies=SIGNUP_CONSENTS)
 app.include_router(doctor_verification_api.router, prefix="/doctor", tags=["doctor-verification"])
 app.include_router(doctor_verification_api.admin_router, prefix="/admin", tags=["admin"])
+app.include_router(admin_api.router, prefix="/admin", tags=["admin"])
+app.include_router(hospital_owner_api.router, prefix="/doctor", tags=["doctor-hospital-owner"], dependencies=SIGNUP_CONSENTS)
 app.include_router(llm_api.router, prefix="/chat", tags=["chat"], dependencies=SIGNUP_CONSENTS)
 app.include_router(llm_api.doctor_router, prefix="/doctor", tags=["doctor-chat"], dependencies=SIGNUP_CONSENTS)
 app.include_router(point_api.router, prefix="/points", tags=["points"], dependencies=SIGNUP_CONSENTS)

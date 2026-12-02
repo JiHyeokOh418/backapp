@@ -3,6 +3,7 @@ from app.service.doctor_verification_service import (
     get_doctor_verification_service, DoctorVerificationService
 )
 from app.enums.doctor_verification_enum import DoctorVerificationStatus
+from app.enums.admin_enum import VerificationRequestType
 from app.schema.user_schema import UserClaimDTO
 from app.schema.doctor_verification_schema import (
     HospitalResponseDTO,
@@ -10,6 +11,7 @@ from app.schema.doctor_verification_schema import (
     DoctorVerificationRejectDTO,
     DoctorVerificationResponseDTO,
     MyVerificationResponseDTO,
+    VerificationDetailResponseDTO,
 )
 from app.schema.common_schema import ApiResponseDTO
 from app.dependencie.auth_dependency import get_current_user
@@ -109,6 +111,7 @@ async def get_my_verification(
 
 
 # 신청 목록 (관리자)
+# - requestType(owner·doctor), q(병원 이름 부분 일치)는 선택값. 안 주면 전체 (응답은 배열 그대로)
 @admin_router.get(
     "/doctor-verifications",
     summary="의사 승인 신청 목록",
@@ -119,10 +122,12 @@ async def get_verifications(
     verification_status: DoctorVerificationStatus | None = Query(
         default=DoctorVerificationStatus.PENDING, alias="status", description="없으면 pending"
     ),
+    request_type: VerificationRequestType | None = Query(default=None, alias="requestType", description="없으면 전체"),
+    q: str | None = Query(default=None, max_length=100, description="병원 이름 검색어"),
     current_user: UserClaimDTO = Depends(get_current_user),
     service: DoctorVerificationService = Depends(get_doctor_verification_service)
 ):
-    verifications = await service.get_verifications(current_user.id, verification_status)
+    verifications = await service.get_verifications(current_user.id, verification_status, request_type, q)
 
     return ApiResponseDTO(
         success=True,
@@ -131,7 +136,29 @@ async def get_verifications(
     )
 
 
+# 신청 상세 (관리자) -> 신청 + 같은 회원의 이전 신청(history) + 병원 정보
+@admin_router.get(
+    "/doctor-verifications/{verification_id}",
+    summary="의사 승인 신청 상세",
+    response_model=ApiResponseDTO[VerificationDetailResponseDTO],
+    responses={403: NOT_ADMIN, 404: NOT_FOUND}
+)
+async def get_verification_detail(
+    verification_id: int,
+    current_user: UserClaimDTO = Depends(get_current_user),
+    service: DoctorVerificationService = Depends(get_doctor_verification_service)
+):
+    detail = await service.get_verification_detail(current_user.id, verification_id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="신청 상세 조회 완료",
+        data=detail
+    )
+
+
 # 승인 (관리자) -> 신청자 role=doctor, doctor_profiles 생성
+# - 오너 신청이면 hospital_owners도 만든다 (이미 오너가 있으면 409).
 # - 신청자는 다시 로그인해야 의사 기능을 쓸 수 있다.
 @admin_router.post(
     "/doctor-verifications/{verification_id}/approve",
