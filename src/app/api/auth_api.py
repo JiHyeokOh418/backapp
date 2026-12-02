@@ -1,4 +1,6 @@
 import os
+import logging
+from collections.abc import Callable
 from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, Response, Request, HTTPException, Query
 from app.schema.common_schema import ApiResponseDTO
@@ -20,6 +22,7 @@ from urllib.parse import urlencode # 요청주소를 조합하기 위한 라이�
 
 load_dotenv()
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 FRONTEND_URL = os.getenv("FRONTEND_URL")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true" # 운영(HTTPS)에서는 true
@@ -35,6 +38,13 @@ LOGIN_ERROR_SOCIAL_INFO = "social_info_missing"      # 이메일 미동의 등 �
 LOGIN_ERROR_FAILED = "login_failed"                  # state 검증 실패, 제공처 응답 실패, 회원 조회/가입 중 서버 오류
 LOGIN_ERROR_DOCTOR_ACCOUNT = "doctor_account"        # (모바일) 의사 계정·웹으로 가입한 계정 (앱은 환자 전용)
 LOGIN_ERROR_PATIENT_ACCOUNT = "patient_account"      # (웹) 앱으로 가입한 환자 계정 (웹은 의사 전용)
+
+# 제공처(구글·카카오·네이버) 요청 제한 시간(초)
+PROVIDER_TIMEOUT_SECONDS = 10
+
+# 제공처 실패 응답에서 로그에 남길 오류 코드 키 (구글·카카오 토큰: error/error_code, 카카오 사용자 정보: code, 네이버: resultcode)
+# - error_description, msg, message 같은 설명 문구는 남기지 않는다.
+PROVIDER_ERROR_KEYS = ("error", "error_code", "code", "resultcode")
 
 # 소셜 로그인 콜백 응답 설명 (Swagger). 콜백은 성공·실패 모두 307 리다이렉트로 끝난다.
 CALLBACK_RESPONSES = {
@@ -86,39 +96,27 @@ async def google_login_callback(
     state: str | None = None,
     auth_service: AuthService = Depends(get_auth_service)
 ):
-    oauth_context = await auth_service.validate_oauth_state(state)
-    if oauth_context is None:  # state 없음·만료·재사용 -> 어느 클라이언트인지 모르므로 웹 로그인 화면
-        return _redirect_login_error(None, LOGIN_ERROR_FAILED)
-    if not code:  # 사용자가 취소했거나 제공자가 error로 돌려보낸 경우
-        return _redirect_login_error(oauth_context, LOGIN_ERROR_CANCELLED)
+    return await _social_login_callback(
+        UserSocialProvider.GOOGLE, code, state, auth_service,
+        token_url=GOOGLE_TOKEN_URL,
+        token_data={
+            "client_id": GOOGLE_CLIENT_ID,
+            "client_secret": GOOGLE_CLIENT_SECRET,
+            "redirect_uri": GOOGLE_REDIRECT_URI,
+            "grant_type": "authorization_code"
+        },
+        userinfo_url=GOOGLE_USERINFO_URL,
+        to_user_params=_google_user_params
+    )
 
-    async with httpx.AsyncClient() as client:
-        token_res = await client.post(
-            GOOGLE_TOKEN_URL,
-            data={
-                "code": code,
-                "client_id": GOOGLE_CLIENT_ID,
-                "client_secret": GOOGLE_CLIENT_SECRET,
-                "redirect_uri": GOOGLE_REDIRECT_URI,
-                "grant_type": "authorization_code"
-            }
-        )
-        access_token = token_res.json().get("access_token")
 
-        user_res = await client.get(
-            GOOGLE_USERINFO_URL,
-            headers={"Authorization": f"Bearer {access_token}"}
-        )
-
-    user = user_res.json()
-    user_params = {
-        "email": user.get("email"),
-        "social_provider": UserSocialProvider.GOOGLE.value,
+# 구글 사용자 정보 -> 회원 값 (사용자 번호는 sub)
+def _google_user_params(user: dict) -> dict:
+    return {
         "social_id": user.get("sub"),
+        "email": user.get("email"),
         "name": user.get("name")  # scope "profile"에 포함
     }
-
-    return await _handle_social_login_or_join(user_params, auth_service, oauth_context)
 
 
 # 카카오 로그인
@@ -154,41 +152,29 @@ async def kakao_login_callback(
     state: str | None = None,
     auth_service: AuthService = Depends(get_auth_service)
 ):
-    oauth_context = await auth_service.validate_oauth_state(state)
-    if oauth_context is None:  # state 없음·만료·재사용 -> 어느 클라이언트인지 모르므로 웹 로그인 화면
-        return _redirect_login_error(None, LOGIN_ERROR_FAILED)
-    if not code:  # 사용자가 취소했거나 제공자가 error로 돌려보낸 경우
-        return _redirect_login_error(oauth_context, LOGIN_ERROR_CANCELLED)
+    return await _social_login_callback(
+        UserSocialProvider.KAKAO, code, state, auth_service,
+        token_url=KAKAO_TOKEN_URL,
+        token_data={
+            "client_id": KAKAO_CLIENT_ID,
+            "client_secret": KAKAO_CLIENT_SECRET,
+            "redirect_uri": KAKAO_REDIRECT_URI,
+            "grant_type": "authorization_code"
+        },
+        userinfo_url=KAKAO_USERINFO_URL,
+        to_user_params=_kakao_user_params
+    )
 
-    async with httpx.AsyncClient() as client:
-        token_res = await client.post(
-            KAKAO_TOKEN_URL,
-            data={
-                "code": code,
-                "client_id": KAKAO_CLIENT_ID,
-                "client_secret": KAKAO_CLIENT_SECRET,
-                "redirect_uri": KAKAO_REDIRECT_URI,
-                "grant_type": "authorization_code"
-            }
-        )
-        access_token = token_res.json().get("access_token")
 
-        user_res = await client.get(
-            KAKAO_USERINFO_URL,
-            headers={"Authorization": f"Bearer {access_token}"}
-        )
-
-    user = user_res.json()
+# 카카오 사용자 정보 -> 회원 값 (사용자 번호는 숫자 id)
+def _kakao_user_params(user: dict) -> dict:
     kakao_account = user.get("kakao_account") or {}
-    user_params = {
+    return {
+        "social_id": user.get("id"),
         "email": kakao_account.get("email"),
-        "social_provider": UserSocialProvider.KAKAO.value,
-        "social_id": str(user.get("id")),
         # 실명(name)은 비즈 앱 동의항목이라 없을 수 있다 -> 없으면 프로필 닉네임
         "name": kakao_account.get("name") or (kakao_account.get("profile") or {}).get("nickname")
     }
-
-    return await _handle_social_login_or_join(user_params, auth_service, oauth_context)
 
 
 # 네이버 로그인
@@ -224,40 +210,29 @@ async def naver_login_callback(
     state: str | None = None,
     auth_service: AuthService = Depends(get_auth_service)
 ):
-    oauth_context = await auth_service.validate_oauth_state(state)
-    if oauth_context is None:  # state 없음·만료·재사용 -> 어느 클라이언트인지 모르므로 웹 로그인 화면
-        return _redirect_login_error(None, LOGIN_ERROR_FAILED)
-    if not code:  # 사용자가 취소했거나 제공자가 error로 돌려보낸 경우
-        return _redirect_login_error(oauth_context, LOGIN_ERROR_CANCELLED)
+    return await _social_login_callback(
+        UserSocialProvider.NAVER, code, state, auth_service,
+        token_url=NAVER_TOKEN_URL,
+        token_data={
+            "state": state,  # 네이버는 토큰 요청에도 state를 보낸다
+            "client_id": NAVER_CLIENT_ID,
+            "client_secret": NAVER_CLIENT_SECRET,
+            "redirect_uri": NAVER_REDIRECT_URI,
+            "grant_type": "authorization_code"
+        },
+        userinfo_url=NAVER_USERINFO_URL,
+        to_user_params=_naver_user_params
+    )
 
-    async with httpx.AsyncClient() as client:
-        token_res = await client.post(
-            NAVER_TOKEN_URL,
-            data={
-                "code": code,
-                "state": state,
-                "client_id": NAVER_CLIENT_ID,
-                "client_secret": NAVER_CLIENT_SECRET,
-                "redirect_uri": NAVER_REDIRECT_URI,
-                "grant_type": "authorization_code"
-            }
-        )
-        access_token = token_res.json().get("access_token")
 
-        user_res = await client.get(
-            NAVER_USERINFO_URL,
-            headers={"Authorization": f"Bearer {access_token}"}
-        )
-
-    user = user_res.json().get("response") or {}
-    user_params = {
+# 네이버 사용자 정보 -> 회원 값 (사용자 번호는 response.id)
+def _naver_user_params(user: dict) -> dict:
+    user = user.get("response") or {}
+    return {
+        "social_id": user.get("id"),
         "email": user.get("email"),
-        "social_provider": UserSocialProvider.NAVER.value,
-        "social_id": str(user.get("id")),
         "name": user.get("name") or user.get("nickname")  # 이름 미동의 시 별명
     }
-
-    return await _handle_social_login_or_join(user_params, auth_service, oauth_context)
 
 
 # 로그아웃
@@ -366,6 +341,90 @@ async def exchange_mobile_token(
 
 
 
+# 소셜 로그인 콜백 공통 처리: state 검증 -> 제공처에서 사용자 정보 받기 -> 회원 조회/가입
+# - 제공처별로 다른 것(주소, 토큰 요청 값, 사용자 정보에서 값 꺼내기)만 인자로 받는다.
+async def _social_login_callback(
+    provider: UserSocialProvider,
+    code: str | None,
+    state: str | None,
+    auth_service: AuthService,
+    token_url: str,
+    token_data: dict,
+    userinfo_url: str,
+    to_user_params: Callable[[dict], dict]
+):
+    oauth_context = await auth_service.validate_oauth_state(state)
+    if oauth_context is None:  # state 없음·만료·재사용 -> 어느 클라이언트인지 모르므로 웹 로그인 화면
+        return _redirect_login_error(None, LOGIN_ERROR_FAILED)
+    if not code:  # 사용자가 취소했거나 제공자가 error로 돌려보낸 경우
+        return _redirect_login_error(oauth_context, LOGIN_ERROR_CANCELLED)
+
+    provider_user = await _fetch_provider_user(provider.value, token_url, {**token_data, "code": code}, userinfo_url)
+    if provider_user is None:
+        return _redirect_login_error(oauth_context, LOGIN_ERROR_FAILED)
+
+    user_params = to_user_params(provider_user)
+
+    # 제공처 사용자 번호가 없으면 가입·로그인하지 않는다.
+    # - str()로 바꾸기 전에 걸러야 문자열 "None"이 social_id로 저장되지 않는다.
+    social_id = user_params.get("social_id")
+    if social_id is None or str(social_id) == "":
+        logger.warning("소셜 로그인 실패: provider=%s step=userinfo 제공처 사용자 번호 없음", provider.value)
+        return _redirect_login_error(oauth_context, LOGIN_ERROR_FAILED)
+
+    user_params["social_id"] = str(social_id)  # 카카오 id는 숫자
+    user_params["social_provider"] = provider.value
+    return await _handle_social_login_or_join(user_params, auth_service, oauth_context)
+
+
+# 제공처에 토큰 요청 -> 사용자 정보 요청. 실패하면 로그를 남기고 None
+# - 실패: 2xx가 아님, JSON이 아님, access_token 없음(네이버는 실패해도 200 + error), 네트워크 오류·제한 시간 초과
+# - 인가 코드, 토큰, 시크릿, 이메일은 로그에 남기지 않는다.
+async def _fetch_provider_user(provider: str, token_url: str, token_data: dict, userinfo_url: str) -> dict | None:
+    step = "token"
+    try:
+        async with httpx.AsyncClient(timeout=PROVIDER_TIMEOUT_SECONDS) as client:
+            token_res = await client.post(token_url, data=token_data)
+            token_body = _json_body(token_res)
+            access_token = (token_body or {}).get("access_token")
+            if not _is_success(token_res) or not access_token:
+                _log_provider_failure(provider, step, token_res, token_body)
+                return None
+
+            step = "userinfo"
+            user_res = await client.get(userinfo_url, headers={"Authorization": f"Bearer {access_token}"})
+            user_body = _json_body(user_res)
+            if not _is_success(user_res) or user_body is None:
+                _log_provider_failure(provider, step, user_res, user_body)
+                return None
+
+            return user_body
+
+    except httpx.HTTPError as e:
+        logger.warning("소셜 로그인 실패: provider=%s step=%s 요청 오류 %s", provider, step, type(e).__name__)
+        return None
+
+
+def _is_success(res) -> bool:
+    return 200 <= res.status_code < 300
+
+
+# 응답 JSON(dict). JSON이 아니거나 dict가 아니면 None
+def _json_body(res) -> dict | None:
+    try:
+        body = res.json()
+    except ValueError:
+        return None
+    return body if isinstance(body, dict) else None
+
+
+def _log_provider_failure(provider: str, step: str, res, body: dict | None) -> None:
+    error_codes = {key: body[key] for key in PROVIDER_ERROR_KEYS if key in body} if body else "JSON 아님"
+    logger.warning(
+        "소셜 로그인 실패: provider=%s step=%s status=%s error=%s", provider, step, res.status_code, error_codes
+    )
+
+
 # 소셜 로그인 공통 처리: 회원 조회/가입 -> 클라이언트별로 돌려보내기
 # - 웹: 토큰 쿠키 -> FRONTEND_URL
 # - 모바일: 1회용 코드 발급 -> 앱 딥링크(redirect_uri?code=...)
@@ -373,7 +432,7 @@ async def exchange_mobile_token(
 async def _handle_social_login_or_join(user_params: dict, auth_service: AuthService, oauth_context: dict):
     is_mobile = oauth_context.get("client") == OAUTH_CLIENT_MOBILE
 
-    if not user_params.get("email") or not user_params.get("social_id"):
+    if not user_params.get("email"):
         return _redirect_login_error(oauth_context, LOGIN_ERROR_SOCIAL_INFO)
 
     social_user = SocialLoginRequestDTO.model_validate(user_params)
