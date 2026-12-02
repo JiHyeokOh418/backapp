@@ -21,7 +21,7 @@ from app.models.guard_check_model import GuardCheck
 from app.models.user_model import User
 from app.enums.risk_event_enum import RiskEventOrigin
 from app.enums.guard_check_enum import GuardCheckGate
-from app.enums.chat_session_enum import ChatSessionStatus
+from app.enums.chat_session_enum import ChatSessionStatus, ChatSessionType
 from app.enums.message_enum import MessageRole
 from app.enums.common_enum import ChecklistStatus
 from app.enums.session_checklist_enum import SessionChecklistSkipReason
@@ -239,19 +239,32 @@ class LlmRepository:
         return list(result.scalars().all())
 
 
-    # 5-4. 주어진 체크리스트 항목이 붙은 세션 중 가장 늦은 예정 시각 (없으면 None)
-    # - PHQ-9 주기 판정용: 마지막으로 PHQ-9 세션을 등록한 날을 찾는다.
-    async def find_latest_scheduled_at_with_items(self, item_ids: list[int]) -> datetime | None:
-        if not item_ids:
-            return None
+    # 5-4. 환자별로 주어진 체크리스트 항목이 붙은 상담 세션에 마지막으로 "접속한" 시각 -> {user_id: started_at}
+    # - PHQ-9 주기 판정용 (환자 개개인 기준)
+    # - 접속 = started_at이 있음 (start_session에서 채운다). 정상 종료·중간 이탈·TIMEOUT·진행 중 모두 포함하고,
+    #   접속 없이 마감된 MISSED, 시작 전 SCHEDULED, CANCELLED는 started_at이 없어서 빠진다.
+    # - 사전문진(INTAKE)은 세지 않는다. (상담 세션 COUNSELING만)
+    # - 접속한 적이 없는 환자는 결과에 없다.
+    async def find_last_attended_at_by_user(self, user_ids: list[int], item_ids: list[int]) -> dict[int, datetime]:
+        if not user_ids or not item_ids:
+            return {}
 
         has_item = exists().where(
             SessionChecklist.session_id == ChatSession.id,
             SessionChecklist.item_id.in_(item_ids)
         )
-        query = select(func.max(ChatSession.scheduled_at)).where(has_item)
+        query = (
+            select(ChatSession.user_id, func.max(ChatSession.started_at))
+            .where(
+                ChatSession.user_id.in_(user_ids),
+                ChatSession.session_type == ChatSessionType.COUNSELING,
+                ChatSession.started_at.is_not(None),
+                has_item
+            )
+            .group_by(ChatSession.user_id)
+        )
         result = await self.db.execute(query)
-        return result.scalar()
+        return {user_id: started_at for user_id, started_at in result.all()}
 
 
     # 5-5. 환자별 가장 최근 세션 요약의 session_id -> {user_id: session_id}

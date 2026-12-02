@@ -23,6 +23,10 @@ from app.infrastructure.redis import redis_client  # noqa: E402
 from app.repository.redis_repository import RedisRepository  # noqa: E402
 from app.repository.user_repository import UserRepository, ANONYMOUS_NAME_PREFIX  # noqa: E402
 from app.service.user_service import UserService  # noqa: E402
+from app.service.myroom_service import MyroomService  # noqa: E402
+from app.service.point_service import PointService  # noqa: E402
+from app.repository.myroom_repository import MyroomRepository  # noqa: E402
+from app.repository.point_repository import PointRepository  # noqa: E402
 from app.service.auth_service import AuthService, REFRESH_TOKEN_PREFIX, clean_social_name  # noqa: E402
 from app.schema.auth_schema import SocialLoginRequestDTO  # noqa: E402
 from app.enums.user_enum import UserSocialProvider  # noqa: E402
@@ -34,8 +38,9 @@ EMAIL_DOMAIN = seed_module.EMAIL_DOMAIN
 # 소셜 로그인 1번 (새 DB 세션) -> 회원 id
 async def login(key: str, provider: UserSocialProvider, name: str | None) -> int:
     async with AsyncSessionLocal() as db:
-        # 가입에는 care_notice_service를 쓰지 않는다
-        auth_service = AuthService(RedisRepository(redis_client), UserService(UserRepository(db), None))
+        # 가입에는 care_notice_service를 쓰지 않는다. myroom_service는 캐릭터의 첫 꽃을 고를 때 쓴다.
+        myroom_service = MyroomService(MyroomRepository(db), PointService(PointRepository(db)))
+        auth_service = AuthService(RedisRepository(redis_client), UserService(UserRepository(db), None, myroom_service))
         tokens = await auth_service.social_login_or_join(SocialLoginRequestDTO(
             email=f"{key}{EMAIL_DOMAIN}", social_provider=provider, social_id=f"signup-{key}", name=name
         ))

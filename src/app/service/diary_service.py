@@ -4,6 +4,8 @@ from datetime import date, datetime, timedelta, timezone
 from fastapi import Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
 from app.repository.diary_repository import DiaryRepository, get_diary_repository
+from app.service.care_task_service import CareTaskService, get_care_task_service
+from app.enums.mission_enum import DIARY_MISSION_ID
 from app.models.diary_model import Diary
 from app.schema.common_schema import PageRequestDTO, PageResponseDTO
 from app.schema.diary_schema import (
@@ -32,8 +34,10 @@ MAX_OFFSET = 2**63 - 1
 # 마음 일기 비즈니스 로직, 예외 처리, 트랜잭션 관리
 class DiaryService:
 
-    def __init__(self, repo: DiaryRepository):
+    # care_task_service: 오늘 일기를 쓰면 '일기 쓰기' 일일목표 달성
+    def __init__(self, repo: DiaryRepository, care_task_service: CareTaskService):
         self.repo = repo
+        self.care_task_service = care_task_service
 
 
     # 날짜 -> 한국 시간 자정 (diary_date는 DateTime 컬럼이라 날짜를 자정으로 저장한다.)
@@ -140,10 +144,17 @@ class DiaryService:
             diary = await self.repo.create_diary(user_id, self._to_kst_start(diary_date), dto.content)
         except IntegrityError:
             raise self._duplicate()
+
+        # 미션 달성 전에 응답을 먼저 만든다 (rollback 시 객체 만료 대비)
         response = self._to_response(diary)
-        return DiaryCreateResponseDTO(
+        result = DiaryCreateResponseDTO(
             **response.model_dump(), stamp=await self._get_stamp(user_id, response.diary_date)
         )
+
+        # 오늘 일기일 때만 '일기 쓰기' 달성 (지난 날짜 일기는 제외, 실패해도 일기 저장은 성공)
+        if diary_date == today:
+            await self.care_task_service.complete_mission_safely(user_id, DIARY_MISSION_ID)
+        return result
 
 
     # 일기 목록 (month: "YYYY-MM"이면 해당 월만)
@@ -231,5 +242,8 @@ class DiaryService:
 
 
 
-def get_diary_service(repo: DiaryRepository = Depends(get_diary_repository)) -> DiaryService:
-    return DiaryService(repo)
+def get_diary_service(
+    repo: DiaryRepository = Depends(get_diary_repository),
+    care_task_service: CareTaskService = Depends(get_care_task_service)
+) -> DiaryService:
+    return DiaryService(repo, care_task_service)

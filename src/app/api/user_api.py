@@ -42,7 +42,7 @@ async def me(
     current_user: UserClaimDTO = Depends(get_current_user),
     user_service: UserService = Depends(get_user_service)
 ):
-    found_user = await user_service.get_user_by_id(current_user.id)
+    found_user = await user_service.get_me(current_user.id)  # '일일 접속' 일일목표 달성 포함
 
     return ApiResponseDTO(
         success=True,
