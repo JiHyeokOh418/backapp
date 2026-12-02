@@ -10,6 +10,7 @@ from app.util.jwt_token_util import (
 )
 from app.schema.auth_schema import JwtTokenDTO, SocialLoginRequestDTO
 from app.schema.user_schema import UserClaimDTO, UserCreateDTO
+from app.enums.user_enum import UserRole, UserSignupChannel
 
 load_dotenv()
 TOKEN_BLACKLIST_PREFIX = os.getenv("TOKEN_BLACKLIST_PREFIX", "blacklist:")
@@ -178,8 +179,31 @@ class AuthService:
         return JwtTokenDTO.model_validate_json(saved)
 
 
+    # 이 계정이 로그인한 곳(웹/앱)에서 쓸 수 있는지 (가입 전이면 True -> 그곳 계정으로 가입된다)
+    # - 앱(mobile): 환자 전용. 의사, 웹으로 가입한 계정(승인 전 의사 신청자 포함)은 막는다.
+    # - 웹(web): 의사 전용. 앱으로 가입한 환자는 막는다. (role=doctor는 가입한 곳과 상관없이 허용)
+    # - 토큰 발급 전에 불러야 한다. 발급하면 redis의 refresh_token이 바뀌어 다른 쪽 세션의 재발급이 끊긴다.
+    async def can_login_from(self, social_user: SocialLoginRequestDTO, client: str) -> bool:
+        user_in_db = await self.user_service.get_user_by_social(
+            social_user.social_provider,
+            social_user.social_id
+        )
+        if user_in_db is None:
+            return True
+
+        if client == OAUTH_CLIENT_MOBILE:
+            return user_in_db.role != UserRole.DOCTOR and user_in_db.signup_channel == UserSignupChannel.APP
+
+        return user_in_db.role == UserRole.DOCTOR or user_in_db.signup_channel == UserSignupChannel.WEB
+
+
     # 소셜 로그인 (없으면 회원가입)
-    async def social_login_or_join(self, social_user: SocialLoginRequestDTO) -> JwtTokenDTO:
+    # - signup_channel: 처음 가입할 때만 쓰는 가입한 곳 (웹 콜백 = web, 앱 콜백 = app)
+    async def social_login_or_join(
+        self,
+        social_user: SocialLoginRequestDTO,
+        signup_channel: UserSignupChannel = UserSignupChannel.APP
+    ) -> JwtTokenDTO:
         user_in_db = await self.user_service.get_user_by_social(
             social_user.social_provider,
             social_user.social_id
@@ -191,6 +215,7 @@ class AuthService:
                 email=social_user.email,
                 social_provider=social_user.social_provider,
                 social_id=social_user.social_id,
+                signup_channel=signup_channel,
                 name=clean_social_name(social_user.name)
             )
             claims = await self.user_service.join(new_user)

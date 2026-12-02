@@ -228,6 +228,52 @@ async def run(c: httpx.AsyncClient) -> None:
     check("모바일 콜백: 이메일 없음 -> redirect_uri?error=social_info_missing",
           r.status_code == 307 and r.headers.get("location") == f"{MOBILE_REDIRECT}?error=social_info_missing", r.headers.get("location"))
 
+    # 가입한 곳 기록: 웹 콜백 가입 = web, 앱 콜백 가입 = app
+    channel = await scalar("SELECT signup_channel FROM users WHERE social_id = 'mobileauth-web'")
+    check("웹 콜백 가입: signup_channel = web", channel == "web", channel)
+    channel = await scalar("SELECT signup_channel FROM users WHERE social_id = 'mobileauth-mobile'")
+    check("모바일 콜백 가입: signup_channel = app", channel == "app", channel)
+
+    # 앱으로 가입한 환자: 웹 로그인 차단 -> FRONTEND_URL/login?error=patient_account, 쿠키 없음
+    fake_userinfo = google_user("mobile")
+    _, _, state = await start("google")
+    r = await callback("google", code="provider-code", state=state)
+    expected = f"{auth_api.FRONTEND_URL.rstrip('/')}/login?error=patient_account"
+    check("웹 콜백: 앱 가입 환자 -> /login?error=patient_account",
+          r.status_code == 307 and r.headers.get("location") == expected, r.headers.get("location"))
+    check("웹 콜백: 앱 가입 환자는 쿠키를 굽지 않음", not r.headers.get_list("set-cookie"), r.headers.get_list("set-cookie"))
+
+    # 웹으로 가입한 의사 신청자(role=patient): 앱 로그인 차단
+    fake_userinfo = google_user("web")
+    _, _, state = await start("google", client="mobile", redirect_uri=MOBILE_REDIRECT)
+    r = await callback("google", code="provider-code", state=state)
+    check("모바일 콜백: 웹 가입(승인 전 신청자) -> redirect_uri?error=doctor_account",
+          r.status_code == 307 and r.headers.get("location") == f"{MOBILE_REDIRECT}?error=doctor_account", r.headers.get("location"))
+
+    # 의사 계정: 앱 로그인 차단 -> error=doctor_account, 코드·토큰 발급 없음 (웹 refresh_token 유지)
+    # - 가입한 곳이 app이어도 role=doctor면 앱은 막고 웹은 허용한다.
+    fake_userinfo = google_user("doctor")
+    _, _, state = await start("google", client="mobile", redirect_uri=MOBILE_REDIRECT)
+    await callback("google", code="provider-code", state=state)  # 앱으로 가입
+    doctor_id = await scalar("SELECT id FROM users WHERE social_id = 'mobileauth-doctor'")
+    if doctor_id:
+        created_keys.add(f"{REFRESH_TOKEN_PREFIX}{doctor_id}")
+    async with AsyncSessionLocal() as db:
+        await db.execute(text("UPDATE users SET role = 'doctor' WHERE social_id = 'mobileauth-doctor'"))
+        await db.commit()
+    _, _, state = await start("google")
+    r = await callback("google", code="provider-code", state=state)  # 의사는 웹 로그인 허용
+    check("웹 콜백: role=doctor면 가입한 곳이 app이어도 허용 -> FRONTEND_URL",
+          r.status_code == 307 and r.headers.get("location") == auth_api.FRONTEND_URL, r.headers.get("location"))
+    c.cookies.clear()
+    web_refresh = await redis_client.get(f"{REFRESH_TOKEN_PREFIX}{doctor_id}")
+    _, _, state = await start("google", client="mobile", redirect_uri=MOBILE_REDIRECT)
+    r = await callback("google", code="provider-code", state=state)
+    check("모바일 콜백: 의사 계정 -> redirect_uri?error=doctor_account",
+          r.status_code == 307 and r.headers.get("location") == f"{MOBILE_REDIRECT}?error=doctor_account", r.headers.get("location"))
+    check("모바일 콜백: 의사 계정은 웹 refresh_token을 덮어쓰지 않음",
+          bool(web_refresh) and await redis_client.get(f"{REFRESH_TOKEN_PREFIX}{doctor_id}") == web_refresh)
+
     redirect_with_query = f"{MOBILE_REDIRECT}?from=test"
     _, _, state = await start("naver", client="mobile", redirect_uri=redirect_with_query)
     r = await callback("naver", state=state)

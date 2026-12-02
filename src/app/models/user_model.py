@@ -1,7 +1,7 @@
 from datetime import date, datetime, timedelta, timezone
 from sqlalchemy import BigInteger, String, Integer, Date, DateTime, Identity, UniqueConstraint, Enum as SQLEnum
 from sqlalchemy.orm import Mapped, mapped_column, relationship
-from app.enums.user_enum import UserRole, UserSocialProvider, UserGender
+from app.enums.user_enum import UserRole, UserSocialProvider, UserGender, UserSignupChannel
 
 # PostgreSQL의 Base를 상속받아서 서버가 켜질 때 동기화시킨다.
 from app.infrastructure.postgresql import Base
@@ -54,6 +54,11 @@ class User(Base):
         SQLEnum(UserRole, native_enum=False, values_callable=lambda e: [m.value for m in e]),
         nullable=False
     )  # 역할 (patient·doctor)
+    signup_channel: Mapped[UserSignupChannel] = mapped_column(
+        SQLEnum(UserSignupChannel, native_enum=False, values_callable=lambda e: [m.value for m in e]),
+        nullable=False,
+        server_default=UserSignupChannel.APP.value
+    )  # 가입한 곳 (app: 환자 앱만 / web: 의사 웹만)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
