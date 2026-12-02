@@ -3,7 +3,7 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, Response, Request, HTTPException, Query, status
 from app.schema.common_schema import ApiResponseDTO
 from app.schema.user_schema import UserClaimDTO
-from app.enums.user_enum import UserSocialProvider
+from app.enums.user_enum import UserSocialProvider, UserSignupChannel
 from app.schema.auth_schema import (
     JwtTokenDTO, SocialLoginRequestDTO,
     MobileTokenRequestDTO, MobileTokenResponseDTO, RefreshRequestDTO, MobileAccessTokenResponseDTO
@@ -34,6 +34,10 @@ REDIRECT_URI_QUERY_DESCRIPTION = "client=mobile일 때 필수. 로그인 후 돌
 MOBILE_ERROR_CANCELLED = "cancelled"                 # 사용자가 취소했거나 제공자가 code 없이 돌려보냄
 MOBILE_ERROR_SOCIAL_INFO = "social_info_missing"     # 이메일 미동의 등 소셜 계정 정보 부족
 MOBILE_ERROR_LOGIN_FAILED = "login_failed"           # 회원 조회/가입·코드 발급 중 서버 오류
+MOBILE_ERROR_DOCTOR_ACCOUNT = "doctor_account"       # 의사 계정·웹으로 가입한 계정 (앱은 환자 전용)
+
+# 웹 로그인 실패 시 FRONTEND_URL/login?error=... 로 넘기는 error 코드
+WEB_ERROR_PATIENT_ACCOUNT = "patient_account"        # 앱으로 가입한 환자 계정 (웹은 의사 전용)
 
 
 # 구글 로그인
@@ -360,17 +364,25 @@ async def _handle_social_login_or_join(user_params: dict, auth_service: AuthServ
 
     social_user = SocialLoginRequestDTO.model_validate(user_params)
 
-    # 웹 (기존과 동일)
+    # 웹: 앱으로 가입한 환자 계정은 토큰을 발급하지 않고 로그인 화면으로 돌려보낸다. (웹은 의사 전용)
     if not is_mobile:
-        tokens = await auth_service.social_login_or_join(social_user)
+        if not await auth_service.can_login_from(social_user, OAUTH_CLIENT_WEB):
+            login_url = f"{FRONTEND_URL.rstrip('/')}/login"
+            return RedirectResponse(url=_append_query(login_url, {"error": WEB_ERROR_PATIENT_ACCOUNT}))
+
+        tokens = await auth_service.social_login_or_join(social_user, UserSignupChannel.WEB)
 
         redirect_response = RedirectResponse(url=FRONTEND_URL)
         _set_token_cookies(redirect_response, tokens)
         return redirect_response
 
     # 모바일: 인앱 브라우저에 JSON 에러 화면이 남지 않게 실패도 딥링크로 보낸다.
+    # 의사·웹으로 가입한 계정은 토큰을 발급하지 않고 돌려보낸다. (앱은 환자 전용)
+    if not await auth_service.can_login_from(social_user, OAUTH_CLIENT_MOBILE):
+        return _redirect_mobile_error(oauth_context, MOBILE_ERROR_DOCTOR_ACCOUNT)
+
     try:
-        tokens = await auth_service.social_login_or_join(social_user)
+        tokens = await auth_service.social_login_or_join(social_user, UserSignupChannel.APP)
         code = await auth_service.issue_mobile_login_code(tokens)
     except HTTPException:
         return _redirect_mobile_error(oauth_context, MOBILE_ERROR_LOGIN_FAILED)
