@@ -4,16 +4,16 @@ from app.schema.user_schema import UserClaimDTO
 from app.enums.consent_enum import ConsentType
 from app.service.auth_service import AuthService, get_auth_service
 from app.service.consent_service import ConsentService, get_consent_service, CONSENT_POLICIES
-from app.dependencie.auth_dependency import get_current_user
+from app.dependencie.auth_dependency import get_current_user, get_access_token_from_request
 
 
 # 1. 로그인했으면 user_claims, 아니면 None (로그인이 필요 없는 API에서 역할별 안내를 할 때)
-# - 쿠키가 없거나, 로그아웃·만료·위조된 토큰이면 None
+# - 토큰(쿠키 또는 Bearer 헤더)이 없거나, 로그아웃·만료·위조된 토큰이면 None
 async def get_optional_user(
     request: Request,
     auth_service: AuthService = Depends(get_auth_service)
 ) -> UserClaimDTO | None:
-    if not request.cookies.get("access_token"):
+    if not get_access_token_from_request(request):
         return None
 
     try:
