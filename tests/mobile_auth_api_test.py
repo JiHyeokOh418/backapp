@@ -17,10 +17,12 @@
   5) 코드 교환 1회용 (두 번째 401), 없는 코드 401
   6) Bearer 헤더 인증 (get_current_user, get_optional_user, 쿠키 우선), 로그아웃
   7) refresh: body의 refreshToken, 쿠키 방식 그대로
+  8) 토큰 만료: access 30분, refresh 14일 (JWT exp, 쿠키 max_age, redis TTL이 상수와 같음)
 """
 import asyncio
 import json
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -28,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import httpx  # noqa: E402
+from jose import jwt  # noqa: E402
 from starlette.requests import Request  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 from doctor_api_test import app, AsyncSessionLocal, results, check, scalar  # noqa: E402
@@ -40,6 +43,7 @@ from app.service.auth_service import (  # noqa: E402
 from app.repository.redis_repository import RedisRepository  # noqa: E402
 from app.dependencie.auth_dependency import get_access_token_from_request  # noqa: E402
 from app.dependencie.consent_dependency import get_optional_user  # noqa: E402
+from app.util.jwt_token_util import ACCESS_TOKEN_EXPIRE_SECONDS, REFRESH_TOKEN_EXPIRE_SECONDS  # noqa: E402
 import seed_doctor_test_data as seed_module  # noqa: E402
 
 EMAIL_DOMAIN = seed_module.EMAIL_DOMAIN
@@ -81,6 +85,16 @@ class FakeHttpx:
 
 def query_of(url: str) -> dict:
     return {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+
+
+# JWT exp가 지금부터 몇 초 뒤인지 (서명 검증 없이 payload만 본다)
+def seconds_left(token: str) -> int:
+    return int(jwt.get_unverified_claims(token)["exp"] - time.time())
+
+
+# 만료 시간이 기대값(초)과 같은지. 발급 후 몇 초 지났을 수 있어 5초 오차를 둔다.
+def near(value: int, expected: int) -> bool:
+    return expected - 5 <= value <= expected
 
 
 def make_request(cookies: dict | None = None, headers: dict | None = None) -> Request:
@@ -174,8 +188,8 @@ async def run(c: httpx.AsyncClient) -> None:
     set_cookies = r.headers.get_list("set-cookie")
     access_cookie = next((v for v in set_cookies if v.startswith("access_token=")), "")
     refresh_cookie = next((v for v in set_cookies if v.startswith("refresh_token=")), "")
-    for name, value, max_age in (("access_token", access_cookie, auth_api.ACCESS_TOKEN_MAX_AGE),
-                                 ("refresh_token", refresh_cookie, auth_api.REFRESH_TOKEN_MAX_AGE)):
+    for name, value, max_age in (("access_token", access_cookie, ACCESS_TOKEN_EXPIRE_SECONDS),
+                                 ("refresh_token", refresh_cookie, REFRESH_TOKEN_EXPIRE_SECONDS)):
         lower = value.lower()
         check(f"웹 콜백: {name} 쿠키 httponly·samesite=lax·max-age={max_age}",
               "httponly" in lower and "samesite=lax" in lower and f"max-age={max_age}" in lower
@@ -184,6 +198,15 @@ async def run(c: httpx.AsyncClient) -> None:
     if web_user_id:
         created_keys.add(f"{REFRESH_TOKEN_PREFIX}{web_user_id}")
     check("웹 콜백: 회원 가입됨", bool(web_user_id), web_user_id)
+    check("만료: 상수가 access 30분, refresh 14일",
+          ACCESS_TOKEN_EXPIRE_SECONDS == 60 * 30 and REFRESH_TOKEN_EXPIRE_SECONDS == 60 * 60 * 24 * 14)
+    web_access = c.cookies.get("access_token") or ""
+    web_refresh_token = c.cookies.get("refresh_token") or ""
+    check("만료: 웹 access JWT exp 30분", bool(web_access) and near(seconds_left(web_access), ACCESS_TOKEN_EXPIRE_SECONDS))
+    check("만료: 웹 refresh JWT exp 14일",
+          bool(web_refresh_token) and near(seconds_left(web_refresh_token), REFRESH_TOKEN_EXPIRE_SECONDS))
+    ttl = await redis_client.ttl(f"{REFRESH_TOKEN_PREFIX}{web_user_id}")
+    check("만료: redis refresh TTL 14일", near(ttl, REFRESH_TOKEN_EXPIRE_SECONDS), ttl)
     r = await callback("google", code="provider-code", state=state)
     check("웹 콜백: 같은 state 재사용 -> 400", r.status_code == 400, r.status_code)
 
@@ -327,6 +350,11 @@ async def run(c: httpx.AsyncClient) -> None:
     r = await c.post("/auth/refresh", json={"refreshToken": refresh_token})
     data = r.json().get("data") or {}
     check("refresh(body): 200 + data.accessToken", r.status_code == 200 and bool(data.get("accessToken")), r.text)
+    check("만료: 재발급 access JWT exp 30분",
+          bool(data.get("accessToken")) and near(seconds_left(data["accessToken"]), ACCESS_TOKEN_EXPIRE_SECONDS))
+    refresh_cookie = next((v for v in r.headers.get_list("set-cookie") if v.startswith("access_token=")), "")
+    check("만료: 재발급 access 쿠키 max-age 30분",
+          f"max-age={ACCESS_TOKEN_EXPIRE_SECONDS}" in refresh_cookie.lower(), refresh_cookie)
     check("refresh(body): 쿠키 굽기는 그대로", any(v.startswith("access_token=") for v in r.headers.get_list("set-cookie")))
     c.cookies.clear()  # 재발급 응답이 구운 access_token 쿠키
     r = await c.post("/auth/refresh")
@@ -346,6 +374,8 @@ async def run(c: httpx.AsyncClient) -> None:
     created_keys.add(f"{TOKEN_BLACKLIST_PREFIX}{access_token}")
     r = await c.post("/auth/logout", headers=bearer)
     check("Bearer 로그아웃: 200", r.status_code == 200, r.text)
+    ttl = await redis_client.ttl(f"{TOKEN_BLACKLIST_PREFIX}{access_token}")
+    check("만료: 블랙리스트 TTL = access 30분", near(ttl, ACCESS_TOKEN_EXPIRE_SECONDS), ttl)
     check("Bearer 로그아웃: redis refresh_token 삭제", not await redis_client.exists(f"{REFRESH_TOKEN_PREFIX}{mobile_user_id}"))
     r = await c.get("/consents/me", headers=bearer)
     check("Bearer 로그아웃: 같은 토큰 -> 401 (블랙리스트)", r.status_code == 401, r.status_code)

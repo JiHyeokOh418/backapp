@@ -10,6 +10,7 @@ from app.schema.auth_schema import (
 )
 from app.service.auth_service import AuthService, get_auth_service, OAUTH_CLIENT_WEB, OAUTH_CLIENT_MOBILE
 from app.dependencie.auth_dependency import get_current_user, get_tokens
+from app.util.jwt_token_util import ACCESS_TOKEN_EXPIRE_SECONDS, REFRESH_TOKEN_EXPIRE_SECONDS
 
 # 소셜 로그인용
 import httpx # 추가 요청
@@ -22,9 +23,6 @@ router = APIRouter()
 
 FRONTEND_URL = os.getenv("FRONTEND_URL")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true" # 운영(HTTPS)에서는 true
-
-ACCESS_TOKEN_MAX_AGE = 60 * 60 * 24       # 1일 (jwt_token_util과 동일)
-REFRESH_TOKEN_MAX_AGE = 60 * 60 * 24 * 30 # 30일 (jwt_token_util과 동일)
 
 # 로그인 시작 쿼리 파라미터 설명 (Swagger)
 CLIENT_QUERY_DESCRIPTION = "web(기본, 쿠키 + FRONTEND_URL) 또는 mobile(1회용 코드 + 앱 딥링크)"
@@ -300,7 +298,7 @@ async def refresh(
         httponly=True,
         secure=COOKIE_SECURE,
         samesite="lax",
-        max_age=ACCESS_TOKEN_MAX_AGE
+        max_age=ACCESS_TOKEN_EXPIRE_SECONDS
     )
 
     # 웹은 쿠키를 쓰고 data는 무시한다. 모바일은 data.accessToken을 보관한다.
@@ -421,7 +419,7 @@ def _set_token_cookies(response: Response, tokens: JwtTokenDTO) -> None:
         httponly=True,
         secure=COOKIE_SECURE,
         samesite="lax",
-        max_age=ACCESS_TOKEN_MAX_AGE
+        max_age=ACCESS_TOKEN_EXPIRE_SECONDS
     )
 
     response.set_cookie(
@@ -430,7 +428,7 @@ def _set_token_cookies(response: Response, tokens: JwtTokenDTO) -> None:
         httponly=True,
         secure=COOKIE_SECURE,
         samesite="lax",
-        max_age=REFRESH_TOKEN_MAX_AGE
+        max_age=REFRESH_TOKEN_EXPIRE_SECONDS
     )
 
 
