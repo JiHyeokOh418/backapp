@@ -1,5 +1,6 @@
 from pydantic import BaseModel
 from app.enums.user_enum import UserSocialProvider
+from app.schema.common_schema import BaseDTO
 
 
 # 소셜 로그인 콜백에서 서버가 제공자(카카오/네이버/구글)에게 직접 받아온 사용자 정보
@@ -15,3 +16,26 @@ class SocialLoginRequestDTO(BaseModel):
 class JwtTokenDTO(BaseModel):
     access_token: str | None = None
     refresh_token: str | None = None
+
+
+# 모바일 앱: 딥링크로 받은 1회용 코드 -> 토큰 교환 요청 (POST /auth/mobile/token)
+class MobileTokenRequestDTO(BaseDTO):
+    code: str
+
+
+# 모바일 앱: 코드 교환 응답 (앱은 쿠키를 못 쓰므로 토큰을 body로 받아 보관한다)
+class MobileTokenResponseDTO(BaseDTO):
+    access_token: str
+    refresh_token: str
+
+
+# 토큰 재발급 요청 (POST /auth/refresh)
+# - 웹은 refresh_token 쿠키를 쓰므로 body를 보내지 않는다.
+# - 모바일은 쿠키가 없으므로 body의 refreshToken을 쓴다.
+class RefreshRequestDTO(BaseDTO):
+    refresh_token: str | None = None
+
+
+# 토큰 재발급 응답 data (웹은 쿠키를 쓰고 data는 무시한다)
+class MobileAccessTokenResponseDTO(BaseDTO):
+    access_token: str

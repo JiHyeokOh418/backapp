@@ -8,6 +8,24 @@ from app.schema.auth_schema import JwtTokenDTO
 from app.util.jwt_token_util import parse_token
 from app.service.auth_service import AuthService, get_auth_service
 
+BEARER_PREFIX = "Bearer "
+
+
+# 0. request -> access_token (없으면 None)
+# - 웹: access_token 쿠키 (먼저 본다 -> 웹 동작은 그대로)
+# - 모바일 앱: 쿠키를 쓸 수 없으므로 Authorization: Bearer {access_token} 헤더
+def get_access_token_from_request(request: Request) -> str | None:
+    access_token = request.cookies.get("access_token")
+    if access_token:
+        return access_token
+
+    authorization = request.headers.get("Authorization") or ""
+    if authorization.startswith(BEARER_PREFIX):
+        return authorization[len(BEARER_PREFIX):].strip() or None
+
+    return None
+
+
 # 매 번 로그인이 필요한 페이지들은 토큰 가져와야한다.
 # 토큰을 디코드해서 payload가 필요하다.
 # 한 번에 처리하자!
@@ -16,7 +34,7 @@ async def get_current_user(
     request: Request,
     auth_service: AuthService = Depends(get_auth_service)
 ) -> UserClaimDTO:
-    access_token = request.cookies.get("access_token")
+    access_token = get_access_token_from_request(request)
 
     if not access_token:
         raise HTTPException(
@@ -59,8 +77,10 @@ async def get_current_doctor(
 
 
 # 3. request -> access_token, refresh_token(JwtTokenDTO)
+# - 모바일(Bearer)은 refresh_token 쿠키가 없어 None이다.
+#   로그아웃은 user_id로 redis의 refresh_token을 지우므로 None이어도 충분하다.
 def get_tokens(request: Request) -> JwtTokenDTO:
-    access_token = request.cookies.get("access_token")
+    access_token = get_access_token_from_request(request)
     refresh_token = request.cookies.get("refresh_token")
 
     if not access_token:
