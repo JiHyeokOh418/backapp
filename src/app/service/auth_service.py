@@ -6,7 +6,8 @@ from fastapi import Depends, HTTPException, status
 from app.repository.redis_repository import get_redis_repository, RedisRepository
 from app.service.user_service import get_user_service, UserService
 from app.util.jwt_token_util import (
-    parse_token, generate_access_token, generate_refresh_token, reissue_access_token
+    parse_token, generate_access_token, generate_refresh_token, reissue_access_token,
+    ACCESS_TOKEN_EXPIRE_SECONDS, REFRESH_TOKEN_EXPIRE_SECONDS
 )
 from app.schema.auth_schema import JwtTokenDTO, SocialLoginRequestDTO
 from app.schema.user_schema import UserClaimDTO, UserCreateDTO
@@ -61,8 +62,7 @@ class AuthService:
     async def save_refresh_token(self, user_id: int, refresh_token: str) -> None:
         try:
             key = f"{REFRESH_TOKEN_PREFIX}{user_id}"
-            ex = 60 * 60 * 24 * 30 # 30일
-            await self.redis_repo.set(key, refresh_token, ex=ex)
+            await self.redis_repo.set(key, refresh_token, ex=REFRESH_TOKEN_EXPIRE_SECONDS)
 
         except Exception:
             raise HTTPException(
@@ -88,9 +88,8 @@ class AuthService:
     async def save_blacklisted_token(self, access_token: str) -> None:
         try:
             key = f"{TOKEN_BLACKLIST_PREFIX}{access_token}"
-            ex = 60 * 60 * 24 # access_token 만료시간과 동일
-
-            await self.redis_repo.set(key, "blacklisted", ex=ex)
+            # access_token 만료 시간과 같게 둔다 (그 뒤에는 토큰 자체가 만료되어 막힌다)
+            await self.redis_repo.set(key, "blacklisted", ex=ACCESS_TOKEN_EXPIRE_SECONDS)
 
         except Exception:
             raise HTTPException(
@@ -140,13 +139,11 @@ class AuthService:
 
 
     # 콜백으로 돌아온 state 검증 (1회용) -> 발급할 때 저장한 oauth_context 반환
-    async def validate_oauth_state(self, state: str | None) -> dict:
+    # - state가 없거나 만료·재사용이면 None (라우터가 로그인 화면으로 돌려보낸다)
+    async def validate_oauth_state(self, state: str | None) -> dict | None:
         saved = await self.redis_repo.pop(f"{OAUTH_STATE_PREFIX}{state}") if state else None
         if saved is None:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="validate_oauth_state 유효하지 않은 요청입니다."
-            )
+            return None
 
         # 배포 직전에 발급된 state는 값이 "1"이다 -> 웹으로 처리
         try:
