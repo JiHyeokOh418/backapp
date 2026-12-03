@@ -11,16 +11,22 @@
 - 확인 항목
   1) 웹: client 없이 시작 -> state 값 {"client": "web"}, 콜백 -> 쿠키(설정값 그대로) + FRONTEND_URL (기존 동작 불변)
   2) 모바일 시작: redirect_uri 없음/허용 안 됨/모르는 client -> 400, 허용 -> state에 client·redirectUri 저장
-  3) state 1회용, 깨진 state -> 400
-  4) 모바일 콜백: 쿠키 없이 redirect_uri?code=..., 토큰은 URL에 없음, 코드 1분 만료
+  3) state 1회용, 깨진 state -> 서비스 None, 콜백은 웹 /login?error=login_failed
+  4) 웹 콜백 실패도 FRONTEND_URL/login?error=... (취소 cancelled, 이메일 없음 social_info_missing)
+     모바일 콜백: 쿠키 없이 redirect_uri?code=..., 토큰은 URL에 없음, 코드 1분 만료
      취소(code 없음) -> error=cancelled, 이메일 없음 -> error=social_info_missing
   5) 코드 교환 1회용 (두 번째 401), 없는 코드 401
   6) Bearer 헤더 인증 (get_current_user, get_optional_user, 쿠키 우선), 로그아웃
   7) refresh: body의 refreshToken, 쿠키 방식 그대로
+  8) 토큰 만료: access 30분, refresh 14일 (JWT exp, 쿠키 max_age, redis TTL이 상수와 같음)
+  9) 제공처 응답 실패: 토큰 4xx·access_token 없음, 사용자 정보 4xx·JSON 아님, 네트워크 오류, 사용자 번호 없음
+     -> login_failed, 회원 안 만듦, 로그에 제공처·단계·상태만 (코드·토큰·이메일 없음), 제한 시간 10초
 """
 import asyncio
 import json
+import logging
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
@@ -28,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import httpx  # noqa: E402
+from jose import jwt  # noqa: E402
 from starlette.requests import Request  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 from doctor_api_test import app, AsyncSessionLocal, results, check, scalar  # noqa: E402
@@ -40,6 +47,7 @@ from app.service.auth_service import (  # noqa: E402
 from app.repository.redis_repository import RedisRepository  # noqa: E402
 from app.dependencie.auth_dependency import get_access_token_from_request  # noqa: E402
 from app.dependencie.consent_dependency import get_optional_user  # noqa: E402
+from app.util.jwt_token_util import ACCESS_TOKEN_EXPIRE_SECONDS, REFRESH_TOKEN_EXPIRE_SECONDS  # noqa: E402
 import seed_doctor_test_data as seed_module  # noqa: E402
 
 EMAIL_DOMAIN = seed_module.EMAIL_DOMAIN
@@ -48,20 +56,35 @@ MOBILE_REDIRECT = f"{TEST_PREFIX}auth/callback"
 
 # 가짜 제공자가 돌려줄 사용자 정보 (케이스마다 바꾼다)
 fake_userinfo: dict = {}
+# 가짜 제공자의 응답 상태 (케이스마다 바꾸고 provider_fails()가 기본값으로 되돌린다)
+DEFAULT_PROVIDER = {
+    "token_status": 200, "token_body": {"access_token": "fake-provider-token"},
+    "userinfo_status": 200, "userinfo_not_json": False, "error": None
+}
+fake_provider: dict = dict(DEFAULT_PROVIDER)
+# 가짜 클라이언트를 만들 때 받은 timeout
+client_timeouts: list = []
 # 테스트가 만든 redis 키 (정리용)
 created_keys: set[str] = set()
 
 
 # auth_api의 httpx.AsyncClient 대신 쓰는 가짜 클라이언트 (토큰 요청 -> 가짜 토큰, 사용자 정보 -> fake_userinfo)
 class FakeResponse:
-    def __init__(self, data: dict):
+    def __init__(self, data, status_code: int = 200, not_json: bool = False):
         self._data = data
+        self.status_code = status_code
+        self._not_json = not_json
 
-    def json(self) -> dict:
+    def json(self):
+        if self._not_json:  # HTML 오류 페이지 같은 응답
+            raise json.JSONDecodeError("not json", "<html>", 0)
         return self._data
 
 
 class FakeAsyncClient:
+    def __init__(self, *args, timeout=None, **kwargs):
+        client_timeouts.append(timeout)
+
     async def __aenter__(self):
         return self
 
@@ -69,18 +92,54 @@ class FakeAsyncClient:
         return False
 
     async def post(self, url, data=None, **kwargs):
-        return FakeResponse({"access_token": "fake-provider-token"})
+        if fake_provider["error"]:
+            raise fake_provider["error"]
+        return FakeResponse(fake_provider["token_body"], fake_provider["token_status"])
 
     async def get(self, url, headers=None, **kwargs):
-        return FakeResponse(fake_userinfo)
+        return FakeResponse(fake_userinfo, fake_provider["userinfo_status"], fake_provider["userinfo_not_json"])
 
 
 class FakeHttpx:
     AsyncClient = FakeAsyncClient
+    HTTPError = httpx.HTTPError
+
+
+# auth_api 로그를 모은다 (제공처 실패 로그 확인용)
+class ListHandler(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.messages: list[str] = []
+
+    def emit(self, record):
+        self.messages.append(record.getMessage())
+
+
+log_handler = ListHandler()
 
 
 def query_of(url: str) -> dict:
     return {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+
+
+# JWT exp가 지금부터 몇 초 뒤인지 (서명 검증 없이 payload만 본다)
+def seconds_left(token: str) -> int:
+    return int(jwt.get_unverified_claims(token)["exp"] - time.time())
+
+
+# 만료 시간이 기대값(초)과 같은지. 발급 후 몇 초 지났을 수 있어 5초 오차를 둔다.
+def near(value: int, expected: int) -> bool:
+    return expected - 5 <= value <= expected
+
+
+# 웹 로그인 실패 리다이렉트 주소: FRONTEND_URL/login?error=...
+def web_login_error(error: str) -> str:
+    return f"{auth_api.FRONTEND_URL.rstrip('/')}/login?error={error}"
+
+
+# 307 + 기대한 주소 + 쿠키 없음
+def is_redirect(r, location: str) -> bool:
+    return r.status_code == 307 and r.headers.get("location") == location and not r.headers.get_list("set-cookie")
 
 
 def make_request(cookies: dict | None = None, headers: dict | None = None) -> Request:
@@ -148,11 +207,9 @@ async def run(c: httpx.AsyncClient) -> None:
     context = await service.validate_oauth_state(state)
     check("state 검증: 저장한 dict 반환", context == {"client": "mobile", "redirectUri": MOBILE_REDIRECT}, context)
     check("state 검증: 검증 후 삭제", not await redis_client.exists(f"{OAUTH_STATE_PREFIX}{state}"))
-    try:
-        await service.validate_oauth_state(state)
-        check("state 검증: 두 번째 -> 400", False, "예외 없음")
-    except Exception as e:
-        check("state 검증: 두 번째 -> 400", getattr(e, "status_code", None) == 400, repr(e))
+    context = await service.validate_oauth_state(state)
+    check("state 검증: 두 번째 -> None", context is None, context)
+    check("state 검증: state 없음 -> None", await service.validate_oauth_state(None) is None)
 
     legacy_state = "mobileauth-legacy-state"
     created_keys.add(f"{OAUTH_STATE_PREFIX}{legacy_state}")
@@ -161,9 +218,14 @@ async def run(c: httpx.AsyncClient) -> None:
     check("state 검증: 배포 전 값 '1' -> 웹으로 처리", context == {"client": "web"}, context)
 
     r = await callback("google", code="x", state="no-such-state")
-    check("콜백: 없는 state -> 400", r.status_code == 400, r.status_code)
+    check("콜백: 틀린 state -> 웹 /login?error=login_failed", is_redirect(r, web_login_error("login_failed")),
+          (r.status_code, r.headers.get("location")))
     r = await callback("google", code="x")
-    check("콜백: state 없음 -> 400", r.status_code == 400, r.status_code)
+    check("콜백: state 없음 -> 웹 /login?error=login_failed", is_redirect(r, web_login_error("login_failed")),
+          (r.status_code, r.headers.get("location")))
+    r = await callback("kakao", error="access_denied")
+    check("콜백: state도 code도 없음 -> 웹 /login?error=login_failed", is_redirect(r, web_login_error("login_failed")),
+          (r.status_code, r.headers.get("location")))
 
     # ===== 4-1) 웹 콜백: 기존 동작 그대로 =====
     fake_userinfo = google_user("web")
@@ -174,8 +236,8 @@ async def run(c: httpx.AsyncClient) -> None:
     set_cookies = r.headers.get_list("set-cookie")
     access_cookie = next((v for v in set_cookies if v.startswith("access_token=")), "")
     refresh_cookie = next((v for v in set_cookies if v.startswith("refresh_token=")), "")
-    for name, value, max_age in (("access_token", access_cookie, auth_api.ACCESS_TOKEN_MAX_AGE),
-                                 ("refresh_token", refresh_cookie, auth_api.REFRESH_TOKEN_MAX_AGE)):
+    for name, value, max_age in (("access_token", access_cookie, ACCESS_TOKEN_EXPIRE_SECONDS),
+                                 ("refresh_token", refresh_cookie, REFRESH_TOKEN_EXPIRE_SECONDS)):
         lower = value.lower()
         check(f"웹 콜백: {name} 쿠키 httponly·samesite=lax·max-age={max_age}",
               "httponly" in lower and "samesite=lax" in lower and f"max-age={max_age}" in lower
@@ -184,18 +246,32 @@ async def run(c: httpx.AsyncClient) -> None:
     if web_user_id:
         created_keys.add(f"{REFRESH_TOKEN_PREFIX}{web_user_id}")
     check("웹 콜백: 회원 가입됨", bool(web_user_id), web_user_id)
+    check("만료: 상수가 access 30분, refresh 14일",
+          ACCESS_TOKEN_EXPIRE_SECONDS == 60 * 30 and REFRESH_TOKEN_EXPIRE_SECONDS == 60 * 60 * 24 * 14)
+    web_access = c.cookies.get("access_token") or ""
+    web_refresh_token = c.cookies.get("refresh_token") or ""
+    check("만료: 웹 access JWT exp 30분", bool(web_access) and near(seconds_left(web_access), ACCESS_TOKEN_EXPIRE_SECONDS))
+    check("만료: 웹 refresh JWT exp 14일",
+          bool(web_refresh_token) and near(seconds_left(web_refresh_token), REFRESH_TOKEN_EXPIRE_SECONDS))
+    ttl = await redis_client.ttl(f"{REFRESH_TOKEN_PREFIX}{web_user_id}")
+    check("만료: redis refresh TTL 14일", near(ttl, REFRESH_TOKEN_EXPIRE_SECONDS), ttl)
+    c.cookies.clear()
     r = await callback("google", code="provider-code", state=state)
-    check("웹 콜백: 같은 state 재사용 -> 400", r.status_code == 400, r.status_code)
+    check("웹 콜백: 같은 state 재사용 -> /login?error=login_failed", is_redirect(r, web_login_error("login_failed")),
+          (r.status_code, r.headers.get("location")))
 
     _, _, state = await start("kakao")
     r = await callback("kakao", error="access_denied", state=state)
-    check("웹 콜백: code 없음(취소) -> 422", r.status_code == 422, r.status_code)
+    check("웹 콜백: code 없음(취소) -> /login?error=cancelled", is_redirect(r, web_login_error("cancelled")),
+          (r.status_code, r.headers.get("location")))
 
     fake_userinfo = google_user("web-noemail", email=False)
     _, _, state = await start("google")
     r = await callback("google", code="provider-code", state=state)
-    check("웹 콜백: 이메일 없음 -> 400 (기존 메시지)",
-          r.status_code == 400 and "이메일 제공 동의" in r.json().get("detail", ""), (r.status_code, r.text))
+    check("웹 콜백: 이메일 없음 -> /login?error=social_info_missing", is_redirect(r, web_login_error("social_info_missing")),
+          (r.status_code, r.headers.get("location")))
+    check("웹 콜백: 이메일 없으면 회원을 만들지 않음",
+          not await scalar("SELECT count(*) FROM users WHERE social_id = 'mobileauth-web-noemail'"))
 
     # ===== 4-2) 모바일 콜백 =====
     c.cookies.clear()  # 웹 콜백이 구운 쿠키를 httpx가 기억하므로 지운다 (이후는 앱처럼 쿠키 없이)
@@ -238,7 +314,7 @@ async def run(c: httpx.AsyncClient) -> None:
     fake_userinfo = google_user("mobile")
     _, _, state = await start("google")
     r = await callback("google", code="provider-code", state=state)
-    expected = f"{auth_api.FRONTEND_URL.rstrip('/')}/login?error=patient_account"
+    expected = web_login_error("patient_account")
     check("웹 콜백: 앱 가입 환자 -> /login?error=patient_account",
           r.status_code == 307 and r.headers.get("location") == expected, r.headers.get("location"))
     check("웹 콜백: 앱 가입 환자는 쿠키를 굽지 않음", not r.headers.get_list("set-cookie"), r.headers.get_list("set-cookie"))
@@ -279,6 +355,90 @@ async def run(c: httpx.AsyncClient) -> None:
     r = await callback("naver", state=state)
     check("모바일 콜백: redirect_uri에 쿼리가 있으면 &로 이어 붙임",
           r.headers.get("location") == f"{redirect_with_query}&error=cancelled", r.headers.get("location"))
+
+    # ===== 4-3) 제공처 응답 실패 =====
+    # 제공처 상태를 바꿔 로그인 -> (응답, 그동안 남은 로그). 끝나면 가짜 제공처를 기본값으로 되돌린다.
+    async def provider_fails(provider: str, client: str = "web", **changes):
+        fake_provider.update(changes)
+        log_handler.messages.clear()
+        try:
+            params = {"client": "mobile", "redirect_uri": MOBILE_REDIRECT} if client == "mobile" else {}
+            _, _, state = await start(provider, **params)
+            r = await callback(provider, code="provider-code", state=state)
+            return r, " | ".join(log_handler.messages)
+        finally:
+            fake_provider.clear()
+            fake_provider.update(DEFAULT_PROVIDER)
+
+    def failed_location(client: str) -> str:
+        return web_login_error("login_failed") if client == "web" else f"{MOBILE_REDIRECT}?error=login_failed"
+
+    def no_secret(log: str) -> bool:
+        return all(word not in log for word in ("provider-code", "fake-provider-token", EMAIL_DOMAIN))
+
+    async def user_count(social_id: str) -> int:
+        return await scalar(f"SELECT count(*) FROM users WHERE social_id = '{social_id}'")
+
+    for client in ("web", "mobile"):
+        fake_userinfo = google_user(f"fail-{client}")
+        r, log = await provider_fails("google", client, token_status=400, token_body={"error": "invalid_grant"})
+        check(f"제공처({client}): 토큰 400 -> login_failed", is_redirect(r, failed_location(client)), r.headers.get("location"))
+        check(f"제공처({client}): 토큰 400 로그 (제공처·단계·상태·오류 코드)",
+              "provider=google" in log and "step=token" in log and "status=400" in log and "invalid_grant" in log, log)
+        check(f"제공처({client}): 로그에 인가 코드·토큰·이메일 없음", no_secret(log), log)
+
+        r, log = await provider_fails("google", client, userinfo_status=401)
+        check(f"제공처({client}): 사용자 정보 401 -> login_failed", is_redirect(r, failed_location(client)), r.headers.get("location"))
+        check(f"제공처({client}): 사용자 정보 401 로그", "step=userinfo" in log and "status=401" in log, log)
+        check(f"제공처({client}): 사용자 정보 실패 로그에 토큰·이메일 없음", no_secret(log), log)
+
+        r, log = await provider_fails("kakao", client, error=httpx.ConnectTimeout("timed out"))
+        check(f"제공처({client}): 네트워크 오류 -> login_failed", is_redirect(r, failed_location(client)), r.headers.get("location"))
+        check(f"제공처({client}): 네트워크 오류 로그", "provider=kakao" in log and "ConnectTimeout" in log, log)
+
+        check(f"제공처({client}): 실패하면 회원을 만들지 않음", await user_count(f"mobileauth-fail-{client}") == 0)
+
+    r, log = await provider_fails("naver", token_body={"error": "invalid_request", "error_description": "secret-ish"})
+    check("제공처: 네이버 토큰 200 + access_token 없음 -> login_failed",
+          is_redirect(r, web_login_error("login_failed")) and "status=200" in log and "secret-ish" not in log, (r.headers.get("location"), log))
+    r, log = await provider_fails("google", token_body=None)
+    check("제공처: 토큰 응답이 JSON 아님(dict 아님) -> login_failed", is_redirect(r, web_login_error("login_failed")), log)
+    r, log = await provider_fails("google", userinfo_not_json=True)
+    check("제공처: 사용자 정보가 JSON 아님 -> login_failed",
+          is_redirect(r, web_login_error("login_failed")) and "JSON 아님" in log, log)
+    check("제공처: 요청 제한 시간 10초", bool(client_timeouts) and set(client_timeouts) == {10}, set(client_timeouts))
+
+    # 사용자 번호 없음: 이메일이 있어도 login_failed, social_id가 "None"인 회원이 생기지 않음
+    email = f"mobileauth-noid{EMAIL_DOMAIN}"
+    for provider, userinfo in (
+        ("google", {"email": email}),
+        ("kakao", {"kakao_account": {"email": email}}),
+        ("naver", {"resultcode": "00", "response": {"email": email}}),
+    ):
+        for client in ("web", "mobile"):
+            fake_userinfo = userinfo
+            r, log = await provider_fails(provider, client)
+            check(f"사용자 번호 없음({provider}, {client}) -> login_failed",
+                  is_redirect(r, failed_location(client)), r.headers.get("location"))
+            check(f"사용자 번호 없음({provider}, {client}): 로그에 이메일 없음", "사용자 번호 없음" in log and no_secret(log), log)
+    check("사용자 번호 없음: social_id 'None'·이메일로 만든 회원 없음",
+          await scalar(f"SELECT count(*) FROM users WHERE social_id = 'None' OR email = '{email}'") == 0)
+
+    # 카카오·네이버 성공: 사용자 번호를 문자열로 저장 (값 꺼내기가 제공처 응답 모양과 맞는지)
+    c.cookies.clear()
+    fake_userinfo = {"id": "mobileauth-kakao", "kakao_account": {"email": f"mobileauth-kakao{EMAIL_DOMAIN}", "profile": {"nickname": "카카오"}}}
+    r, _ = await provider_fails("kakao")
+    check("카카오 웹 성공: FRONTEND_URL", r.status_code == 307 and r.headers.get("location") == auth_api.FRONTEND_URL, r.headers.get("location"))
+    fake_userinfo = {"resultcode": "00", "response": {"id": "mobileauth-naver", "email": f"mobileauth-naver{EMAIL_DOMAIN}", "nickname": "네이버"}}
+    r, _ = await provider_fails("naver", "mobile")
+    check("네이버 모바일 성공: redirect_uri?code=...", r.headers.get("location", "").startswith(f"{MOBILE_REDIRECT}?code="), r.headers.get("location"))
+    created_keys.add(f"{OAUTH_MOBILE_CODE_PREFIX}{query_of(r.headers.get('location', '')).get('code')}")
+    for social_id in ("mobileauth-kakao", "mobileauth-naver"):
+        user_id = await scalar(f"SELECT id FROM users WHERE social_id = '{social_id}'")
+        if user_id:
+            created_keys.add(f"{REFRESH_TOKEN_PREFIX}{user_id}")
+        check(f"{social_id}: 회원 가입됨", bool(user_id), user_id)
+    c.cookies.clear()
 
     # ===== 5) 코드 -> 토큰 교환 (1회용) =====
     r = await c.post("/auth/mobile/token", json={"code": code})
@@ -327,6 +487,11 @@ async def run(c: httpx.AsyncClient) -> None:
     r = await c.post("/auth/refresh", json={"refreshToken": refresh_token})
     data = r.json().get("data") or {}
     check("refresh(body): 200 + data.accessToken", r.status_code == 200 and bool(data.get("accessToken")), r.text)
+    check("만료: 재발급 access JWT exp 30분",
+          bool(data.get("accessToken")) and near(seconds_left(data["accessToken"]), ACCESS_TOKEN_EXPIRE_SECONDS))
+    refresh_cookie = next((v for v in r.headers.get_list("set-cookie") if v.startswith("access_token=")), "")
+    check("만료: 재발급 access 쿠키 max-age 30분",
+          f"max-age={ACCESS_TOKEN_EXPIRE_SECONDS}" in refresh_cookie.lower(), refresh_cookie)
     check("refresh(body): 쿠키 굽기는 그대로", any(v.startswith("access_token=") for v in r.headers.get_list("set-cookie")))
     c.cookies.clear()  # 재발급 응답이 구운 access_token 쿠키
     r = await c.post("/auth/refresh")
@@ -346,6 +511,8 @@ async def run(c: httpx.AsyncClient) -> None:
     created_keys.add(f"{TOKEN_BLACKLIST_PREFIX}{access_token}")
     r = await c.post("/auth/logout", headers=bearer)
     check("Bearer 로그아웃: 200", r.status_code == 200, r.text)
+    ttl = await redis_client.ttl(f"{TOKEN_BLACKLIST_PREFIX}{access_token}")
+    check("만료: 블랙리스트 TTL = access 30분", near(ttl, ACCESS_TOKEN_EXPIRE_SECONDS), ttl)
     check("Bearer 로그아웃: redis refresh_token 삭제", not await redis_client.exists(f"{REFRESH_TOKEN_PREFIX}{mobile_user_id}"))
     r = await c.get("/consents/me", headers=bearer)
     check("Bearer 로그아웃: 같은 토큰 -> 401 (블랙리스트)", r.status_code == 401, r.status_code)
@@ -357,6 +524,7 @@ async def main() -> int:
     original_httpx = auth_api.httpx
     original_prefixes = auth_service_module.MOBILE_REDIRECT_URI_PREFIXES
     auth_api.httpx = FakeHttpx
+    auth_api.logger.addHandler(log_handler)
     auth_service_module.MOBILE_REDIRECT_URI_PREFIXES = [TEST_PREFIX]
 
     async with app.router.lifespan_context(app):
@@ -371,6 +539,7 @@ async def main() -> int:
             check("테스트 실행 중 예외", False, repr(e))
         finally:
             auth_api.httpx = original_httpx
+            auth_api.logger.removeHandler(log_handler)
             auth_service_module.MOBILE_REDIRECT_URI_PREFIXES = original_prefixes
             await delete_test_users()
             if created_keys:
