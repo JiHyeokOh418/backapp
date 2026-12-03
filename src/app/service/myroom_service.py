@@ -416,6 +416,9 @@ class MyroomService:
                 quantity=ui.quantity,
                 footprint_w=ui.item.footprint_w,
                 footprint_h=ui.item.footprint_h,
+                season=ui.item.season,
+                hunger_restore=ui.item.hunger_restore,
+                dirtiness_restore=ui.item.dirtiness_restore,
                 placed=ui.item_id in placed
             )
             for ui in user_items
@@ -441,6 +444,8 @@ class MyroomService:
                     image_url=i.image_url,
                     description=i.description,
                     season=i.season,
+                    hunger_restore=i.hunger_restore,
+                    dirtiness_restore=i.dirtiness_restore,
                     unlock_level=i.unlock_level,
                     footprint_w=i.footprint_w,
                     footprint_h=i.footprint_h,
@@ -584,21 +589,31 @@ class MyroomService:
 
     # ===== 4. 도감 =====
 
-    # 4-1. 간식 도감 - 가방에서 한 번이라도 얻은 간식 (0개 포함)
+    # 4-1. 간식 도감 - 간식 전체(판매 중 + 얻은 적 있는 판매 중단 간식, 아이템 ID 순) + 획득 여부
     async def get_snack_collection(self, user_id: int) -> SnackCollectionResponseDTO:
-        user_items = await self.repo.find_user_items(user_id, owned_only=False, category=ItemCategory.SNACK)
-        return SnackCollectionResponseDTO(items=[
-            SnackCollectionItemResponseDTO(
-                item_id=ui.item_id,
-                name=ui.item.name,
-                image_url=ui.item.image_url,
-                description=ui.item.description,
-                quantity=ui.quantity,
-                total_acquired=ui.total_acquired,
-                acquired_at=ui.acquired_at
-            )
-            for ui in user_items
-        ])
+        items = await self.repo.find_collection_items(user_id, ItemCategory.SNACK)
+        acquired = {
+            ui.item_id: ui
+            for ui in await self.repo.find_user_items(user_id, owned_only=False, category=ItemCategory.SNACK)
+        }
+        return SnackCollectionResponseDTO(
+            collected_count=sum(1 for i in items if i.item_id in acquired),
+            total_count=len(items),
+            items=[
+                SnackCollectionItemResponseDTO(
+                    item_id=i.item_id,
+                    name=i.name,
+                    image_url=i.image_url,
+                    description=i.description,
+                    season=i.season,
+                    collected=i.item_id in acquired,
+                    quantity=acquired[i.item_id].quantity if i.item_id in acquired else 0,
+                    total_acquired=acquired[i.item_id].total_acquired if i.item_id in acquired else 0,
+                    acquired_at=acquired[i.item_id].acquired_at if i.item_id in acquired else None
+                )
+                for i in items
+            ]
+        )
 
     # 4-2. 꽃 도감 - 꽃 전체(도감 번호 순) + 피운 날
     async def get_flower_collection(self, user_id: int) -> FlowerCollectionResponseDTO:

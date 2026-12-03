@@ -1,0 +1,26 @@
+from app.enums.notification_enum import NotificationType
+from app.schema.common_schema import BaseDTO, PageResponseDTO
+from app.schema.calendar_schema import KstDateTime
+
+
+# 알림에 연결된 일정 (누르면 그 일정으로 이동)
+class NotificationScheduleDTO(BaseDTO):
+    schedule_id: int
+    title: str
+    start_at: KstDateTime
+
+
+# 알림 1건 (목록 항목, 읽음 처리 응답)
+class NotificationResponseDTO(BaseDTO):
+    notification_id: int
+    notification_type: NotificationType   # schedule·notice·system·request·appointment·chat (crisis는 안 나옴)
+    title: str
+    content: str | None = None
+    created_at: KstDateTime
+    read_at: KstDateTime | None = None     # null이면 안 읽음
+    schedule: NotificationScheduleDTO | None = None  # 일정이 연결돼 있으면 (일정이 지워졌으면 null)
+
+
+# 알림 목록 (페이지 + 안 읽은 개수)
+class NotificationPageResponseDTO(PageResponseDTO[NotificationResponseDTO]):
+    unread_count: int   # 위기 알림을 뺀 안 읽은 알림 전체 개수 (페이지와 무관)
