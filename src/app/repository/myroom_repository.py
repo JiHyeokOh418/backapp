@@ -161,9 +161,19 @@ class MyroomRepository:
         result = await self.db.execute(query)
         return list(result.scalars().all())
 
-    # 10. 한 분류의 아이템 전부 (간식 도감에서 아직 못 얻은 간식을 같이 보여줄 때)
-    async def find_items_by_category(self, category: ItemCategory) -> list[Item]:
-        query = select(Item).where(Item.category == category).order_by(Item.item_id)
+    # 10. 도감에 보여줄 한 분류의 아이템 (아이템 ID 순)
+    # - 판매 중인 아이템 + 판매 중단됐어도 이 사용자가 한 번이라도 얻은 아이템
+    # - 얻은 적 있는 아이템이 판매 중단 때문에 도감에서 사라지지 않게 한다.
+    async def find_collection_items(self, user_id: int, category: ItemCategory) -> list[Item]:
+        acquired = select(UserItem.item_id).where(UserItem.user_id == user_id)
+        query = (
+            select(Item)
+            .where(
+                Item.category == category,
+                Item.is_active.is_(True) | Item.item_id.in_(acquired)
+            )
+            .order_by(Item.item_id)
+        )
         result = await self.db.execute(query)
         return list(result.scalars().all())
 

@@ -156,17 +156,21 @@ class InteractionResponseDTO(BaseDTO):
 
 # ===== 도감 =====
 
-# 간식 도감 1개 (한 번이라도 얻은 간식, 다 써서 0개여도 남는다)
+# 간식 도감 1개 (못 얻은 간식도 보낸다. 판매 중단 간식은 얻은 적이 있을 때만)
 class SnackCollectionItemResponseDTO(BaseDTO):
     item_id: int
     name: str
     image_url: str | None = None
     description: str | None = None
-    quantity: int
-    total_acquired: int
-    acquired_at: datetime
+    season: Season | None = None        # 계절 한정 표시용 (NULL = 상시 판매)
+    collected: bool                     # 한 번이라도 얻었으면 True (다 써서 0개여도 True)
+    quantity: int = 0                   # 지금 가진 개수
+    total_acquired: int = 0             # 지금까지 얻은 개수
+    acquired_at: datetime | None = None # 처음 얻은 시각 (못 얻었으면 None)
 
 class SnackCollectionResponseDTO(BaseDTO):
+    collected_count: int
+    total_count: int
     items: list[SnackCollectionItemResponseDTO]
 
 # 꽃 도감 1개 (못 모은 꽃도 보낸다)
