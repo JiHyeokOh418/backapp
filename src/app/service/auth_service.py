@@ -108,8 +108,16 @@ class AuthService:
 
     # 소셜 로그인 state 발급 (CSRF 방지, 네이버는 필수)
     # - 콜백에서 어느 클라이언트(웹/모바일)로 돌려보낼지 알 수 있도록 state와 함께 저장한다.
-    # - redis 값: 웹 {"client": "web"}, 모바일 {"client": "mobile", "redirectUri": "workspace://..."}
-    async def issue_oauth_state(self, client: str = OAUTH_CLIENT_WEB, redirect_uri: str | None = None) -> str:
+    # - redis 값: 웹 {"client": "web", "callbackUri": ...}
+    #            모바일 {"client": "mobile", "redirectUri": "workspace://...", "callbackUri": ...}
+    # - redirectUri: 로그인 후 돌아갈 앱 딥링크
+    # - callbackUri: 제공처에 넘긴 백엔드 콜백 주소 (콜백의 토큰 요청에 같은 값을 다시 보낸다)
+    async def issue_oauth_state(
+        self,
+        client: str = OAUTH_CLIENT_WEB,
+        redirect_uri: str | None = None,
+        callback_uri: str | None = None
+    ) -> str:
         oauth_context: dict = {"client": client}
 
         if client == OAUTH_CLIENT_MOBILE:
@@ -121,6 +129,9 @@ class AuthService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="issue_oauth_state 지원하지 않는 client입니다."
             )
+
+        if callback_uri:
+            oauth_context["callbackUri"] = callback_uri
 
         state = secrets.token_urlsafe(16)
         key = f"{OAUTH_STATE_PREFIX}{state}"
