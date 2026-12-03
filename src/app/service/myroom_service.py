@@ -94,7 +94,8 @@ def _next_character_exp(level: int) -> int:
 
 # 지금 판매하는 아이템인지 - 판매 중이고, 계절이 없거나 지금 계절이거나 공통
 def _on_sale(item: Item, season: Season) -> bool:
-    return item.is_active and item.season in (None, season, Season.COMMON)
+    # 무제한 기본 아이템은 상점에서 팔지 않는다
+    return item.is_active and not item.is_unlimited and item.season in (None, season, Season.COMMON)
 
 
 # 두 바닥 상자 (x, y, w, h)가 겹치는지 - 변이 맞닿은 것은 겹치지 않은 것으로 본다
@@ -402,11 +403,27 @@ class MyroomService:
 
     # ===== 2. 아이템·상점 =====
 
-    # 2-1. 내 가방 (1개 이상 가진 아이템, 가구는 배치 여부 표시)
+    # 2-1. 내 가방 (무제한 기본 아이템을 맨 앞에, 그다음 1개 이상 가진 아이템, 가구는 배치 여부 표시)
     async def get_bag(self, user_id: int) -> BagResponseDTO:
+        unlimited_items = await self.repo.find_unlimited_items()
         user_items = await self.repo.find_user_items(user_id, owned_only=True)
         placed = {e.holding_item_id for e in await self.repo.find_entities(user_id)}
         return BagResponseDTO(items=[
+            BagItemResponseDTO(
+                item_id=i.item_id,
+                name=i.name,
+                category=i.category,
+                image_url=i.image_url,
+                description=i.description,
+                quantity=None,
+                unlimited=True,
+                season=i.season,
+                hunger_restore=i.hunger_restore,
+                dirtiness_restore=i.dirtiness_restore,
+                placed=False
+            )
+            for i in unlimited_items
+        ] + [
             BagItemResponseDTO(
                 item_id=ui.item_id,
                 name=ui.item.name,
@@ -525,8 +542,15 @@ class MyroomService:
                 detail="사용할 수 없는 아이템입니다."
             )
 
-        user_item = await self.repo.find_user_item(user_id, item_id)
-        if not user_item or user_item.quantity <= 0:
+        # 무제한 기본 아이템은 가방(user_items) 확인과 차감 없이 쓴다 (사용 중단된 것은 못 쓴다)
+        unlimited = item.is_unlimited
+        if unlimited and not item.is_active:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="사용할 수 없는 아이템입니다."
+            )
+        user_item = None if unlimited else await self.repo.find_user_item(user_id, item_id)
+        if not unlimited and (not user_item or user_item.quantity <= 0):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail="가지고 있지 않은 아이템입니다."
@@ -540,7 +564,7 @@ class MyroomService:
         if reduced <= 0:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=full_message)
 
-        if not await self.repo.use_user_item(user_id, item_id):
+        if not unlimited and not await self.repo.use_user_item(user_id, item_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="아이템이 이미 모두 사용되었습니다."
@@ -554,9 +578,10 @@ class MyroomService:
             user_id=user_id, item_id=item_id, action_type=action_type, action_date=today, exp_gain=exp
         ))
         await self.repo.commit()
-        # 캐릭터를 잠근 상태에서 1개를 줄였으므로 읽어 둔 값 - 1이 남은 개수다
+        # 캐릭터를 잠근 상태에서 1개를 줄였으므로 읽어 둔 값 - 1이 남은 개수다 (무제한 아이템은 null)
         return self._to_interaction_response(
-            action_type, exp, character, gained, remaining_quantity=user_item.quantity - 1)
+            action_type, exp, character, gained,
+            remaining_quantity=None if unlimited else user_item.quantity - 1)
 
     # 3-2. 놀아주기 - 하루 3번, 무료 놀아주기 기준 경험치(배율 1.0)
     # - 놀아주기 아이템이 생기면 PLAY_BASE_EXP × 아이템 exp_gain으로 바꾼다.

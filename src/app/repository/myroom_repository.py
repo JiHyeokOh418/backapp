@@ -148,12 +148,14 @@ class MyroomRepository:
         return result.scalar_one_or_none()
 
     # 9. 상점 판매 목록 - 판매 중(is_active)이고, 계절 아이템이면 seasons 안의 계절만 (season NULL = 항상 판매)
+    # - 무제한 기본 아이템은 살 필요가 없으므로 뺀다.
     # - 레벨 잠김·보유 여부 표시는 service에서 붙인다.
     async def find_shop_items(self, seasons: list[Season]) -> list[Item]:
         query = (
             select(Item)
             .where(
                 Item.is_active.is_(True),
+                Item.is_unlimited.is_(False),
                 Item.season.is_(None) | Item.season.in_(seasons)
             )
             .order_by(Item.category, Item.price, Item.item_id)
@@ -164,14 +166,26 @@ class MyroomRepository:
     # 10. 도감에 보여줄 한 분류의 아이템 (아이템 ID 순)
     # - 판매 중인 아이템 + 판매 중단됐어도 이 사용자가 한 번이라도 얻은 아이템
     # - 얻은 적 있는 아이템이 판매 중단 때문에 도감에서 사라지지 않게 한다.
+    # - 무제한 기본 아이템은 모으는 대상이 아니라 뺀다.
     async def find_collection_items(self, user_id: int, category: ItemCategory) -> list[Item]:
         acquired = select(UserItem.item_id).where(UserItem.user_id == user_id)
         query = (
             select(Item)
             .where(
                 Item.category == category,
+                Item.is_unlimited.is_(False),
                 Item.is_active.is_(True) | Item.item_id.in_(acquired)
             )
+            .order_by(Item.item_id)
+        )
+        result = await self.db.execute(query)
+        return list(result.scalars().all())
+
+    # 10-1. 무제한 기본 아이템 (사용 중인 것만, 아이템 ID 순) - 가방에 항상 보여준다
+    async def find_unlimited_items(self) -> list[Item]:
+        query = (
+            select(Item)
+            .where(Item.is_unlimited.is_(True), Item.is_active.is_(True))
             .order_by(Item.item_id)
         )
         result = await self.db.execute(query)
