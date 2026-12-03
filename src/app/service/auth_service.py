@@ -1,4 +1,5 @@
 import os
+import json
 import secrets
 from dotenv import load_dotenv
 from fastapi import Depends, HTTPException, status
@@ -9,11 +10,28 @@ from app.util.jwt_token_util import (
 )
 from app.schema.auth_schema import JwtTokenDTO, SocialLoginRequestDTO
 from app.schema.user_schema import UserClaimDTO, UserCreateDTO
+from app.enums.user_enum import UserRole, UserSignupChannel
 
 load_dotenv()
 TOKEN_BLACKLIST_PREFIX = os.getenv("TOKEN_BLACKLIST_PREFIX", "blacklist:")
 REFRESH_TOKEN_PREFIX = os.getenv("REFRESH_TOKEN_PREFIX", "refresh_token:")
 OAUTH_STATE_PREFIX = os.getenv("OAUTH_STATE_PREFIX", "oauth_state:")
+OAUTH_MOBILE_CODE_PREFIX = os.getenv("OAUTH_MOBILE_CODE_PREFIX", "oauth_mobile_code:")
+
+# 모바일 앱 딥링크로 허용할 redirect_uri 접두사 (쉼표 구분, 예: "workspace://,exp://")
+# - 비어 있으면 모바일 소셜 로그인은 모두 400
+MOBILE_REDIRECT_URI_PREFIXES = [
+    prefix.strip()
+    for prefix in os.getenv("MOBILE_REDIRECT_URI_PREFIXES", "").split(",")
+    if prefix.strip()
+]
+
+# 소셜 로그인을 시작한 클라이언트 (GET /auth/{provider}?client=...)
+OAUTH_CLIENT_WEB = "web"        # 쿠키 + FRONTEND_URL 리다이렉트 (기존)
+OAUTH_CLIENT_MOBILE = "mobile"  # 1회용 코드 + 앱 딥링크 리다이렉트
+
+OAUTH_STATE_EXPIRE_SECONDS = 60 * 5        # 5분
+OAUTH_MOBILE_CODE_EXPIRE_SECONDS = 60      # 1분
 
 NAME_MAX_LENGTH = 50  # users.name String(50)
 
@@ -90,26 +108,102 @@ class AuthService:
 
 
     # 소셜 로그인 state 발급 (CSRF 방지, 네이버는 필수)
-    async def issue_oauth_state(self) -> str:
+    # - 콜백에서 어느 클라이언트(웹/모바일)로 돌려보낼지 알 수 있도록 state와 함께 저장한다.
+    # - redis 값: 웹 {"client": "web"}, 모바일 {"client": "mobile", "redirectUri": "workspace://..."}
+    async def issue_oauth_state(self, client: str = OAUTH_CLIENT_WEB, redirect_uri: str | None = None) -> str:
+        oauth_context: dict = {"client": client}
+
+        if client == OAUTH_CLIENT_MOBILE:
+            self.validate_mobile_redirect_uri(redirect_uri)
+            oauth_context["redirectUri"] = redirect_uri
+
+        elif client != OAUTH_CLIENT_WEB:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="issue_oauth_state 지원하지 않는 client입니다."
+            )
+
         state = secrets.token_urlsafe(16)
         key = f"{OAUTH_STATE_PREFIX}{state}"
-        await self.redis_repo.set(key, "1", ex=60 * 5) # 5분
+        await self.redis_repo.set(key, json.dumps(oauth_context), ex=OAUTH_STATE_EXPIRE_SECONDS)
         return state
 
 
-    # 콜백으로 돌아온 state 검증 (1회용)
-    async def validate_oauth_state(self, state: str | None) -> None:
-        key = f"{OAUTH_STATE_PREFIX}{state}"
-        if not state or not await self.redis_repo.exists(key):
+    # 모바일 redirect_uri 허용 목록 검사: MOBILE_REDIRECT_URI_PREFIXES 중 하나로 시작해야 한다.
+    # (아무 주소나 허용하면 1회용 코드가 다른 앱·사이트로 새어 나갈 수 있다)
+    def validate_mobile_redirect_uri(self, redirect_uri: str | None) -> None:
+        if not redirect_uri or not any(redirect_uri.startswith(prefix) for prefix in MOBILE_REDIRECT_URI_PREFIXES):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="validate_mobile_redirect_uri 허용되지 않은 redirect_uri입니다."
+            )
+
+
+    # 콜백으로 돌아온 state 검증 (1회용) -> 발급할 때 저장한 oauth_context 반환
+    async def validate_oauth_state(self, state: str | None) -> dict:
+        saved = await self.redis_repo.pop(f"{OAUTH_STATE_PREFIX}{state}") if state else None
+        if saved is None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="validate_oauth_state 유효하지 않은 요청입니다."
             )
-        await self.redis_repo.delete(key)
+
+        # 배포 직전에 발급된 state는 값이 "1"이다 -> 웹으로 처리
+        try:
+            oauth_context = json.loads(saved)
+        except ValueError:
+            oauth_context = None
+        if not isinstance(oauth_context, dict):
+            oauth_context = {"client": OAUTH_CLIENT_WEB}
+
+        return oauth_context
+
+
+    # 모바일 로그인 1회용 코드 발급: 토큰은 딥링크 URL에 싣지 않고 redis에 1분 보관한다.
+    async def issue_mobile_login_code(self, tokens: JwtTokenDTO) -> str:
+        code = secrets.token_urlsafe(32)
+        key = f"{OAUTH_MOBILE_CODE_PREFIX}{code}"
+        await self.redis_repo.set(key, tokens.model_dump_json(), ex=OAUTH_MOBILE_CODE_EXPIRE_SECONDS)
+        return code
+
+
+    # 모바일 로그인 코드 -> 토큰 교환 (1회용: 꺼내면서 바로 삭제)
+    async def exchange_mobile_login_code(self, code: str) -> JwtTokenDTO:
+        saved = await self.redis_repo.pop(f"{OAUTH_MOBILE_CODE_PREFIX}{code}") if code else None
+        if saved is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="exchange_mobile_login_code 유효하지 않은 코드"
+            )
+
+        return JwtTokenDTO.model_validate_json(saved)
+
+
+    # 이 계정이 로그인한 곳(웹/앱)에서 쓸 수 있는지 (가입 전이면 True -> 그곳 계정으로 가입된다)
+    # - 앱(mobile): 환자 전용. 의사, 웹으로 가입한 계정(승인 전 의사 신청자 포함)은 막는다.
+    # - 웹(web): 의사 전용. 앱으로 가입한 환자는 막는다. (role=doctor는 가입한 곳과 상관없이 허용)
+    # - 토큰 발급 전에 불러야 한다. 발급하면 redis의 refresh_token이 바뀌어 다른 쪽 세션의 재발급이 끊긴다.
+    async def can_login_from(self, social_user: SocialLoginRequestDTO, client: str) -> bool:
+        user_in_db = await self.user_service.get_user_by_social(
+            social_user.social_provider,
+            social_user.social_id
+        )
+        if user_in_db is None:
+            return True
+
+        if client == OAUTH_CLIENT_MOBILE:
+            return user_in_db.role != UserRole.DOCTOR and user_in_db.signup_channel == UserSignupChannel.APP
+
+        return user_in_db.role == UserRole.DOCTOR or user_in_db.signup_channel == UserSignupChannel.WEB
 
 
     # 소셜 로그인 (없으면 회원가입)
-    async def social_login_or_join(self, social_user: SocialLoginRequestDTO) -> JwtTokenDTO:
+    # - signup_channel: 처음 가입할 때만 쓰는 가입한 곳 (웹 콜백 = web, 앱 콜백 = app)
+    async def social_login_or_join(
+        self,
+        social_user: SocialLoginRequestDTO,
+        signup_channel: UserSignupChannel = UserSignupChannel.APP
+    ) -> JwtTokenDTO:
         user_in_db = await self.user_service.get_user_by_social(
             social_user.social_provider,
             social_user.social_id
@@ -121,6 +215,7 @@ class AuthService:
                 email=social_user.email,
                 social_provider=social_user.social_provider,
                 social_id=social_user.social_id,
+                signup_channel=signup_channel,
                 name=clean_social_name(social_user.name)
             )
             claims = await self.user_service.join(new_user)

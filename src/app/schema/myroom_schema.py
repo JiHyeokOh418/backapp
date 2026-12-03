@@ -92,6 +92,9 @@ class BagItemResponseDTO(BaseDTO):
     quantity: int
     footprint_w: float | None = None
     footprint_h: float | None = None
+    season: Season | None = None             # 계절 한정 표시용 (NULL·common = 한정 아님)
+    hunger_restore: int | None = None        # 간식: 사용 시 배고픔 회복량
+    dirtiness_restore: int | None = None     # 돌봄: 사용 시 꼬질함 감소량
     placed: bool                # 가구가 마이룸에 놓여 있으면 True
 
 class BagResponseDTO(BaseDTO):
@@ -107,6 +110,8 @@ class ShopItemResponseDTO(BaseDTO):
     image_url: str | None = None
     description: str | None = None
     season: Season | None = None
+    hunger_restore: int | None = None        # 간식: 사용 시 배고픔 회복량
+    dirtiness_restore: int | None = None     # 돌봄: 사용 시 꼬질함 감소량
     unlock_level: int | None = None
     footprint_w: float | None = None
     footprint_h: float | None = None

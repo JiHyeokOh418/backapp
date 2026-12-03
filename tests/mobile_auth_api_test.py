@@ -1,0 +1,387 @@
+"""
+모바일 소셜 로그인 통합 테스트 (실제 DB·Redis 사용)
+
+실행 (backapp/src 에서):
+    python ../tests/mobile_auth_api_test.py
+
+흐름: 서버 시작(lifespan) -> HTTP로 로그인 시작/콜백/코드 교환/재발급/로그아웃 호출 -> redis 키·쿠키·리다이렉트 확인
+     -> 테스트 회원(social_id 'mobileauth-%')·redis 키 정리. 실패한 케이스가 있으면 종료 코드 1.
+- 구글·카카오·네이버 서버는 부를 수 없으므로 auth_api의 httpx를 가짜 클라이언트로 바꾼다. (그 뒤 회원 조회/가입은 실제 DB)
+- 모바일 허용 접두사는 .env와 상관없이 테스트용 값(TEST_PREFIX)으로 바꿔서 확인한다.
+- 확인 항목
+  1) 웹: client 없이 시작 -> state 값 {"client": "web"}, 콜백 -> 쿠키(설정값 그대로) + FRONTEND_URL (기존 동작 불변)
+  2) 모바일 시작: redirect_uri 없음/허용 안 됨/모르는 client -> 400, 허용 -> state에 client·redirectUri 저장
+  3) state 1회용, 깨진 state -> 400
+  4) 모바일 콜백: 쿠키 없이 redirect_uri?code=..., 토큰은 URL에 없음, 코드 1분 만료
+     취소(code 없음) -> error=cancelled, 이메일 없음 -> error=social_info_missing
+  5) 코드 교환 1회용 (두 번째 401), 없는 코드 401
+  6) Bearer 헤더 인증 (get_current_user, get_optional_user, 쿠키 우선), 로그아웃
+  7) refresh: body의 refreshToken, 쿠키 방식 그대로
+"""
+import asyncio
+import json
+import sys
+from pathlib import Path
+from urllib.parse import urlparse, parse_qs
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import httpx  # noqa: E402
+from starlette.requests import Request  # noqa: E402
+from sqlalchemy import text  # noqa: E402
+from doctor_api_test import app, AsyncSessionLocal, results, check, scalar  # noqa: E402
+from app.infrastructure.redis import redis_client  # noqa: E402
+from app.api import auth_api  # noqa: E402
+from app.service import auth_service as auth_service_module  # noqa: E402
+from app.service.auth_service import (  # noqa: E402
+    AuthService, OAUTH_STATE_PREFIX, OAUTH_MOBILE_CODE_PREFIX, REFRESH_TOKEN_PREFIX, TOKEN_BLACKLIST_PREFIX
+)
+from app.repository.redis_repository import RedisRepository  # noqa: E402
+from app.dependencie.auth_dependency import get_access_token_from_request  # noqa: E402
+from app.dependencie.consent_dependency import get_optional_user  # noqa: E402
+import seed_doctor_test_data as seed_module  # noqa: E402
+
+EMAIL_DOMAIN = seed_module.EMAIL_DOMAIN
+TEST_PREFIX = "mindbridge-test://"
+MOBILE_REDIRECT = f"{TEST_PREFIX}auth/callback"
+
+# 가짜 제공자가 돌려줄 사용자 정보 (케이스마다 바꾼다)
+fake_userinfo: dict = {}
+# 테스트가 만든 redis 키 (정리용)
+created_keys: set[str] = set()
+
+
+# auth_api의 httpx.AsyncClient 대신 쓰는 가짜 클라이언트 (토큰 요청 -> 가짜 토큰, 사용자 정보 -> fake_userinfo)
+class FakeResponse:
+    def __init__(self, data: dict):
+        self._data = data
+
+    def json(self) -> dict:
+        return self._data
+
+
+class FakeAsyncClient:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    async def post(self, url, data=None, **kwargs):
+        return FakeResponse({"access_token": "fake-provider-token"})
+
+    async def get(self, url, headers=None, **kwargs):
+        return FakeResponse(fake_userinfo)
+
+
+class FakeHttpx:
+    AsyncClient = FakeAsyncClient
+
+
+def query_of(url: str) -> dict:
+    return {k: v[0] for k, v in parse_qs(urlparse(url).query).items()}
+
+
+def make_request(cookies: dict | None = None, headers: dict | None = None) -> Request:
+    raw_headers = [(k.lower().encode(), v.encode()) for k, v in (headers or {}).items()]
+    if cookies:
+        raw_headers.append((b"cookie", "; ".join(f"{k}={v}" for k, v in cookies.items()).encode()))
+    return Request({"type": "http", "method": "GET", "path": "/", "headers": raw_headers, "query_string": b""})
+
+
+# 이 테스트가 만든 회원만 지운다. (가입만 하므로 다른 테이블 행은 CASCADE로 함께 지워진다)
+async def delete_test_users() -> None:
+    async with AsyncSessionLocal() as db:
+        await db.execute(text("DELETE FROM users WHERE social_id LIKE 'mobileauth-%'"))
+        await db.commit()
+
+
+async def run(c: httpx.AsyncClient) -> None:
+    global fake_userinfo
+
+    # 로그인 시작 -> (status, location, state)
+    async def start(provider: str, **params):
+        r = await c.get(f"/auth/{provider}", params=params)
+        location = r.headers.get("location", "")
+        state = query_of(location).get("state") if r.status_code == 307 else None
+        if state:
+            created_keys.add(f"{OAUTH_STATE_PREFIX}{state}")
+        return r.status_code, location, state
+
+    async def callback(provider: str, **params):
+        return await c.get(f"/auth/{provider}/callback", params=params)
+
+    def google_user(key: str, email: bool = True) -> dict:
+        return {"email": f"mobileauth-{key}{EMAIL_DOMAIN}" if email else None, "sub": f"mobileauth-{key}", "name": f"모바일{key}"}
+
+    # ===== 1) 웹 로그인 시작: client 없음 -> 기존과 같은 state =====
+    for provider in ("google", "kakao", "naver"):
+        s, location, state = await start(provider)
+        check(f"웹 시작({provider}): 307 + state", s == 307 and bool(state), (s, location))
+        saved = await redis_client.get(f"{OAUTH_STATE_PREFIX}{state}")
+        check(f"웹 시작({provider}): redis 값 {{'client': 'web'}}", json.loads(saved) == {"client": "web"}, saved)
+        ttl = await redis_client.ttl(f"{OAUTH_STATE_PREFIX}{state}")
+        check(f"웹 시작({provider}): state 만료 5분", 0 < ttl <= 300, ttl)
+        check(f"웹 시작({provider}): 제공자 redirect_uri는 백엔드 콜백 그대로",
+              query_of(location).get("redirect_uri") == getattr(auth_api, f"{provider.upper()}_REDIRECT_URI"), location)
+
+    # ===== 2) 모바일 로그인 시작 =====
+    s, _, _ = await start("google", client="mobile")
+    check("모바일 시작: redirect_uri 없음 -> 400", s == 400, s)
+    s, _, _ = await start("kakao", client="mobile", redirect_uri="https://evil.example/cb")
+    check("모바일 시작: 허용 안 된 redirect_uri -> 400", s == 400, s)
+    s, _, _ = await start("naver", client="mobile", redirect_uri=f"x{MOBILE_REDIRECT}")
+    check("모바일 시작: 접두사로 '시작'하지 않으면 -> 400", s == 400, s)
+    s, _, _ = await start("google", client="desktop")
+    check("모바일 시작: 모르는 client -> 400", s == 400, s)
+
+    s, location, state = await start("naver", client="mobile", redirect_uri=MOBILE_REDIRECT)
+    check("모바일 시작: 허용된 redirect_uri -> 307", s == 307 and bool(state), (s, location))
+    saved = json.loads(await redis_client.get(f"{OAUTH_STATE_PREFIX}{state}"))
+    check("모바일 시작: redis 값에 client·redirectUri", saved == {"client": "mobile", "redirectUri": MOBILE_REDIRECT}, saved)
+    check("모바일 시작: 제공자 redirect_uri는 백엔드 콜백 그대로 (앱 주소 아님)",
+          query_of(location).get("redirect_uri") == auth_api.NAVER_REDIRECT_URI, location)
+
+    # ===== 3) state 검증 (서비스 직접) =====
+    service = AuthService(RedisRepository(redis_client), None)
+    context = await service.validate_oauth_state(state)
+    check("state 검증: 저장한 dict 반환", context == {"client": "mobile", "redirectUri": MOBILE_REDIRECT}, context)
+    check("state 검증: 검증 후 삭제", not await redis_client.exists(f"{OAUTH_STATE_PREFIX}{state}"))
+    try:
+        await service.validate_oauth_state(state)
+        check("state 검증: 두 번째 -> 400", False, "예외 없음")
+    except Exception as e:
+        check("state 검증: 두 번째 -> 400", getattr(e, "status_code", None) == 400, repr(e))
+
+    legacy_state = "mobileauth-legacy-state"
+    created_keys.add(f"{OAUTH_STATE_PREFIX}{legacy_state}")
+    await redis_client.set(f"{OAUTH_STATE_PREFIX}{legacy_state}", "1", ex=60)
+    context = await service.validate_oauth_state(legacy_state)
+    check("state 검증: 배포 전 값 '1' -> 웹으로 처리", context == {"client": "web"}, context)
+
+    r = await callback("google", code="x", state="no-such-state")
+    check("콜백: 없는 state -> 400", r.status_code == 400, r.status_code)
+    r = await callback("google", code="x")
+    check("콜백: state 없음 -> 400", r.status_code == 400, r.status_code)
+
+    # ===== 4-1) 웹 콜백: 기존 동작 그대로 =====
+    fake_userinfo = google_user("web")
+    _, _, state = await start("google")
+    r = await callback("google", code="provider-code", state=state)
+    check("웹 콜백: 307 -> FRONTEND_URL", r.status_code == 307 and r.headers.get("location") == auth_api.FRONTEND_URL,
+          (r.status_code, r.headers.get("location")))
+    set_cookies = r.headers.get_list("set-cookie")
+    access_cookie = next((v for v in set_cookies if v.startswith("access_token=")), "")
+    refresh_cookie = next((v for v in set_cookies if v.startswith("refresh_token=")), "")
+    for name, value, max_age in (("access_token", access_cookie, auth_api.ACCESS_TOKEN_MAX_AGE),
+                                 ("refresh_token", refresh_cookie, auth_api.REFRESH_TOKEN_MAX_AGE)):
+        lower = value.lower()
+        check(f"웹 콜백: {name} 쿠키 httponly·samesite=lax·max-age={max_age}",
+              "httponly" in lower and "samesite=lax" in lower and f"max-age={max_age}" in lower
+              and (("secure" in lower) == auth_api.COOKIE_SECURE), value)
+    web_user_id = await scalar("SELECT id FROM users WHERE social_id = 'mobileauth-web'")
+    if web_user_id:
+        created_keys.add(f"{REFRESH_TOKEN_PREFIX}{web_user_id}")
+    check("웹 콜백: 회원 가입됨", bool(web_user_id), web_user_id)
+    r = await callback("google", code="provider-code", state=state)
+    check("웹 콜백: 같은 state 재사용 -> 400", r.status_code == 400, r.status_code)
+
+    _, _, state = await start("kakao")
+    r = await callback("kakao", error="access_denied", state=state)
+    check("웹 콜백: code 없음(취소) -> 422", r.status_code == 422, r.status_code)
+
+    fake_userinfo = google_user("web-noemail", email=False)
+    _, _, state = await start("google")
+    r = await callback("google", code="provider-code", state=state)
+    check("웹 콜백: 이메일 없음 -> 400 (기존 메시지)",
+          r.status_code == 400 and "이메일 제공 동의" in r.json().get("detail", ""), (r.status_code, r.text))
+
+    # ===== 4-2) 모바일 콜백 =====
+    c.cookies.clear()  # 웹 콜백이 구운 쿠키를 httpx가 기억하므로 지운다 (이후는 앱처럼 쿠키 없이)
+    fake_userinfo = google_user("mobile")
+    _, _, state = await start("google", client="mobile", redirect_uri=MOBILE_REDIRECT)
+    r = await callback("google", code="provider-code", state=state)
+    location = r.headers.get("location", "")
+    code = query_of(location).get("code")
+    check("모바일 콜백: 307 -> redirect_uri?code=...",
+          r.status_code == 307 and location.startswith(f"{MOBILE_REDIRECT}?code=") and bool(code), (r.status_code, location))
+    check("모바일 콜백: 쿠키를 굽지 않음", not r.headers.get_list("set-cookie"), r.headers.get_list("set-cookie"))
+    check("모바일 콜백: URL에 토큰 없음", "token" not in location.lower(), location)
+    code_key = f"{OAUTH_MOBILE_CODE_PREFIX}{code}"
+    created_keys.add(code_key)
+    ttl = await redis_client.ttl(code_key)
+    check("모바일 콜백: 코드 만료 1분", 0 < ttl <= 60, ttl)
+    mobile_user_id = await scalar("SELECT id FROM users WHERE social_id = 'mobileauth-mobile'")
+    if mobile_user_id:
+        created_keys.add(f"{REFRESH_TOKEN_PREFIX}{mobile_user_id}")
+    check("모바일 콜백: 회원 가입됨", bool(mobile_user_id), mobile_user_id)
+
+    _, _, state = await start("kakao", client="mobile", redirect_uri=MOBILE_REDIRECT)
+    r = await callback("kakao", error="access_denied", error_description="User denied access", state=state)
+    check("모바일 콜백: code 없음(취소) -> redirect_uri?error=cancelled",
+          r.status_code == 307 and r.headers.get("location") == f"{MOBILE_REDIRECT}?error=cancelled", r.headers.get("location"))
+
+    fake_userinfo = google_user("mobile-noemail", email=False)
+    _, _, state = await start("google", client="mobile", redirect_uri=MOBILE_REDIRECT)
+    r = await callback("google", code="provider-code", state=state)
+    check("모바일 콜백: 이메일 없음 -> redirect_uri?error=social_info_missing",
+          r.status_code == 307 and r.headers.get("location") == f"{MOBILE_REDIRECT}?error=social_info_missing", r.headers.get("location"))
+
+    # 가입한 곳 기록: 웹 콜백 가입 = web, 앱 콜백 가입 = app
+    channel = await scalar("SELECT signup_channel FROM users WHERE social_id = 'mobileauth-web'")
+    check("웹 콜백 가입: signup_channel = web", channel == "web", channel)
+    channel = await scalar("SELECT signup_channel FROM users WHERE social_id = 'mobileauth-mobile'")
+    check("모바일 콜백 가입: signup_channel = app", channel == "app", channel)
+
+    # 앱으로 가입한 환자: 웹 로그인 차단 -> FRONTEND_URL/login?error=patient_account, 쿠키 없음
+    fake_userinfo = google_user("mobile")
+    _, _, state = await start("google")
+    r = await callback("google", code="provider-code", state=state)
+    expected = f"{auth_api.FRONTEND_URL.rstrip('/')}/login?error=patient_account"
+    check("웹 콜백: 앱 가입 환자 -> /login?error=patient_account",
+          r.status_code == 307 and r.headers.get("location") == expected, r.headers.get("location"))
+    check("웹 콜백: 앱 가입 환자는 쿠키를 굽지 않음", not r.headers.get_list("set-cookie"), r.headers.get_list("set-cookie"))
+
+    # 웹으로 가입한 의사 신청자(role=patient): 앱 로그인 차단
+    fake_userinfo = google_user("web")
+    _, _, state = await start("google", client="mobile", redirect_uri=MOBILE_REDIRECT)
+    r = await callback("google", code="provider-code", state=state)
+    check("모바일 콜백: 웹 가입(승인 전 신청자) -> redirect_uri?error=doctor_account",
+          r.status_code == 307 and r.headers.get("location") == f"{MOBILE_REDIRECT}?error=doctor_account", r.headers.get("location"))
+
+    # 의사 계정: 앱 로그인 차단 -> error=doctor_account, 코드·토큰 발급 없음 (웹 refresh_token 유지)
+    # - 가입한 곳이 app이어도 role=doctor면 앱은 막고 웹은 허용한다.
+    fake_userinfo = google_user("doctor")
+    _, _, state = await start("google", client="mobile", redirect_uri=MOBILE_REDIRECT)
+    await callback("google", code="provider-code", state=state)  # 앱으로 가입
+    doctor_id = await scalar("SELECT id FROM users WHERE social_id = 'mobileauth-doctor'")
+    if doctor_id:
+        created_keys.add(f"{REFRESH_TOKEN_PREFIX}{doctor_id}")
+    async with AsyncSessionLocal() as db:
+        await db.execute(text("UPDATE users SET role = 'doctor' WHERE social_id = 'mobileauth-doctor'"))
+        await db.commit()
+    _, _, state = await start("google")
+    r = await callback("google", code="provider-code", state=state)  # 의사는 웹 로그인 허용
+    check("웹 콜백: role=doctor면 가입한 곳이 app이어도 허용 -> FRONTEND_URL",
+          r.status_code == 307 and r.headers.get("location") == auth_api.FRONTEND_URL, r.headers.get("location"))
+    c.cookies.clear()
+    web_refresh = await redis_client.get(f"{REFRESH_TOKEN_PREFIX}{doctor_id}")
+    _, _, state = await start("google", client="mobile", redirect_uri=MOBILE_REDIRECT)
+    r = await callback("google", code="provider-code", state=state)
+    check("모바일 콜백: 의사 계정 -> redirect_uri?error=doctor_account",
+          r.status_code == 307 and r.headers.get("location") == f"{MOBILE_REDIRECT}?error=doctor_account", r.headers.get("location"))
+    check("모바일 콜백: 의사 계정은 웹 refresh_token을 덮어쓰지 않음",
+          bool(web_refresh) and await redis_client.get(f"{REFRESH_TOKEN_PREFIX}{doctor_id}") == web_refresh)
+
+    redirect_with_query = f"{MOBILE_REDIRECT}?from=test"
+    _, _, state = await start("naver", client="mobile", redirect_uri=redirect_with_query)
+    r = await callback("naver", state=state)
+    check("모바일 콜백: redirect_uri에 쿼리가 있으면 &로 이어 붙임",
+          r.headers.get("location") == f"{redirect_with_query}&error=cancelled", r.headers.get("location"))
+
+    # ===== 5) 코드 -> 토큰 교환 (1회용) =====
+    r = await c.post("/auth/mobile/token", json={"code": code})
+    data = r.json().get("data") or {}
+    access_token, refresh_token = data.get("accessToken"), data.get("refreshToken")
+    check("코드 교환: 200 + accessToken·refreshToken (camelCase)",
+          r.status_code == 200 and bool(access_token) and bool(refresh_token), r.text)
+    check("코드 교환: 쿠키를 굽지 않음", not r.headers.get_list("set-cookie"), r.headers.get_list("set-cookie"))
+    check("코드 교환: 교환 후 redis 키 삭제", not await redis_client.exists(code_key))
+    saved_refresh = await redis_client.get(f"{REFRESH_TOKEN_PREFIX}{mobile_user_id}")
+    check("코드 교환: refresh_token이 redis에 저장된 값과 같음", saved_refresh == refresh_token)
+    r = await c.post("/auth/mobile/token", json={"code": code})
+    check("코드 교환: 같은 코드 두 번째 -> 401",
+          r.status_code == 401 and r.json().get("detail") == "exchange_mobile_login_code 유효하지 않은 코드", r.text)
+    r = await c.post("/auth/mobile/token", json={"code": "no-such-code"})
+    check("코드 교환: 없는 코드 -> 401", r.status_code == 401, r.status_code)
+    r = await c.post("/auth/mobile/token", json={})
+    check("코드 교환: code 누락 -> 422", r.status_code == 422, r.status_code)
+
+    # ===== 6) Bearer 헤더 인증 =====
+    c.cookies.clear()
+    bearer = {"Authorization": f"Bearer {access_token}"}
+    r = await c.get("/consents/me", headers=bearer)
+    check("Bearer: get_current_user -> 200", r.status_code == 200, (r.status_code, r.text))
+    r = await c.get("/consents/me")
+    check("Bearer: 토큰 없음 -> 401", r.status_code == 401, r.status_code)
+    r = await c.get("/consents/me", headers={"Authorization": f"Token {access_token}"})
+    check("Bearer: 'Bearer '로 시작하지 않음 -> 401", r.status_code == 401, r.status_code)
+    r = await c.get("/consents/me", headers={"Authorization": "Bearer not-a-jwt"})
+    check("Bearer: 위조 토큰 -> 401", r.status_code == 401, r.status_code)
+    r = await c.get("/consents/me", cookies={"access_token": access_token}, headers={"Authorization": "Bearer not-a-jwt"})
+    check("Bearer: 쿠키가 있으면 쿠키 우선 -> 200", r.status_code == 200, r.status_code)
+
+    check("헬퍼: 쿠키 우선", get_access_token_from_request(
+        make_request(cookies={"access_token": "c"}, headers={"Authorization": "Bearer h"})) == "c")
+    check("헬퍼: 쿠키 없으면 Bearer 값", get_access_token_from_request(
+        make_request(headers={"Authorization": "Bearer h"})) == "h")
+    check("헬퍼: 둘 다 없으면 None", get_access_token_from_request(make_request()) is None)
+
+    optional = await get_optional_user(make_request(headers=bearer), service)
+    check("Bearer: get_optional_user -> 회원", optional is not None and optional.id == mobile_user_id, optional)
+    optional = await get_optional_user(make_request(), service)
+    check("Bearer: get_optional_user 토큰 없음 -> None", optional is None, optional)
+
+    # ===== 7) refresh =====
+    r = await c.post("/auth/refresh", json={"refreshToken": refresh_token})
+    data = r.json().get("data") or {}
+    check("refresh(body): 200 + data.accessToken", r.status_code == 200 and bool(data.get("accessToken")), r.text)
+    check("refresh(body): 쿠키 굽기는 그대로", any(v.startswith("access_token=") for v in r.headers.get_list("set-cookie")))
+    c.cookies.clear()  # 재발급 응답이 구운 access_token 쿠키
+    r = await c.post("/auth/refresh")
+    check("refresh: 쿠키·body 없음 -> 401", r.status_code == 401, r.status_code)
+    r = await c.post("/auth/refresh", json={"refreshToken": "not-a-jwt"})
+    check("refresh(body): 위조 토큰 -> 401", r.status_code == 401, r.status_code)
+    r = await c.post("/auth/refresh", json={})
+    check("refresh(body): refreshToken 없음 -> 401", r.status_code == 401, r.status_code)
+    r = await c.post("/auth/refresh", cookies={"refresh_token": refresh_token})
+    check("refresh(쿠키): body 없이 200 (웹 방식 그대로)", r.status_code == 200, r.status_code)
+    c.cookies.clear()
+    r = await c.post("/auth/refresh", cookies={"refresh_token": refresh_token}, json={"refreshToken": "not-a-jwt"})
+    check("refresh: 쿠키가 있으면 쿠키 우선 -> 200", r.status_code == 200, r.status_code)
+    c.cookies.clear()
+
+    # ===== 6-2) Bearer 로그아웃 =====
+    created_keys.add(f"{TOKEN_BLACKLIST_PREFIX}{access_token}")
+    r = await c.post("/auth/logout", headers=bearer)
+    check("Bearer 로그아웃: 200", r.status_code == 200, r.text)
+    check("Bearer 로그아웃: redis refresh_token 삭제", not await redis_client.exists(f"{REFRESH_TOKEN_PREFIX}{mobile_user_id}"))
+    r = await c.get("/consents/me", headers=bearer)
+    check("Bearer 로그아웃: 같은 토큰 -> 401 (블랙리스트)", r.status_code == 401, r.status_code)
+    r = await c.post("/auth/refresh", json={"refreshToken": refresh_token})
+    check("Bearer 로그아웃: refresh도 401", r.status_code == 401, r.status_code)
+
+
+async def main() -> int:
+    original_httpx = auth_api.httpx
+    original_prefixes = auth_service_module.MOBILE_REDIRECT_URI_PREFIXES
+    auth_api.httpx = FakeHttpx
+    auth_service_module.MOBILE_REDIRECT_URI_PREFIXES = [TEST_PREFIX]
+
+    async with app.router.lifespan_context(app):
+        await delete_test_users()  # 이전 실행에서 남은 테스트 회원
+        try:
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                await run(client)
+        except Exception as e:  # 테스트 코드 자체가 깨져도 정리는 한다
+            import traceback
+            traceback.print_exc()
+            check("테스트 실행 중 예외", False, repr(e))
+        finally:
+            auth_api.httpx = original_httpx
+            auth_service_module.MOBILE_REDIRECT_URI_PREFIXES = original_prefixes
+            await delete_test_users()
+            if created_keys:
+                await redis_client.delete(*created_keys)
+            left = await scalar("SELECT count(*) FROM users WHERE social_id LIKE 'mobileauth-%'")
+            print(f"\n정리: 테스트 회원·redis 키 {len(created_keys)}개 삭제, 남은 테스트 회원 {left}명")
+
+    failed = [r for r in results if not r[1]]
+    print(f"\n결과: {len(results) - len(failed)}/{len(results)} 통과, 실패 {len(failed)}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(asyncio.run(main()))

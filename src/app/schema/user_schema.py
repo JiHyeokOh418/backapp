@@ -1,6 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 from pydantic import BaseModel, Field, field_validator
-from app.enums.user_enum import UserRole, UserSocialProvider, UserGender
+from app.enums.user_enum import UserRole, UserSocialProvider, UserGender, UserSignupChannel
 from app.schema.common_schema import BaseDTO
 
 KST = timezone(timedelta(hours=9)) # UTC+9
@@ -22,6 +22,7 @@ class UserCreateDTO(BaseModel):
     social_provider: UserSocialProvider
     social_id: str
     role: UserRole = UserRole.PATIENT
+    signup_channel: UserSignupChannel = UserSignupChannel.APP
     name: str | None = None
 
 

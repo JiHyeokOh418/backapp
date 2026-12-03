@@ -416,6 +416,9 @@ class MyroomService:
                 quantity=ui.quantity,
                 footprint_w=ui.item.footprint_w,
                 footprint_h=ui.item.footprint_h,
+                season=ui.item.season,
+                hunger_restore=ui.item.hunger_restore,
+                dirtiness_restore=ui.item.dirtiness_restore,
                 placed=ui.item_id in placed
             )
             for ui in user_items
@@ -441,6 +444,8 @@ class MyroomService:
                     image_url=i.image_url,
                     description=i.description,
                     season=i.season,
+                    hunger_restore=i.hunger_restore,
+                    dirtiness_restore=i.dirtiness_restore,
                     unlock_level=i.unlock_level,
                     footprint_w=i.footprint_w,
                     footprint_h=i.footprint_h,
