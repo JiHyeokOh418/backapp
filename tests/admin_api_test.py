@@ -1,7 +1,7 @@
 """
 관리자 기능 API 통합 테스트 (실제 DB·Redis 사용, S3는 호출하지 않음)
 
-대상: 오너 신청, 관리자 신청 목록·상세·승인·반려, 처리 기록·알림, 정지·해제, 오너 재지정, 오너 API(/doctor/hospital/*)
+대상: 오너 신청, 관리자 신청 목록·상세·승인·반려, 처리 기록·알림, 정지·해제, 오너 재지정, 병원 상세·소속 의사(C12·C13), 오너 API(/doctor/hospital/*)
 
 실행 (backapp/src 에서):
     python ../tests/admin_api_test.py
@@ -45,6 +45,10 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
                 "licenseFileUrl": "verifications/x/license.pdf", "licenseConsent": True, **extra}
 
     owner_body = lambda key: body(key, requestType="owner", employmentFileUrl="verifications/x/employment.pdf")  # noqa: E731
+
+    # C13 의사 없는 병원: h3(빈병원)은 ②에서 오너 신청이 승인되기 전까지 소속 의사가 없다
+    s, d = await call("GET", f"/admin/hospitals/{h['h3']}/doctors")
+    check("C13 의사 없는 병원 -> 200 빈 목록", s == 200 and d["totalCount"] == 0 and d["items"] == [], (s, d))
 
     # ================= ② 신청 =================
     s, d = await call("GET", "/doctor/hospitals", cookies=P, q="[ADMINTEST]")
@@ -184,6 +188,48 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
           and h1row.get("doctorCount") == 2 and h1row.get("isSuspended") is False, d)
     s, d = await call("GET", "/admin/hospitals", q="[ADMINTEST]", offset=1, limit=1)
     check("C6 병원 목록: offset·limit", s == 200 and d["totalCount"] == 3 and d["totalPages"] == 3 and len(d["items"]) == 1, d)
+
+    # C12 병원 상세
+    s, d = await call("GET", f"/admin/hospitals/{h['h1']}")
+    check("C12 병원 상세: 관리자 200, C6 목록의 h1 줄과 같은 값", s == 200 and d == h1row, (s, d, h1row))
+    s, _ = await call("GET", "/admin/hospitals/999999999")
+    check("C12 없는 병원 404", s == 404, s)
+    for who, ck in (("일반 회원", P), ("오너", OWNER)):
+        s, _ = await call("GET", f"/admin/hospitals/{h['h1']}", cookies=ck)
+        check(f"C12 {who} 403", s == 403, s)
+
+    # C13 병원 소속 의사 목록
+    s, d = await call("GET", f"/admin/hospitals/{h['h1']}/doctors")
+    docs = {x["doctorId"]: x for x in (d or {}).get("items", [])}
+    check("C13 소속 의사 목록: 관리자 200, totalCount=소속 의사 수(2), isOwner는 오너만, 정지 없음",
+          s == 200 and d["totalCount"] == h1row.get("doctorCount") == 2
+          and set(docs) == {u["owner_a"].id, u["doc_a2"].id}
+          and docs[u["owner_a"].id]["isOwner"] is True and docs[u["doc_a2"].id]["isOwner"] is False
+          and all(x["isSuspended"] is False and x["joinedAt"] for x in docs.values()), d)
+    _, b5 = await call("GET", "/doctor/hospital/doctors", cookies=OWNER)
+    check("C13 = 오너용 B5 (같은 항목·같은 순서)", d == b5, (d, b5))
+    s, _ = await call("GET", "/admin/hospitals/999999999/doctors")
+    check("C13 없는 병원 404", s == 404, s)
+    for who, ck in (("일반 회원", P), ("오너", OWNER)):
+        s, _ = await call("GET", f"/admin/hospitals/{h['h1']}/doctors", cookies=ck)
+        check(f"C13 {who} 403", s == 403, s)
+
+    await call("POST", f"/admin/doctors/{u['doc_a2'].id}/suspend", {"reason": "면허 확인"})
+    s, d = await call("GET", f"/admin/hospitals/{h['h1']}/doctors")
+    flags = {x["doctorId"]: x["isSuspended"] for x in (d or {}).get("items", [])}
+    check("C13 의사 정지 -> 그 의사만 isSuspended=true",
+          s == 200 and flags.get(u["doc_a2"].id) is True and flags.get(u["owner_a"].id) is False, d)
+    await call("POST", f"/admin/doctors/{u['doc_a2'].id}/resume")
+    s, d = await call("GET", f"/admin/hospitals/{h['h1']}/doctors")
+    check("C13 의사 정지 해제 -> isSuspended=false",
+          s == 200 and all(x["isSuspended"] is False for x in d["items"]), d)
+
+    await call("POST", f"/admin/hospitals/{h['h1']}/suspend", {"reason": "점검"})
+    s, d = await call("GET", f"/admin/hospitals/{h['h1']}/doctors")
+    s2, d2 = await call("GET", f"/admin/hospitals/{h['h1']}")
+    check("C12·C13 정지된 병원도 조회 (isSuspended=true, 의사 2명)",
+          s == 200 and d["totalCount"] == 2 and s2 == 200 and d2["isSuspended"] is True, (s, d, s2, d2))
+    await call("POST", f"/admin/hospitals/{h['h1']}/resume")
 
     # 11. 병원 정지·해제
     s, d = await call("POST", f"/admin/hospitals/{h['h2']}/suspend", {"reason": "민원"})
