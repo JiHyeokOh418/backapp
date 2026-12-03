@@ -4,7 +4,7 @@ from app.service.diary_service import get_diary_service, DiaryService
 from app.schema.user_schema import UserClaimDTO
 from app.schema.common_schema import ApiResponseDTO, PageRequestDTO, PageResponseDTO
 from app.schema.diary_schema import (
-    DiaryCreateDTO, DiaryUpdateDTO, DiaryResponseDTO,
+    DiaryCreateDTO, DiaryResponseDTO,
     DiaryCreateResponseDTO, DiaryItemResponseDTO, DiaryHomeResponseDTO
 )
 from app.dependencie.auth_dependency import get_current_user
@@ -76,33 +76,4 @@ async def get_diary(
     data = await service.get_diary(current_user.id, diary_id)
     return ApiResponseDTO(success=True, message="일기 조회 완료", data=data)
 
-
-# 일기 수정 (보낸 값만 수정)
-@router.patch(
-    "/{diary_id}",
-    summary="마음 일기 수정",
-    response_model=ApiResponseDTO[DiaryResponseDTO]
-)
-async def update_diary(
-    diary_id: DiaryId,
-    dto: DiaryUpdateDTO,
-    current_user: UserClaimDTO = Depends(get_current_user),
-    service: DiaryService = Depends(get_diary_service)
-):
-    data = await service.update_diary(current_user.id, diary_id, dto)
-    return ApiResponseDTO(success=True, message="일기 수정 완료", data=data)
-
-
-# 일기 삭제
-@router.delete(
-    "/{diary_id}",
-    summary="마음 일기 삭제",
-    response_model=ApiResponseDTO
-)
-async def delete_diary(
-    diary_id: DiaryId,
-    current_user: UserClaimDTO = Depends(get_current_user),
-    service: DiaryService = Depends(get_diary_service)
-):
-    await service.delete_diary(current_user.id, diary_id)
-    return ApiResponseDTO(success=True, message="일기 삭제 완료")
+# 일기 수정·삭제 API는 없다. 우울증 분석을 위해 작성한 일기는 바꾸거나 지울 수 없다.

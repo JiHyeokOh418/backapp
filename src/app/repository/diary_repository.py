@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from sqlalchemy import select, update, func
+from sqlalchemy import select, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import Depends
 from app.infrastructure.postgresql import get_postgresql_db
@@ -66,41 +66,7 @@ class DiaryRepository:
         return result.scalar_one_or_none()
 
 
-    # 4. 일기 수정
-    # - 이미 일기가 있는 날짜로 바꾸면 유니크 인덱스 위반 -> rollback 후 다시 던진다.
-    async def update_diary(self, user_id: int, diary_id: int, update_data: dict) -> Diary | None:
-        if not update_data:
-            return await self.find_diary(user_id, diary_id)
-
-        query = (
-            update(Diary)
-            .where(Diary.diary_id == diary_id, Diary.user_id == user_id, Diary.deleted_at.is_(None))
-            .values(**update_data)
-            .returning(Diary)
-        )
-        try:
-            result = await self.db.execute(query)
-            updated = result.scalar_one_or_none()
-            await self.db.commit()
-        except Exception:
-            await self.db.rollback()
-            raise
-        return updated
-
-
-    # 5. 일기 삭제 (soft delete: 분석 결과 등 연관 데이터 보존)
-    async def delete_diary(self, user_id: int, diary_id: int, deleted_at: datetime) -> bool:
-        query = (
-            update(Diary)
-            .where(Diary.diary_id == diary_id, Diary.user_id == user_id, Diary.deleted_at.is_(None))
-            .values(deleted_at=deleted_at)
-        )
-        result = await self.db.execute(query)
-        await self.db.commit()
-        return result.rowcount > 0
-
-
-    # 6. 해당 날짜들의 내 감정 기록 (삭제 제외)
+    # 4. 해당 날짜들의 내 감정 기록 (삭제 제외)
     # - 환자 본인 화면이라 is_shared(의사 공유 여부)는 보지 않는다.
     async def find_emotion_records(self, user_id: int, dates: list[date]) -> list[EmotionRecord]:
         if not dates:
@@ -115,11 +81,11 @@ class DiaryRepository:
         return list(result.scalars().all())
 
 
-    # 7. 닉네임 조회
+    # 5. 닉네임 조회
     async def find_nickname(self, user_id: int) -> str | None:
         return await self.db.scalar(select(User.nickname).where(User.id == user_id))
 
-    # 8. 일기 수 (= 도장 수) - 삭제한 일기 제외, 기간(start 이상 end 미만) 선택
+    # 6. 일기 수 (= 도장 수) - 삭제한 일기 제외, 기간(start 이상 end 미만) 선택
     async def count_diaries(
         self, user_id: int, start: datetime | None = None, end: datetime | None = None
     ) -> int:

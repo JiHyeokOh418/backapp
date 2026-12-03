@@ -10,7 +10,6 @@ from app.models.diary_model import Diary
 from app.schema.common_schema import PageRequestDTO, PageResponseDTO
 from app.schema.diary_schema import (
     DiaryCreateDTO,
-    DiaryUpdateDTO,
     DiaryResponseDTO,
     DiaryCreateResponseDTO,
     DiaryStampDTO,
@@ -79,7 +78,7 @@ class DiaryService:
 
 
     # 도장 정보 (일기 1개 = 도장 1개)
-    # - 따로 저장하지 않고 삭제하지 않은 일기를 세므로, 일기를 지우면 도장도 사라진다.
+    # - 따로 저장하지 않고 일기 수를 세어서 구한다. (일기는 수정·삭제할 수 없다.)
     async def _get_stamp(self, user_id: int, day: date) -> DiaryStampDTO:
         monday = self._monday_of(day)
         week_count = await self.repo.count_diaries(
@@ -194,33 +193,6 @@ class DiaryService:
         if not diary:
             raise self._not_found()
         return self._to_response(diary)
-
-
-    # 일기 수정 (보낸 값만 수정)
-    async def update_diary(self, user_id: int, diary_id: int, dto: DiaryUpdateDTO) -> DiaryResponseDTO:
-        update_data = dto.model_dump(exclude_unset=True, exclude_none=True)
-
-        if "diary_date" in update_data:
-            if update_data["diary_date"] > datetime.now(KST).date():
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="미래 날짜의 일기는 작성할 수 없습니다."
-                )
-            update_data["diary_date"] = self._to_kst_start(update_data["diary_date"])
-
-        try:
-            diary = await self.repo.update_diary(user_id, diary_id, update_data)
-        except IntegrityError:
-            raise self._duplicate()
-        if not diary:
-            raise self._not_found()
-        return self._to_response(diary)
-
-
-    # 일기 삭제
-    async def delete_diary(self, user_id: int, diary_id: int) -> None:
-        if not await self.repo.delete_diary(user_id, diary_id, datetime.now(KST)):
-            raise self._not_found()
 
 
     # 같은 날짜에 이미 일기가 있을 때 (하루 1개: DB의 부분 UNIQUE 인덱스 위반) - 409
