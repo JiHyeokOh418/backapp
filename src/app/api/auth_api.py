@@ -16,7 +16,7 @@ from app.util.jwt_token_util import ACCESS_TOKEN_EXPIRE_SECONDS, REFRESH_TOKEN_E
 
 # 소셜 로그인용
 import httpx # 추가 요청
-from fastapi.responses import RedirectResponse # 페이지 전환
+from fastapi.responses import RedirectResponse, JSONResponse # 페이지 전환
 from urllib.parse import urlencode # 요청주소를 조합하기 위한 라이브러리
 
 
@@ -272,7 +272,14 @@ async def refresh(
     refresh_token = request.cookies.get("refresh_token")
     if not refresh_token and refresh_request:
         refresh_token = refresh_request.refresh_token
-    access_token = await auth_service.refresh(refresh_token)
+    try:
+        access_token = await auth_service.refresh(refresh_token)
+    except HTTPException as e:
+        # 재발급 실패(만료·위조·redis 값과 다름)면 쓸 수 없는 토큰 쿠키를 지운다.
+        # - 웹 proxy는 refresh_token 쿠키가 '있으면' /login을 막으므로, 남겨 두면 / <-> /login 무한 이동이 생긴다.
+        error_response = JSONResponse(status_code=e.status_code, content={"detail": e.detail})
+        _delete_token_cookies(error_response)
+        return error_response
 
     response.set_cookie(
         key="access_token",
