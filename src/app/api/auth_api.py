@@ -68,7 +68,8 @@ GOOGLE_TOKEN_URL = os.getenv("GOOGLE_TOKEN_URL")
 GOOGLE_USERINFO_URL = os.getenv("GOOGLE_USERINFO_URL")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET")
-GOOGLE_REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI")
+GOOGLE_REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI")                # 웹용 콜백 주소
+GOOGLE_MOBILE_REDIRECT_URI = os.getenv("GOOGLE_MOBILE_REDIRECT_URI")  # 앱용 콜백 주소 (비어 있으면 웹용)
 
 # /auth/google
 @router.get("/google", summary="구글 로그인 리다이렉트")
@@ -77,16 +78,10 @@ async def google_login(
     redirect_uri: str | None = Query(default=None, description=REDIRECT_URI_QUERY_DESCRIPTION),
     auth_service: AuthService = Depends(get_auth_service)
 ):
-    params = {
-        "client_id": GOOGLE_CLIENT_ID,
-        "redirect_uri": GOOGLE_REDIRECT_URI,
-        "response_type": "code",
-        "scope": "openid email profile",
-        "state": await auth_service.issue_oauth_state(client, redirect_uri)
-    }
-
-    url = f"{GOOGLE_AUTH_URL}?{urlencode(params)}"
-    return RedirectResponse(url)
+    return await _social_login_start(
+        GOOGLE_AUTH_URL, {"client_id": GOOGLE_CLIENT_ID, "scope": "openid email profile"},
+        client, redirect_uri, GOOGLE_REDIRECT_URI, GOOGLE_MOBILE_REDIRECT_URI, auth_service
+    )
 
 
 # /auth/google/callback
@@ -102,10 +97,10 @@ async def google_login_callback(
         token_data={
             "client_id": GOOGLE_CLIENT_ID,
             "client_secret": GOOGLE_CLIENT_SECRET,
-            "redirect_uri": GOOGLE_REDIRECT_URI,
             "grant_type": "authorization_code"
         },
         userinfo_url=GOOGLE_USERINFO_URL,
+        web_callback_uri=GOOGLE_REDIRECT_URI,
         to_user_params=_google_user_params
     )
 
@@ -122,7 +117,8 @@ def _google_user_params(user: dict) -> dict:
 # 카카오 로그인
 KAKAO_CLIENT_ID = os.getenv("KAKAO_CLIENT_ID")
 KAKAO_CLIENT_SECRET = os.getenv("KAKAO_CLIENT_SECRET")
-KAKAO_REDIRECT_URI = os.getenv("KAKAO_REDIRECT_URI")
+KAKAO_REDIRECT_URI = os.getenv("KAKAO_REDIRECT_URI")                # 웹용 콜백 주소
+KAKAO_MOBILE_REDIRECT_URI = os.getenv("KAKAO_MOBILE_REDIRECT_URI")  # 앱용 콜백 주소 (비어 있으면 웹용)
 KAKAO_AUTH_URL = os.getenv("KAKAO_AUTH_URL")
 KAKAO_TOKEN_URL = os.getenv("KAKAO_TOKEN_URL")
 KAKAO_USERINFO_URL = os.getenv("KAKAO_USERINFO_URL")
@@ -134,15 +130,10 @@ async def kakao_login(
     redirect_uri: str | None = Query(default=None, description=REDIRECT_URI_QUERY_DESCRIPTION),
     auth_service: AuthService = Depends(get_auth_service)
 ):
-    params = {
-        "client_id": KAKAO_CLIENT_ID,
-        "redirect_uri": KAKAO_REDIRECT_URI,
-        "response_type": "code",
-        "state": await auth_service.issue_oauth_state(client, redirect_uri)
-    }
-
-    url = f"{KAKAO_AUTH_URL}?{urlencode(params)}"
-    return RedirectResponse(url)
+    return await _social_login_start(
+        KAKAO_AUTH_URL, {"client_id": KAKAO_CLIENT_ID},
+        client, redirect_uri, KAKAO_REDIRECT_URI, KAKAO_MOBILE_REDIRECT_URI, auth_service
+    )
 
 
 # /auth/kakao/callback
@@ -158,10 +149,10 @@ async def kakao_login_callback(
         token_data={
             "client_id": KAKAO_CLIENT_ID,
             "client_secret": KAKAO_CLIENT_SECRET,
-            "redirect_uri": KAKAO_REDIRECT_URI,
             "grant_type": "authorization_code"
         },
         userinfo_url=KAKAO_USERINFO_URL,
+        web_callback_uri=KAKAO_REDIRECT_URI,
         to_user_params=_kakao_user_params
     )
 
@@ -180,7 +171,8 @@ def _kakao_user_params(user: dict) -> dict:
 # 네이버 로그인
 NAVER_CLIENT_ID = os.getenv("NAVER_CLIENT_ID")
 NAVER_CLIENT_SECRET = os.getenv("NAVER_CLIENT_SECRET")
-NAVER_REDIRECT_URI = os.getenv("NAVER_REDIRECT_URI")
+NAVER_REDIRECT_URI = os.getenv("NAVER_REDIRECT_URI")                # 웹용 콜백 주소
+NAVER_MOBILE_REDIRECT_URI = os.getenv("NAVER_MOBILE_REDIRECT_URI")  # 앱용 콜백 주소 (비어 있으면 웹용)
 NAVER_AUTH_URL = os.getenv("NAVER_AUTH_URL")
 NAVER_TOKEN_URL = os.getenv("NAVER_TOKEN_URL")
 NAVER_USERINFO_URL = os.getenv("NAVER_USERINFO_URL")
@@ -192,15 +184,10 @@ async def naver_login(
     redirect_uri: str | None = Query(default=None, description=REDIRECT_URI_QUERY_DESCRIPTION),
     auth_service: AuthService = Depends(get_auth_service)
 ):
-    params = {
-        "client_id": NAVER_CLIENT_ID,
-        "redirect_uri": NAVER_REDIRECT_URI,
-        "response_type": "code",
-        "state": await auth_service.issue_oauth_state(client, redirect_uri) # 네이버는 state 필수
-    }
-
-    url = f"{NAVER_AUTH_URL}?{urlencode(params)}"
-    return RedirectResponse(url)
+    return await _social_login_start(  # 네이버는 state 필수 (공통 함수가 항상 보낸다)
+        NAVER_AUTH_URL, {"client_id": NAVER_CLIENT_ID},
+        client, redirect_uri, NAVER_REDIRECT_URI, NAVER_MOBILE_REDIRECT_URI, auth_service
+    )
 
 
 # /auth/naver/callback
@@ -217,10 +204,10 @@ async def naver_login_callback(
             "state": state,  # 네이버는 토큰 요청에도 state를 보낸다
             "client_id": NAVER_CLIENT_ID,
             "client_secret": NAVER_CLIENT_SECRET,
-            "redirect_uri": NAVER_REDIRECT_URI,
             "grant_type": "authorization_code"
         },
         userinfo_url=NAVER_USERINFO_URL,
+        web_callback_uri=NAVER_REDIRECT_URI,
         to_user_params=_naver_user_params
     )
 
@@ -341,6 +328,24 @@ async def exchange_mobile_token(
 
 
 
+# 소셜 로그인 시작 공통 처리: 콜백 주소 고르기 -> state 발급 -> 제공처 로그인 화면으로 리다이렉트
+# - 콜백 주소: 웹은 웹용, 모바일은 앱용(비어 있으면 웹용). 콜백의 토큰 요청에 다시 쓰도록 state와 함께 저장한다.
+# - params: 제공처별로 다른 값 (client_id, scope 등)
+async def _social_login_start(
+    auth_url: str,
+    params: dict,
+    client: str,
+    redirect_uri: str | None,
+    web_callback_uri: str | None,
+    mobile_callback_uri: str | None,
+    auth_service: AuthService
+) -> RedirectResponse:
+    callback_uri = (mobile_callback_uri if client == OAUTH_CLIENT_MOBILE else None) or web_callback_uri
+    state = await auth_service.issue_oauth_state(client, redirect_uri, callback_uri)
+    query = {**params, "redirect_uri": callback_uri, "response_type": "code", "state": state}
+    return RedirectResponse(f"{auth_url}?{urlencode(query)}")
+
+
 # 소셜 로그인 콜백 공통 처리: state 검증 -> 제공처에서 사용자 정보 받기 -> 회원 조회/가입
 # - 제공처별로 다른 것(주소, 토큰 요청 값, 사용자 정보에서 값 꺼내기)만 인자로 받는다.
 async def _social_login_callback(
@@ -351,7 +356,8 @@ async def _social_login_callback(
     token_url: str,
     token_data: dict,
     userinfo_url: str,
-    to_user_params: Callable[[dict], dict]
+    to_user_params: Callable[[dict], dict],
+    web_callback_uri: str | None
 ):
     oauth_context = await auth_service.validate_oauth_state(state)
     if oauth_context is None:  # state 없음·만료·재사용 -> 어느 클라이언트인지 모르므로 웹 로그인 화면
@@ -359,7 +365,11 @@ async def _social_login_callback(
     if not code:  # 사용자가 취소했거나 제공자가 error로 돌려보낸 경우
         return _redirect_login_error(oauth_context, LOGIN_ERROR_CANCELLED)
 
-    provider_user = await _fetch_provider_user(provider.value, token_url, {**token_data, "code": code}, userinfo_url)
+    # 토큰 요청의 redirect_uri는 로그인 시작 때 제공처에 넘긴 값과 같아야 한다.
+    # - state에 없으면(배포 전에 발급된 state) 웹용 값
+    callback_uri = oauth_context.get("callbackUri") or web_callback_uri
+    token_data = {**token_data, "code": code, "redirect_uri": callback_uri}
+    provider_user = await _fetch_provider_user(provider.value, token_url, token_data, userinfo_url)
     if provider_user is None:
         return _redirect_login_error(oauth_context, LOGIN_ERROR_FAILED)
 

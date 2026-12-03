@@ -9,7 +9,7 @@
 - 구글·카카오·네이버 서버는 부를 수 없으므로 auth_api의 httpx를 가짜 클라이언트로 바꾼다. (그 뒤 회원 조회/가입은 실제 DB)
 - 모바일 허용 접두사는 .env와 상관없이 테스트용 값(TEST_PREFIX)으로 바꿔서 확인한다.
 - 확인 항목
-  1) 웹: client 없이 시작 -> state 값 {"client": "web"}, 콜백 -> 쿠키(설정값 그대로) + FRONTEND_URL (기존 동작 불변)
+  1) 웹: client 없이 시작 -> state 값 {"client": "web", "callbackUri": 웹용}, 콜백 -> 쿠키(설정값 그대로) + FRONTEND_URL (기존 동작 불변)
   2) 모바일 시작: redirect_uri 없음/허용 안 됨/모르는 client -> 400, 허용 -> state에 client·redirectUri 저장
   3) state 1회용, 깨진 state -> 서비스 None, 콜백은 웹 /login?error=login_failed
   4) 웹 콜백 실패도 FRONTEND_URL/login?error=... (취소 cancelled, 이메일 없음 social_info_missing)
@@ -21,6 +21,8 @@
   8) 토큰 만료: access 30분, refresh 14일 (JWT exp, 쿠키 max_age, redis TTL이 상수와 같음)
   9) 제공처 응답 실패: 토큰 4xx·access_token 없음, 사용자 정보 4xx·JSON 아님, 네트워크 오류, 사용자 번호 없음
      -> login_failed, 회원 안 만듦, 로그에 제공처·단계·상태만 (코드·토큰·이메일 없음), 제한 시간 10초
+  10) 콜백 주소 웹·앱 분리: 웹은 {PROVIDER}_REDIRECT_URI, 모바일은 {PROVIDER}_MOBILE_REDIRECT_URI(테스트용 값으로 바꿈)
+     -> 제공처 로그인 주소·state의 callbackUri·토큰 요청 redirect_uri가 같은 값. 앱용이 비었거나 옛 state면 웹용
 """
 import asyncio
 import json
@@ -64,6 +66,10 @@ DEFAULT_PROVIDER = {
 fake_provider: dict = dict(DEFAULT_PROVIDER)
 # 가짜 클라이언트를 만들 때 받은 timeout
 client_timeouts: list = []
+# 가짜 제공처가 받은 토큰 요청 body (redirect_uri 확인용)
+token_requests: list[dict] = []
+# 테스트용 앱 콜백 주소 (.env 값 대신)
+MOBILE_CALLBACK = {p: f"https://mobileauth-test.example/auth/{p}/callback" for p in ("google", "kakao", "naver")}
 # 테스트가 만든 redis 키 (정리용)
 created_keys: set[str] = set()
 
@@ -92,6 +98,7 @@ class FakeAsyncClient:
         return False
 
     async def post(self, url, data=None, **kwargs):
+        token_requests.append(dict(data or {}))
         if fake_provider["error"]:
             raise fake_provider["error"]
         return FakeResponse(fake_provider["token_body"], fake_provider["token_status"])
@@ -179,11 +186,13 @@ async def run(c: httpx.AsyncClient) -> None:
         s, location, state = await start(provider)
         check(f"웹 시작({provider}): 307 + state", s == 307 and bool(state), (s, location))
         saved = await redis_client.get(f"{OAUTH_STATE_PREFIX}{state}")
-        check(f"웹 시작({provider}): redis 값 {{'client': 'web'}}", json.loads(saved) == {"client": "web"}, saved)
+        web_callback = getattr(auth_api, f"{provider.upper()}_REDIRECT_URI")
+        check(f"웹 시작({provider}): redis 값에 client=web·웹용 callbackUri",
+              json.loads(saved) == {"client": "web", "callbackUri": web_callback}, saved)
         ttl = await redis_client.ttl(f"{OAUTH_STATE_PREFIX}{state}")
         check(f"웹 시작({provider}): state 만료 5분", 0 < ttl <= 300, ttl)
-        check(f"웹 시작({provider}): 제공자 redirect_uri는 백엔드 콜백 그대로",
-              query_of(location).get("redirect_uri") == getattr(auth_api, f"{provider.upper()}_REDIRECT_URI"), location)
+        check(f"웹 시작({provider}): 제공자 redirect_uri는 웹용 콜백",
+              query_of(location).get("redirect_uri") == web_callback, location)
 
     # ===== 2) 모바일 로그인 시작 =====
     s, _, _ = await start("google", client="mobile")
@@ -198,14 +207,15 @@ async def run(c: httpx.AsyncClient) -> None:
     s, location, state = await start("naver", client="mobile", redirect_uri=MOBILE_REDIRECT)
     check("모바일 시작: 허용된 redirect_uri -> 307", s == 307 and bool(state), (s, location))
     saved = json.loads(await redis_client.get(f"{OAUTH_STATE_PREFIX}{state}"))
-    check("모바일 시작: redis 값에 client·redirectUri", saved == {"client": "mobile", "redirectUri": MOBILE_REDIRECT}, saved)
-    check("모바일 시작: 제공자 redirect_uri는 백엔드 콜백 그대로 (앱 주소 아님)",
-          query_of(location).get("redirect_uri") == auth_api.NAVER_REDIRECT_URI, location)
+    mobile_context = {"client": "mobile", "redirectUri": MOBILE_REDIRECT, "callbackUri": MOBILE_CALLBACK["naver"]}
+    check("모바일 시작: redis 값에 client·redirectUri(앱 딥링크)·callbackUri(앱용 콜백)", saved == mobile_context, saved)
+    check("모바일 시작: 제공자 redirect_uri는 앱용 콜백 (앱 딥링크 아님)",
+          query_of(location).get("redirect_uri") == MOBILE_CALLBACK["naver"], location)
 
     # ===== 3) state 검증 (서비스 직접) =====
     service = AuthService(RedisRepository(redis_client), None)
     context = await service.validate_oauth_state(state)
-    check("state 검증: 저장한 dict 반환", context == {"client": "mobile", "redirectUri": MOBILE_REDIRECT}, context)
+    check("state 검증: 저장한 dict 반환", context == mobile_context, context)
     check("state 검증: 검증 후 삭제", not await redis_client.exists(f"{OAUTH_STATE_PREFIX}{state}"))
     context = await service.validate_oauth_state(state)
     check("state 검증: 두 번째 -> None", context is None, context)
@@ -424,6 +434,62 @@ async def run(c: httpx.AsyncClient) -> None:
     check("사용자 번호 없음: social_id 'None'·이메일로 만든 회원 없음",
           await scalar(f"SELECT count(*) FROM users WHERE social_id = 'None' OR email = '{email}'") == 0)
 
+    # ===== 4-4) 콜백 주소 웹·앱 분리: 토큰 요청의 redirect_uri =====
+    async def login_redirect_uri(provider: str, key: str, client: str = "web") -> tuple:
+        global fake_userinfo
+        fake_userinfo = google_user(key) if provider == "google" else (
+            {"id": f"mobileauth-{key}", "kakao_account": {"email": f"mobileauth-{key}{EMAIL_DOMAIN}"}} if provider == "kakao"
+            else {"resultcode": "00", "response": {"id": f"mobileauth-{key}", "email": f"mobileauth-{key}{EMAIL_DOMAIN}"}})
+        token_requests.clear()
+        r, _ = await provider_fails(provider, client)
+        c.cookies.clear()
+        return r, (token_requests[-1].get("redirect_uri") if token_requests else None)
+
+    for provider in ("google", "kakao", "naver"):
+        web_callback = getattr(auth_api, f"{provider.upper()}_REDIRECT_URI")
+        r, uri = await login_redirect_uri(provider, f"cb-web-{provider}")
+        check(f"콜백 주소({provider}, 웹): 토큰 요청 redirect_uri = 웹용",
+              r.headers.get("location") == auth_api.FRONTEND_URL and uri == web_callback, (r.headers.get("location"), uri))
+        r, uri = await login_redirect_uri(provider, f"cb-mobile-{provider}", "mobile")
+        check(f"콜백 주소({provider}, 모바일): 토큰 요청 redirect_uri = 앱용",
+              r.headers.get("location", "").startswith(f"{MOBILE_REDIRECT}?code=") and uri == MOBILE_CALLBACK[provider],
+              (r.headers.get("location"), uri))
+        created_keys.add(f"{OAUTH_MOBILE_CODE_PREFIX}{query_of(r.headers.get('location', '')).get('code')}")
+
+    # 앱용 값이 비어 있으면 모바일도 웹용 값
+    auth_api.KAKAO_MOBILE_REDIRECT_URI = ""
+    try:
+        s, location, state = await start("kakao", client="mobile", redirect_uri=MOBILE_REDIRECT)
+        check("앱용 값 없음: 제공자 redirect_uri = 웹용", query_of(location).get("redirect_uri") == auth_api.KAKAO_REDIRECT_URI, location)
+        saved = json.loads(await redis_client.get(f"{OAUTH_STATE_PREFIX}{state}"))
+        check("앱용 값 없음: state callbackUri = 웹용", saved.get("callbackUri") == auth_api.KAKAO_REDIRECT_URI, saved)
+        r, uri = await login_redirect_uri("kakao", "cb-nomobile", "mobile")
+        check("앱용 값 없음: 모바일 토큰 요청 redirect_uri = 웹용, 로그인 성공",
+              uri == auth_api.KAKAO_REDIRECT_URI and r.headers.get("location", "").startswith(f"{MOBILE_REDIRECT}?code="),
+              (r.headers.get("location"), uri))
+        created_keys.add(f"{OAUTH_MOBILE_CODE_PREFIX}{query_of(r.headers.get('location', '')).get('code')}")
+    finally:
+        auth_api.KAKAO_MOBILE_REDIRECT_URI = MOBILE_CALLBACK["kakao"]
+
+    # callbackUri가 없는 옛 state도 웹용 값으로 성공
+    for i, old_value in enumerate(('{"client": "web"}', "1")):
+        old_state = f"mobileauth-old-state-{i}"
+        created_keys.add(f"{OAUTH_STATE_PREFIX}{old_state}")
+        await redis_client.set(f"{OAUTH_STATE_PREFIX}{old_state}", old_value, ex=60)
+        fake_userinfo = google_user(f"cb-old-{i}")
+        token_requests.clear()
+        r = await callback("google", code="provider-code", state=old_state)
+        c.cookies.clear()
+        uri = token_requests[-1].get("redirect_uri") if token_requests else None
+        check(f"옛 state {old_value}: 웹용 redirect_uri로 성공",
+              r.headers.get("location") == auth_api.FRONTEND_URL and uri == auth_api.GOOGLE_REDIRECT_URI,
+              (r.headers.get("location"), uri))
+
+    for key in [f"cb-{k}-{p}" for k in ("web", "mobile") for p in ("google", "kakao", "naver")] + ["cb-nomobile", "cb-old-0", "cb-old-1"]:
+        user_id = await scalar(f"SELECT id FROM users WHERE social_id = 'mobileauth-{key}'")
+        if user_id:
+            created_keys.add(f"{REFRESH_TOKEN_PREFIX}{user_id}")
+
     # 카카오·네이버 성공: 사용자 번호를 문자열로 저장 (값 꺼내기가 제공처 응답 모양과 맞는지)
     c.cookies.clear()
     fake_userinfo = {"id": "mobileauth-kakao", "kakao_account": {"email": f"mobileauth-kakao{EMAIL_DOMAIN}", "profile": {"nickname": "카카오"}}}
@@ -523,6 +589,9 @@ async def run(c: httpx.AsyncClient) -> None:
 async def main() -> int:
     original_httpx = auth_api.httpx
     original_prefixes = auth_service_module.MOBILE_REDIRECT_URI_PREFIXES
+    original_mobile_callbacks = {p: getattr(auth_api, f"{p.upper()}_MOBILE_REDIRECT_URI") for p in MOBILE_CALLBACK}
+    for p, uri in MOBILE_CALLBACK.items():
+        setattr(auth_api, f"{p.upper()}_MOBILE_REDIRECT_URI", uri)
     auth_api.httpx = FakeHttpx
     auth_api.logger.addHandler(log_handler)
     auth_service_module.MOBILE_REDIRECT_URI_PREFIXES = [TEST_PREFIX]
@@ -541,6 +610,8 @@ async def main() -> int:
             auth_api.httpx = original_httpx
             auth_api.logger.removeHandler(log_handler)
             auth_service_module.MOBILE_REDIRECT_URI_PREFIXES = original_prefixes
+            for p, uri in original_mobile_callbacks.items():
+                setattr(auth_api, f"{p.upper()}_MOBILE_REDIRECT_URI", uri)
             await delete_test_users()
             if created_keys:
                 await redis_client.delete(*created_keys)
