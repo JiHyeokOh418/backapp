@@ -6,7 +6,7 @@ from fastapi import Depends, HTTPException, status
 from app.repository.redis_repository import get_redis_repository, RedisRepository
 from app.service.user_service import get_user_service, UserService
 from app.util.jwt_token_util import (
-    parse_token, generate_access_token, generate_refresh_token, reissue_access_token,
+    parse_token, generate_access_token, generate_refresh_token,
     ACCESS_TOKEN_EXPIRE_SECONDS, REFRESH_TOKEN_EXPIRE_SECONDS
 )
 from app.schema.auth_schema import JwtTokenDTO, SocialLoginRequestDTO
@@ -278,7 +278,16 @@ class AuthService:
                 detail="refresh 유효하지 않은 Refresh Token"
             )
 
-        return reissue_access_token(refresh_token)
+        # 토큰 안의 옛 정보가 아니라 DB의 현재 회원 정보로 만든다. (탈퇴 회원 거부, 역할 변경 반영)
+        user_in_db = await self.user_service.find_active_user(payload.id)
+        if user_in_db is None:
+            await self.delete_refresh_token(payload.id)
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="refresh 존재하지 않는 회원"
+            )
+
+        return generate_access_token(UserClaimDTO.model_validate(user_in_db, from_attributes=True))
 
 
 

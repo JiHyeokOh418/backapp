@@ -59,6 +59,11 @@ class UserService:
         return await self.repo.find_user_by_social(social_provider, social_id)
 
 
+    # 탈퇴하지 않은 회원 (없으면 None) - 토큰 재발급 때 현재 회원 정보로 토큰을 만든다
+    async def find_active_user(self, id: int) -> User | None:
+        return await self.repo.find_user_by_id(id)
+
+
     # 관리자인지 (웹 로그인 허용 판단)
     async def is_admin(self, user_id: int) -> bool:
         return await self.repo.is_admin(user_id)

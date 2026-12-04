@@ -57,7 +57,7 @@ class DoctorVerificationResponseDTO(BaseDTO):
 
 # 내 신청 상태 (D-04)
 # - verification: 신청한 적이 없으면 null -> 프론트는 D-03(신청 화면)으로
-# - relogin_required: 승인됐지만 지금 토큰의 role이 아직 patient -> 다시 로그인해야 의사 기능 사용 가능
+# - relogin_required: 승인됐지만 지금 토큰의 role이 아직 patient -> POST /auth/refresh로 재발급하면 반영된다 (다시 로그인해도 된다)
 class MyVerificationResponseDTO(BaseDTO):
     verification: DoctorVerificationResponseDTO | None = None
     relogin_required: bool = False

@@ -63,7 +63,7 @@ async def get_current_user(
 # 2. 의사 전용 API: get_current_user + role == doctor 확인 -> 아니면 403
 # - role은 JWT에 담겨 있어 DB 조회 없이 확인한다.
 # - 관리자가 의사 승인(POST /admin/doctor-verifications/{id}/approve)하면 users.role=doctor가 된다.
-#   토큰의 role은 로그인할 때 정해지므로 승인 후 다시 로그인해야 doctor로 바뀐다. (팀 결정)
+#   토큰 재발급(/auth/refresh)은 DB의 현재 role로 토큰을 만들므로, 승인 후 재발급하면 doctor로 바뀐다.
 async def get_current_doctor(
     current_user: UserClaimDTO = Depends(get_current_user)
 ) -> UserClaimDTO:

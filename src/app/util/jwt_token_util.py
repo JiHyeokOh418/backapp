@@ -55,19 +55,3 @@ def parse_token(token: str) -> UserClaimDTO:
     # exp 등 claim 외의 키는 무시된다.
     return UserClaimDTO.model_validate(payload)
 
-
-# 4. refresh_token을 이용해서 access_token 재발급
-def reissue_access_token(refresh_token: str) -> str:
-    claims = parse_token(refresh_token)
-    new_access_token = generate_access_token(claims)
-    return new_access_token
-
-
-
-
-
-
-
-
-
-
