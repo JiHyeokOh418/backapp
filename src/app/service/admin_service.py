@@ -2,6 +2,7 @@ from fastapi import Depends, HTTPException, status
 from sqlalchemy.exc import IntegrityError
 
 from app.repository.admin_repository import AdminRepository, get_admin_repository
+from app.repository.hospital_owner_repository import HospitalOwnerRepository, get_hospital_owner_repository
 from app.models.suspension_model import Suspension
 from app.enums.admin_enum import SuspensionTargetType
 from app.schema.common_schema import PageResponseDTO
@@ -12,14 +13,17 @@ from app.schema.admin_schema import (
     SuspensionResponseDTO,
     OwnerAssignResponseDTO,
 )
+from app.schema.hospital_owner_schema import HospitalDoctorResponseDTO
 
 
-# 플랫폼 관리자 기능 (병원 목록, 의사·병원 정지, 오너 재지정)
+# 플랫폼 관리자 기능 (병원 목록·상세·소속 의사, 의사·병원 정지, 오너 재지정)
 # - 정지는 기록·조회만 한다. /doctor/*와 매칭을 막는 연결은 협의 후 별도 작업이다.
+# - 병원 소속 의사 목록(C13)은 오너용 B5와 같은 쿼리(HospitalOwnerRepository.find_doctors)를 쓴다.
 class AdminService:
 
-    def __init__(self, repo: AdminRepository):
+    def __init__(self, repo: AdminRepository, owner_repo: HospitalOwnerRepository):
         self.repo = repo
+        self.owner_repo = owner_repo
 
 
     @staticmethod
@@ -66,6 +70,31 @@ class AdminService:
             offset=offset,
             limit=limit,
             items=[AdminHospitalResponseDTO.model_validate(dict(row)) for row in rows]
+        )
+
+
+    # C12. 병원 상세 (C6 목록의 한 줄과 같은 값) -> 없으면 404
+    async def get_hospital(self, hospital_id: int) -> AdminHospitalResponseDTO:
+        row = await self.repo.find_hospital(hospital_id)
+        if row is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="병원이 존재하지 않습니다.")
+        return AdminHospitalResponseDTO.model_validate(dict(row))
+
+
+    # C13. 병원 소속 의사 목록 (등록 순, 정지된 병원도 조회) -> 병원 없음 404
+    async def get_hospital_doctors(
+        self, hospital_id: int, offset: int, limit: int
+    ) -> PageResponseDTO[HospitalDoctorResponseDTO]:
+        if not await self.repo.exists_hospital(hospital_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="병원이 존재하지 않습니다.")
+
+        rows, total_count = await self.owner_repo.find_doctors(hospital_id, offset, limit)
+        return PageResponseDTO(
+            total_count=total_count,
+            total_pages=(total_count + limit - 1) // limit,
+            offset=offset,
+            limit=limit,
+            items=[HospitalDoctorResponseDTO.model_validate(dict(row)) for row in rows]
         )
 
 
@@ -122,6 +151,9 @@ class AdminService:
 
 
 
-# 레포지토리 주입 팩토리 함수
-def get_admin_service(repo: AdminRepository = Depends(get_admin_repository)):
-    return AdminService(repo)
+# 레포지토리 주입 팩토리 함수 (두 레포지토리는 같은 요청의 DB 세션을 같이 쓴다)
+def get_admin_service(
+    repo: AdminRepository = Depends(get_admin_repository),
+    owner_repo: HospitalOwnerRepository = Depends(get_hospital_owner_repository)
+):
+    return AdminService(repo, owner_repo)

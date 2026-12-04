@@ -56,16 +56,30 @@ class AdminRepository:
         return result.scalar_one_or_none()
 
 
-    # 3. 병원 목록 (C6) -> (행 목록, 전체 개수)
+    # 병원 한 줄 조회 (C6 목록·C12 상세가 같이 쓴다)
     # - 행: hospital_id, name, address, owner_id, owner_name, doctor_count, is_suspended
-    async def find_hospitals(
-        self, keyword: str | None, suspended: bool | None, offset: int, limit: int
-    ) -> tuple[list, int]:
+    @staticmethod
+    def _hospital_query():
         doctor_count = (
             select(func.count()).select_from(DoctorProfile)
             .where(DoctorProfile.hospital_id == Hospital.hospital_id)
             .scalar_subquery()
         )
+        return (
+            select(
+                Hospital.hospital_id, Hospital.name, Hospital.address,
+                HospitalOwner.user_id.label("owner_id"), User.name.label("owner_name"),
+                doctor_count.label("doctor_count"), hospital_suspended(Hospital.hospital_id).label("is_suspended")
+            )
+            .outerjoin(HospitalOwner, HospitalOwner.hospital_id == Hospital.hospital_id)
+            .outerjoin(User, User.id == HospitalOwner.user_id)
+        )
+
+
+    # 3. 병원 목록 (C6) -> (행 목록, 전체 개수)
+    async def find_hospitals(
+        self, keyword: str | None, suspended: bool | None, offset: int, limit: int
+    ) -> tuple[list, int]:
         is_suspended = hospital_suspended(Hospital.hospital_id)
 
         conditions = []
@@ -81,13 +95,7 @@ class AdminRepository:
         )).scalar_one()
 
         query = (
-            select(
-                Hospital.hospital_id, Hospital.name, Hospital.address,
-                HospitalOwner.user_id.label("owner_id"), User.name.label("owner_name"),
-                doctor_count.label("doctor_count"), is_suspended.label("is_suspended")
-            )
-            .outerjoin(HospitalOwner, HospitalOwner.hospital_id == Hospital.hospital_id)
-            .outerjoin(User, User.id == HospitalOwner.user_id)
+            self._hospital_query()
             .where(*conditions)
             .order_by(Hospital.name, Hospital.hospital_id)
             .offset(offset)
@@ -95,6 +103,12 @@ class AdminRepository:
         )
         rows = (await self.db.execute(query)).mappings().all()
         return list(rows), total
+
+
+    # 3-1. 병원 1곳 (C12) -> 행 (없으면 None)
+    async def find_hospital(self, hospital_id: int):
+        query = self._hospital_query().where(Hospital.hospital_id == hospital_id)
+        return (await self.db.execute(query)).mappings().one_or_none()
 
 
     # 4. 병원이 있는지

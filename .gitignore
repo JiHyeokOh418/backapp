@@ -103,3 +103,4 @@ temp/
 environment.yaml
 .claude
 src/scripts
+resource

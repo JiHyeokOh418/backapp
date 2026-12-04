@@ -120,6 +120,7 @@ class UserService:
 def get_user_service(
     repo: UserRepository = Depends(get_user_repository),
     care_notice_service: CareNoticeService = Depends(get_care_notice_service),
-    myroom_service: MyroomService = Depends(get_myroom_service)
+    myroom_service: MyroomService = Depends(get_myroom_service),
+    care_task_service: CareTaskService = Depends(get_care_task_service)
 ):
-    return UserService(repo, care_notice_service, myroom_service)
+    return UserService(repo, care_notice_service, myroom_service, care_task_service)

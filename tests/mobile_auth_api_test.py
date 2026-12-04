@@ -17,7 +17,7 @@
      취소(code 없음) -> error=cancelled, 이메일 없음 -> error=social_info_missing
   5) 코드 교환 1회용 (두 번째 401), 없는 코드 401
   6) Bearer 헤더 인증 (get_current_user, get_optional_user, 쿠키 우선), 로그아웃
-  7) refresh: body의 refreshToken, 쿠키 방식 그대로
+  7) refresh: body의 refreshToken, 쿠키 방식 그대로. 실패하면 access·refresh 쿠키 삭제 (웹 / <-> /login 무한 이동 방지)
   8) 토큰 만료: access 30분, refresh 14일 (JWT exp, 쿠키 max_age, redis TTL이 상수와 같음)
   9) 제공처 응답 실패: 토큰 4xx·access_token 없음, 사용자 정보 4xx·JSON 아님, 네트워크 오류, 사용자 번호 없음
      -> login_failed, 회원 안 만듦, 로그에 제공처·단계·상태만 (코드·토큰·이메일 없음), 제한 시간 10초
@@ -566,6 +566,13 @@ async def run(c: httpx.AsyncClient) -> None:
     check("refresh(body): 위조 토큰 -> 401", r.status_code == 401, r.status_code)
     r = await c.post("/auth/refresh", json={})
     check("refresh(body): refreshToken 없음 -> 401", r.status_code == 401, r.status_code)
+    r = await c.post("/auth/refresh", cookies={"refresh_token": "not-a-jwt"})
+    deleted = [v.lower() for v in r.headers.get_list("set-cookie")]
+    check("refresh(쿠키): 거부된 토큰 -> 401 + access·refresh 쿠키 삭제",
+          r.status_code == 401 and r.json().get("detail", "").startswith("refresh")
+          and all(any(v.startswith(f"{name}=") and "max-age=0" in v for v in deleted) for name in ("access_token", "refresh_token")),
+          (r.status_code, deleted))
+    c.cookies.clear()
     r = await c.post("/auth/refresh", cookies={"refresh_token": refresh_token})
     check("refresh(쿠키): body 없이 200 (웹 방식 그대로)", r.status_code == 200, r.status_code)
     c.cookies.clear()

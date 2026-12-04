@@ -89,7 +89,8 @@ class BagItemResponseDTO(BaseDTO):
     category: ItemCategory
     image_url: str | None = None
     description: str | None = None
-    quantity: int
+    quantity: int | None = None              # 남은 개수 (무제한 기본 아이템은 null)
+    unlimited: bool = False                  # 무제한 기본 아이템이면 True (써도 줄지 않음)
     footprint_w: float | None = None
     footprint_h: float | None = None
     season: Season | None = None             # 계절 한정 표시용 (NULL·common = 한정 아님)
@@ -150,7 +151,7 @@ class InteractionResponseDTO(BaseDTO):
     bloomed_flower_no: int | None = None   # 이번에 만개한 꽃의 도감 번호 (프론트 만개 연출 에셋 키)
     new_flower_registered: bool = False    # 꽃 도감에 처음 등록됐으면 True
     current_flower: FlowerSummaryResponseDTO | None = None
-    remaining_quantity: int | None = None  # 아이템을 썼으면 남은 개수
+    remaining_quantity: int | None = None  # 아이템을 썼으면 남은 개수 (무제한 기본 아이템·놀아주기는 null)
     play_count_today: int | None = None    # 놀아주기면 오늘 횟수
 
 

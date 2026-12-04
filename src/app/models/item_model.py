@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta, timezone
-from sqlalchemy import BigInteger, String, Integer, SmallInteger, Float, Boolean, DateTime, Identity, CheckConstraint, Enum as SQLEnum
+from sqlalchemy import BigInteger, String, Integer, SmallInteger, Float, Boolean, DateTime, Identity, CheckConstraint, Enum as SQLEnum, false
 from sqlalchemy.orm import Mapped, mapped_column
 from app.enums.item_enum import ItemCategory, ItemOwnershipType
 from app.enums.common_enum import Season
@@ -41,7 +41,9 @@ class Item(Base):
     hunger_restore: Mapped[int | None] = mapped_column(SmallInteger)  # 사용 시 배고픔 회복
     dirtiness_restore: Mapped[int | None] = mapped_column(SmallInteger)  # 사용 시 꼬질함 감소
     unlock_level: Mapped[int | None] = mapped_column(Integer)  # 계정 레벨 기준
-    daily_refill: Mapped[int | None] = mapped_column(Integer)  # 기본 제공 아이템만. 매일 이 개수까지 채움
+    # 기본 제공 아이템(기본 먹이기·기본 씻기기)만 True. 사지 않아도 가방에 있고, 써도 줄지 않는다.
+    # - 상점·간식 도감에는 나오지 않고, user_items에 줄을 만들지 않는다.
+    is_unlimited: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=false())
     # 마이룸 배치용 바닥 상자 크기 - 마이룸에 놓는 가구만 값이 있고, 간식·돌봄 소모품은 NULL
     # 바닥 영역 기준 비율이라 실제로 정사각형인 가구도 w와 h 값이 다를 수 있다 (w=바닥 너비 대비, h=바닥 깊이 대비)
     footprint_w: Mapped[float | None] = mapped_column(Float)  # 바닥 상자 가로 크기 (0 초과 1 이하)
