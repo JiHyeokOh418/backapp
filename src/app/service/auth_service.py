@@ -1,12 +1,15 @@
 import os
 import json
+import time
+import hashlib
 import secrets
+from datetime import datetime, timezone
 from dotenv import load_dotenv
 from fastapi import Depends, HTTPException, status
 from app.repository.redis_repository import get_redis_repository, RedisRepository
 from app.service.user_service import get_user_service, UserService
 from app.util.jwt_token_util import (
-    parse_token, generate_access_token, generate_refresh_token,
+    parse_refresh_token, get_session_id, generate_access_token, generate_refresh_token,
     ACCESS_TOKEN_EXPIRE_SECONDS, REFRESH_TOKEN_EXPIRE_SECONDS
 )
 from app.schema.auth_schema import JwtTokenDTO, SocialLoginRequestDTO
@@ -15,7 +18,13 @@ from app.enums.user_enum import UserRole, UserSignupChannel
 
 load_dotenv()
 TOKEN_BLACKLIST_PREFIX = os.getenv("TOKEN_BLACKLIST_PREFIX", "blacklist:")
-REFRESH_TOKEN_PREFIX = os.getenv("REFRESH_TOKEN_PREFIX", "refresh_token:")
+# 로그인 세션 (기기마다 1개)
+# - refresh_session:{user_id}:{session_id} -> 해시 {hash: 현재 refresh의 sha256, client, createdAt, expiresAt}, TTL = 세션 만료까지
+# - user_sessions:{user_id} -> 정렬 집합 (member = session_id, score = 만든 시각). 전체 로그아웃·개수 상한용
+# - refresh 토큰 원문은 저장하지 않는다.
+REFRESH_SESSION_PREFIX = "refresh_session:"
+USER_SESSIONS_PREFIX = "user_sessions:"
+MAX_SESSIONS_PER_USER = int(os.getenv("MAX_SESSIONS_PER_USER", "10"))  # 넘으면 가장 오래된 세션부터 지운다
 OAUTH_STATE_PREFIX = os.getenv("OAUTH_STATE_PREFIX", "oauth_state:")
 OAUTH_MOBILE_CODE_PREFIX = os.getenv("OAUTH_MOBILE_CODE_PREFIX", "oauth_mobile_code:")
 
@@ -57,31 +66,89 @@ class AuthService:
         self.user_service = user_service
 
 
-    # redis에 refresh_token 저장
-    # key - 콜론 체이닝
-    async def save_refresh_token(self, user_id: int, refresh_token: str) -> None:
-        try:
-            key = f"{REFRESH_TOKEN_PREFIX}{user_id}"
-            await self.redis_repo.set(key, refresh_token, ex=REFRESH_TOKEN_EXPIRE_SECONDS)
+    # ---------- 로그인 세션 ----------
+    @staticmethod
+    def _session_key(user_id: int, session_id: str) -> str:
+        return f"{REFRESH_SESSION_PREFIX}{user_id}:{session_id}"
 
+    @staticmethod
+    def _hash_token(token: str) -> str:
+        return hashlib.sha256(token.encode()).hexdigest()
+
+
+    # 세션을 만들고 access·refresh 토큰 발급
+    # - client: web / mobile (회전 여부·관리자 세션 판단에 쓴다)
+    # - ttl: 세션 수명(초). 재발급해도 늘어나지 않는다. (절대 만료)
+    async def _create_session(self, claims: UserClaimDTO, client: str, ttl: int) -> JwtTokenDTO:
+        await self._trim_sessions(claims.id)
+
+        session_id = secrets.token_urlsafe(16)
+        now = int(time.time())
+        expires_at = now + ttl
+
+        refresh_token = generate_refresh_token(claims, session_id, datetime.fromtimestamp(expires_at, timezone.utc))
+        try:
+            await self.redis_repo.hset(
+                self._session_key(claims.id, session_id),
+                {
+                    "hash": self._hash_token(refresh_token),
+                    "client": client,
+                    "createdAt": now,
+                    "expiresAt": expires_at
+                },
+                ex=ttl
+            )
+            await self.redis_repo.zadd(
+                f"{USER_SESSIONS_PREFIX}{claims.id}", session_id, now, ex=REFRESH_TOKEN_EXPIRE_SECONDS
+            )
         except Exception:
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail="save_refresh_token 오류"
+                detail="_create_session 오류"
             )
 
+        return JwtTokenDTO(
+            access_token=generate_access_token(claims, session_id),
+            refresh_token=refresh_token,
+            refresh_max_age=ttl
+        )
 
-    # redis에 등록된 refresh_token이 유효한지 검사
-    async def validate_refresh_token(self, user_id: int, refresh_token: str) -> bool:
-        key = f"{REFRESH_TOKEN_PREFIX}{user_id}"
-        saved_token = await self.redis_repo.get(key)
-        return refresh_token == saved_token
+
+    # 새 세션을 만들기 전에 정리: 만료된 세션 id를 목록에서 빼고, 상한을 넘으면 오래된 세션부터 지운다.
+    async def _trim_sessions(self, user_id: int) -> None:
+        sessions_key = f"{USER_SESSIONS_PREFIX}{user_id}"
+        session_ids = await self.redis_repo.zrange(sessions_key)
+
+        alive = []
+        for session_id in session_ids:
+            if await self.redis_repo.exists(self._session_key(user_id, session_id)):
+                alive.append(session_id)
+            else:
+                await self.redis_repo.zrem(sessions_key, session_id)
+
+        overflow = len(alive) - (MAX_SESSIONS_PER_USER - 1)  # 새로 만들 1개 자리
+        for session_id in alive[:max(overflow, 0)]:
+            await self.revoke_session(user_id, session_id)
 
 
-    # redis에 등록된 refresh_token 삭제
-    async def delete_refresh_token(self, user_id: int) -> None:
-        key = f"{REFRESH_TOKEN_PREFIX}{user_id}"
-        await self.redis_repo.delete(key)
+    # 세션 1개 삭제 (로그아웃, 재사용 감지, 탈퇴 회원)
+    async def revoke_session(self, user_id: int, session_id: str) -> None:
+        await self.redis_repo.delete(self._session_key(user_id, session_id))
+        await self.redis_repo.zrem(f"{USER_SESSIONS_PREFIX}{user_id}", session_id)
+
+
+    # 그 회원의 모든 세션 삭제 (탈퇴). client를 주면 그 클라이언트 세션만 (관리자 해제 -> web)
+    async def revoke_all_sessions(self, user_id: int, client: str | None = None) -> None:
+        sessions_key = f"{USER_SESSIONS_PREFIX}{user_id}"
+        for session_id in await self.redis_repo.zrange(sessions_key):
+            if client is not None:
+                session = await self.redis_repo.hgetall(self._session_key(user_id, session_id))
+                if session and session.get("client") != client:
+                    continue
+            await self.revoke_session(user_id, session_id)
+
+        if client is None:
+            await self.redis_repo.delete(sessions_key)
 
 
     # access_token 무효화 -> 블랙리스트로 등록(로그아웃)
@@ -237,26 +304,33 @@ class AuthService:
         else:
             claims = UserClaimDTO.model_validate(user_in_db, from_attributes=True)
 
-        # 3. JWT 토큰 만들기 + refresh를 redis에 저장
-        access_token = generate_access_token(claims)
-        refresh_token = generate_refresh_token(claims)
-        await self.save_refresh_token(claims.id, refresh_token)
-
-        return JwtTokenDTO(
-            access_token=access_token,
-            refresh_token=refresh_token
-        )
+        # 3. 세션 만들기 + JWT 토큰 발급
+        # - 가입한 곳(signup_channel)과 로그인한 곳은 같다. (다르면 can_login_from이 먼저 막는다)
+        client = OAUTH_CLIENT_MOBILE if signup_channel == UserSignupChannel.APP else OAUTH_CLIENT_WEB
+        return await self._create_session(claims, client, REFRESH_TOKEN_EXPIRE_SECONDS)
 
 
-    # 로그아웃
+    # 로그아웃: 이 세션만 끊는다. (같은 계정의 다른 기기는 그대로)
     async def logout(self, user_id: int, tokens: JwtTokenDTO) -> None:
         if tokens.access_token:
             await self.save_blacklisted_token(tokens.access_token)
-        await self.delete_refresh_token(user_id)
+
+        session_id = get_session_id(tokens.access_token) or get_session_id(tokens.refresh_token)
+        if session_id:
+            await self.revoke_session(user_id, session_id)
 
 
-    # refresh -> access 재발급
-    async def refresh(self, refresh_token: str | None) -> str:
+    # 전체 로그아웃 (탈퇴): 모든 기기의 세션을 끊는다.
+    async def logout_all(self, user_id: int, tokens: JwtTokenDTO) -> None:
+        if tokens.access_token:
+            await self.save_blacklisted_token(tokens.access_token)
+        await self.revoke_all_sessions(user_id)
+
+
+    # 토큰 재발급
+    # - refresh 토큰의 세션이 살아 있고, 저장된 해시와 같아야 한다.
+    # - 새 토큰은 DB의 현재 회원 정보로 만든다. (탈퇴 회원 거부, 역할 변경 반영)
+    async def refresh(self, refresh_token: str | None) -> JwtTokenDTO:
         if not refresh_token:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -264,30 +338,37 @@ class AuthService:
             )
 
         try:
-            payload = parse_token(refresh_token)
+            # access 토큰, 세션 id가 없는 옛 형식 토큰도 여기서 거부된다.
+            claims, session_id = parse_refresh_token(refresh_token)
         except Exception:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="refresh 유효하지 않은 Refresh Token"
-            )
+            raise self._invalid_refresh()
 
-        is_valid: bool = await self.validate_refresh_token(payload.id, refresh_token)
-        if not is_valid:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="refresh 유효하지 않은 Refresh Token"
-            )
+        session = await self.redis_repo.hgetall(self._session_key(claims.id, session_id))
+        if not session or session.get("hash") != self._hash_token(refresh_token):
+            raise self._invalid_refresh()
 
-        # 토큰 안의 옛 정보가 아니라 DB의 현재 회원 정보로 만든다. (탈퇴 회원 거부, 역할 변경 반영)
-        user_in_db = await self.user_service.find_active_user(payload.id)
+        user_in_db = await self.user_service.find_active_user(claims.id)
         if user_in_db is None:
-            await self.delete_refresh_token(payload.id)
+            await self.revoke_session(claims.id, session_id)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="refresh 존재하지 않는 회원"
             )
 
-        return generate_access_token(UserClaimDTO.model_validate(user_in_db, from_attributes=True))
+        new_claims = UserClaimDTO.model_validate(user_in_db, from_attributes=True)
+        return JwtTokenDTO(
+            access_token=generate_access_token(new_claims, session_id),
+            refresh_token=refresh_token,
+            refresh_max_age=max(int(session["expiresAt"]) - int(time.time()), 0)
+        )
+
+
+    @staticmethod
+    def _invalid_refresh() -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="refresh 유효하지 않은 Refresh Token"
+        )
 
 
 

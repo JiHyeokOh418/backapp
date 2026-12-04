@@ -273,7 +273,7 @@ async def refresh(
     if not refresh_token and refresh_request:
         refresh_token = refresh_request.refresh_token
     try:
-        access_token = await auth_service.refresh(refresh_token)
+        tokens = await auth_service.refresh(refresh_token)
     except HTTPException as e:
         # 재발급 실패(만료·위조·redis 값과 다름)면 쓸 수 없는 토큰 쿠키를 지운다.
         # - 웹 proxy는 refresh_token 쿠키가 '있으면' /login을 막으므로, 남겨 두면 / <-> /login 무한 이동이 생긴다.
@@ -283,7 +283,7 @@ async def refresh(
 
     response.set_cookie(
         key="access_token",
-        value=access_token,
+        value=tokens.access_token,
         httponly=True,
         secure=COOKIE_SECURE,
         samesite="lax",
@@ -294,7 +294,7 @@ async def refresh(
     return ApiResponseDTO(
         success=True,
         message="Access Token 재발급 성공",
-        data=MobileAccessTokenResponseDTO(access_token=access_token)
+        data=MobileAccessTokenResponseDTO(access_token=tokens.access_token)
     )
 
 
@@ -510,7 +510,7 @@ def _set_token_cookies(response: Response, tokens: JwtTokenDTO) -> None:
         httponly=True,
         secure=COOKIE_SECURE,
         samesite="lax",
-        max_age=REFRESH_TOKEN_EXPIRE_SECONDS
+        max_age=tokens.refresh_max_age or REFRESH_TOKEN_EXPIRE_SECONDS  # 세션 만료까지 남은 시간
     )
 
 

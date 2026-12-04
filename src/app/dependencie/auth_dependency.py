@@ -30,6 +30,7 @@ def get_access_token_from_request(request: Request) -> str | None:
 # 토큰을 디코드해서 payload가 필요하다.
 # 한 번에 처리하자!
 # 1. request -> access_token -> 블랙리스트 확인 -> decode -> user_claims
+# - refresh 토큰이나 이 배포 전 형식(typ 없음) 토큰은 parse_token이 거부한다 -> 401
 async def get_current_user(
     request: Request,
     auth_service: AuthService = Depends(get_auth_service)
@@ -78,7 +79,7 @@ async def get_current_doctor(
 
 # 3. request -> access_token, refresh_token(JwtTokenDTO)
 # - 모바일(Bearer)은 refresh_token 쿠키가 없어 None이다.
-#   로그아웃은 user_id로 redis의 refresh_token을 지우므로 None이어도 충분하다.
+#   로그아웃은 access_token의 세션 id로 그 세션을 지우므로 None이어도 충분하다.
 def get_tokens(request: Request) -> JwtTokenDTO:
     access_token = get_access_token_from_request(request)
     refresh_token = request.cookies.get("refresh_token")
