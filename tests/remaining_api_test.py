@@ -23,7 +23,9 @@ from jose import jwt  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 from doctor_api_test import app, AsyncSessionLocal, KST, results, check, token_for, scalar  # noqa: E402
 from app.infrastructure.redis import redis_client  # noqa: E402
-from app.service.auth_service import TOKEN_BLACKLIST_PREFIX, REFRESH_TOKEN_PREFIX, OAUTH_STATE_PREFIX  # noqa: E402
+from app.api import auth_api  # noqa: E402
+from app.service.auth_service import AuthService, TOKEN_BLACKLIST_PREFIX, REFRESH_SESSION_PREFIX, OAUTH_STATE_PREFIX  # noqa: E402
+from app.repository.redis_repository import RedisRepository  # noqa: E402
 from app.schema.user_schema import UserClaimDTO  # noqa: E402
 from app.util import jwt_token_util  # noqa: E402
 from app.models.admin_model import Admin  # noqa: E402
@@ -77,10 +79,16 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
         check(f"소셜 로그인({provider}): 307 리다이렉트 + state 발급(Redis)",
               r.status_code == 307 and "state=" in r.headers.get("location", "") and after == before + 1,
               (r.status_code, before, after))
+        # state 검증 실패는 JSON 400이 아니라 웹 로그인 화면으로 돌려보낸다. (제공처 호출·토큰 발급 없음 -> 쿠키 없음)
+        login_failed = f"{auth_api.FRONTEND_URL.rstrip('/')}/login?error=login_failed"
         r = await c.get(f"/auth/{provider}/callback", params={"code": "x", "state": "forged-state"}, follow_redirects=False)
-        check(f"소셜 콜백({provider}): 위조 state -> 400 (외부 호출 전에 차단)", r.status_code == 400, r.status_code)
+        check(f"소셜 콜백({provider}): 위조 state -> 307 /login?error=login_failed (외부 호출 전에 차단)",
+              r.status_code == 307 and r.headers.get("location") == login_failed and not r.headers.get_list("set-cookie"),
+              (r.status_code, r.headers.get("location")))
         r = await c.get(f"/auth/{provider}/callback", params={"code": "x"}, follow_redirects=False)
-        check(f"소셜 콜백({provider}): state 없음 -> 400", r.status_code == 400, r.status_code)
+        check(f"소셜 콜백({provider}): state 없음 -> 307 /login?error=login_failed",
+              r.status_code == 307 and r.headers.get("location") == login_failed and not r.headers.get_list("set-cookie"),
+              (r.status_code, r.headers.get("location")))
     # 테스트가 만든 state 정리
     async for k in redis_client.scan_iter(f"{OAUTH_STATE_PREFIX}*"):
         ttl = await redis_client.ttl(k)
@@ -106,17 +114,18 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     check("재발급: refresh 쿠키 없음 -> 401", r.status_code == 401, r.status_code)
     r = await c.post("/auth/refresh", cookies={"refresh_token": "garbage"})
     check("재발급: 잘못된 refresh -> 401", r.status_code == 401, r.status_code)
-    refresh_p2 = jwt_token_util.generate_refresh_token(claims_of(p2))
-    r = await c.post("/auth/refresh", cookies={"refresh_token": refresh_p2})
-    check("재발급: 서명은 맞지만 Redis에 없는 refresh -> 401", r.status_code == 401, r.status_code)
-    await redis_client.set(f"{REFRESH_TOKEN_PREFIX}{p2.id}", refresh_p2, ex=600)
-    r = await c.post("/auth/refresh", cookies={"refresh_token": refresh_p2})
+    unsaved = jwt_token_util.generate_refresh_token(claims_of(p2), "no-session", now + timedelta(minutes=10))
+    r = await c.post("/auth/refresh", cookies={"refresh_token": unsaved})
+    check("재발급: 서명은 맞지만 Redis에 세션이 없는 refresh -> 401", r.status_code == 401, r.status_code)
+    session_tokens = await AuthService(RedisRepository(redis_client), None)._create_session(claims_of(p2), "web", 600)
+    r = await c.post("/auth/refresh", cookies={"refresh_token": session_tokens.refresh_token})
+    refresh_p2 = r.cookies.get("refresh_token")  # 재발급하면 refresh도 바뀐다 (회전)
     new_access = r.cookies.get("access_token")
     check("재발급: Redis에 저장된 refresh -> 200 + access_token 쿠키", r.status_code == 200 and new_access, r.status_code)
     s, d = await call("GET", "/users/me", cookies={"access_token": new_access})
     check("재발급: 새 access_token으로 /users/me -> 200", s == 200 and d["id"] == p2.id, s)
     s, _ = await call("GET", "/users/me", cookies={"access_token": refresh_p2})
-    check("[관찰] refresh_token을 access_token 자리에 넣어도 인증 통과 (토큰 종류 구분 없음)", s == 200, s)
+    check("토큰: refresh_token을 access_token 자리에 넣으면 401 (토큰 종류 구분)", s == 401, s)
 
     # 로그아웃
     logout_access = token_for(p2, extra_seconds=7)
@@ -124,9 +133,9 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     set_cookie = r.headers.get_list("set-cookie")
     check("로그아웃: 200 + 쿠키 2개 삭제",
           r.status_code == 200 and sum('access_token=""' in h or 'refresh_token=""' in h for h in set_cookie) == 2, set_cookie)
-    check("로그아웃: 블랙리스트 등록 + refresh 키 삭제",
+    check("로그아웃: 블랙리스트 등록 + 세션 키 삭제",
           await redis_client.exists(f"{TOKEN_BLACKLIST_PREFIX}{logout_access}")
-          and not await redis_client.exists(f"{REFRESH_TOKEN_PREFIX}{p2.id}"), "")
+          and not [k async for k in redis_client.scan_iter(f"{REFRESH_SESSION_PREFIX}{p2.id}:*")], "")
     s, _ = await call("GET", "/users/me", cookies={"access_token": logout_access})
     check("로그아웃: 같은 access_token 재사용 -> 401", s == 401, s)
     r = await c.post("/auth/refresh", cookies={"refresh_token": refresh_p2})

@@ -51,7 +51,7 @@ def check(name: str, ok: bool, detail="") -> None:
 def token_for(user: User) -> str:
     claims = UserClaimDTO(id=user.id, email=user.email, role=user.role, social_provider=user.social_provider).model_dump(mode="json")
     exp = datetime.now(timezone.utc) + timedelta(days=1)
-    return jwt.encode({**claims, "exp": exp}, jwt_token_util.SECRET_KEY, algorithm=jwt_token_util.ALGORITHM)
+    return jwt.encode({**claims, "typ": jwt_token_util.TOKEN_TYPE_ACCESS, "exp": exp}, jwt_token_util.SECRET_KEY, algorithm=jwt_token_util.ALGORITHM)
 
 
 # ===== 테스트 데이터 =====

@@ -17,7 +17,7 @@
      취소(code 없음) -> error=cancelled, 이메일 없음 -> error=social_info_missing
   5) 코드 교환 1회용 (두 번째 401), 없는 코드 401
   6) Bearer 헤더 인증 (get_current_user, get_optional_user, 쿠키 우선), 로그아웃
-  7) refresh: body의 refreshToken, 쿠키 방식 그대로. 실패하면 access·refresh 쿠키 삭제 (웹 / <-> /login 무한 이동 방지)
+  7) refresh: body의 refreshToken, 쿠키 방식 그대로. (세션·회전은 auth_session_api_test.py) 실패하면 access·refresh 쿠키 삭제 (웹 / <-> /login 무한 이동 방지)
   8) 토큰 만료: access 30분, refresh 14일 (JWT exp, 쿠키 max_age, redis TTL이 상수와 같음)
   9) 제공처 응답 실패: 토큰 4xx·access_token 없음, 사용자 정보 4xx·JSON 아님, 네트워크 오류, 사용자 번호 없음
      -> login_failed, 회원 안 만듦, 로그에 제공처·단계·상태만 (코드·토큰·이메일 없음), 제한 시간 10초
@@ -25,6 +25,7 @@
      -> 제공처 로그인 주소·state의 callbackUri·토큰 요청 redirect_uri가 같은 값. 앱용이 비었거나 옛 state면 웹용
 """
 import asyncio
+import hashlib
 import json
 import logging
 import sys
@@ -44,7 +45,7 @@ from app.infrastructure.redis import redis_client  # noqa: E402
 from app.api import auth_api  # noqa: E402
 from app.service import auth_service as auth_service_module  # noqa: E402
 from app.service.auth_service import (  # noqa: E402
-    AuthService, OAUTH_STATE_PREFIX, OAUTH_MOBILE_CODE_PREFIX, REFRESH_TOKEN_PREFIX, TOKEN_BLACKLIST_PREFIX
+    AuthService, OAUTH_STATE_PREFIX, OAUTH_MOBILE_CODE_PREFIX, REFRESH_SESSION_PREFIX, TOKEN_BLACKLIST_PREFIX
 )
 from app.repository.redis_repository import RedisRepository  # noqa: E402
 from app.dependencie.auth_dependency import get_access_token_from_request  # noqa: E402
@@ -72,6 +73,17 @@ token_requests: list[dict] = []
 MOBILE_CALLBACK = {p: f"https://mobileauth-test.example/auth/{p}/callback" for p in ("google", "kakao", "naver")}
 # 테스트가 만든 redis 키 (정리용)
 created_keys: set[str] = set()
+# 세션을 만든 테스트 회원 (정리 때 모든 세션 삭제)
+created_user_ids: set[int] = set()
+
+
+# 그 회원의 세션 {세션 키: 세션 값}
+async def sessions_of(user_id) -> dict[str, dict]:
+    return {k: await redis_client.hgetall(k) async for k in redis_client.scan_iter(f"{REFRESH_SESSION_PREFIX}{user_id}:*")}
+
+
+def sha256(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 # auth_api의 httpx.AsyncClient 대신 쓰는 가짜 클라이언트 (토큰 요청 -> 가짜 토큰, 사용자 정보 -> fake_userinfo)
@@ -254,7 +266,7 @@ async def run(c: httpx.AsyncClient) -> None:
               and (("secure" in lower) == auth_api.COOKIE_SECURE), value)
     web_user_id = await scalar("SELECT id FROM users WHERE social_id = 'mobileauth-web'")
     if web_user_id:
-        created_keys.add(f"{REFRESH_TOKEN_PREFIX}{web_user_id}")
+        created_user_ids.add(web_user_id)
     check("웹 콜백: 회원 가입됨", bool(web_user_id), web_user_id)
     check("만료: 상수가 access 30분, refresh 14일",
           ACCESS_TOKEN_EXPIRE_SECONDS == 60 * 30 and REFRESH_TOKEN_EXPIRE_SECONDS == 60 * 60 * 24 * 14)
@@ -263,8 +275,12 @@ async def run(c: httpx.AsyncClient) -> None:
     check("만료: 웹 access JWT exp 30분", bool(web_access) and near(seconds_left(web_access), ACCESS_TOKEN_EXPIRE_SECONDS))
     check("만료: 웹 refresh JWT exp 14일",
           bool(web_refresh_token) and near(seconds_left(web_refresh_token), REFRESH_TOKEN_EXPIRE_SECONDS))
-    ttl = await redis_client.ttl(f"{REFRESH_TOKEN_PREFIX}{web_user_id}")
-    check("만료: redis refresh TTL 14일", near(ttl, REFRESH_TOKEN_EXPIRE_SECONDS), ttl)
+    web_sessions = await sessions_of(web_user_id)
+    ttl = await redis_client.ttl(next(iter(web_sessions), "none"))
+    check("만료: redis 세션 TTL 14일", len(web_sessions) == 1 and near(ttl, REFRESH_TOKEN_EXPIRE_SECONDS), ttl)
+    check("세션: refresh 원문이 아니라 해시만 저장, client=web",
+          [(v.get("hash"), v.get("client")) for v in web_sessions.values()] == [(sha256(web_refresh_token), "web")],
+          web_sessions)
     c.cookies.clear()
     r = await callback("google", code="provider-code", state=state)
     check("웹 콜백: 같은 state 재사용 -> /login?error=login_failed", is_redirect(r, web_login_error("login_failed")),
@@ -300,7 +316,7 @@ async def run(c: httpx.AsyncClient) -> None:
     check("모바일 콜백: 코드 만료 1분", 0 < ttl <= 60, ttl)
     mobile_user_id = await scalar("SELECT id FROM users WHERE social_id = 'mobileauth-mobile'")
     if mobile_user_id:
-        created_keys.add(f"{REFRESH_TOKEN_PREFIX}{mobile_user_id}")
+        created_user_ids.add(mobile_user_id)
     check("모바일 콜백: 회원 가입됨", bool(mobile_user_id), mobile_user_id)
 
     _, _, state = await start("kakao", client="mobile", redirect_uri=MOBILE_REDIRECT)
@@ -343,7 +359,7 @@ async def run(c: httpx.AsyncClient) -> None:
     await callback("google", code="provider-code", state=state)  # 앱으로 가입
     doctor_id = await scalar("SELECT id FROM users WHERE social_id = 'mobileauth-doctor'")
     if doctor_id:
-        created_keys.add(f"{REFRESH_TOKEN_PREFIX}{doctor_id}")
+        created_user_ids.add(doctor_id)
     async with AsyncSessionLocal() as db:
         await db.execute(text("UPDATE users SET role = 'doctor' WHERE social_id = 'mobileauth-doctor'"))
         await db.commit()
@@ -352,13 +368,13 @@ async def run(c: httpx.AsyncClient) -> None:
     check("웹 콜백: role=doctor면 가입한 곳이 app이어도 허용 -> FRONTEND_URL",
           r.status_code == 307 and r.headers.get("location") == auth_api.FRONTEND_URL, r.headers.get("location"))
     c.cookies.clear()
-    web_refresh = await redis_client.get(f"{REFRESH_TOKEN_PREFIX}{doctor_id}")
+    web_refresh = await sessions_of(doctor_id)
     _, _, state = await start("google", client="mobile", redirect_uri=MOBILE_REDIRECT)
     r = await callback("google", code="provider-code", state=state)
     check("모바일 콜백: 의사 계정 -> redirect_uri?error=doctor_account",
           r.status_code == 307 and r.headers.get("location") == f"{MOBILE_REDIRECT}?error=doctor_account", r.headers.get("location"))
-    check("모바일 콜백: 의사 계정은 웹 refresh_token을 덮어쓰지 않음",
-          bool(web_refresh) and await redis_client.get(f"{REFRESH_TOKEN_PREFIX}{doctor_id}") == web_refresh)
+    check("모바일 콜백: 의사 계정은 세션을 만들거나 바꾸지 않음",
+          bool(web_refresh) and await sessions_of(doctor_id) == web_refresh)
 
     redirect_with_query = f"{MOBILE_REDIRECT}?from=test"
     _, _, state = await start("naver", client="mobile", redirect_uri=redirect_with_query)
@@ -488,7 +504,7 @@ async def run(c: httpx.AsyncClient) -> None:
     for key in [f"cb-{k}-{p}" for k in ("web", "mobile") for p in ("google", "kakao", "naver")] + ["cb-nomobile", "cb-old-0", "cb-old-1"]:
         user_id = await scalar(f"SELECT id FROM users WHERE social_id = 'mobileauth-{key}'")
         if user_id:
-            created_keys.add(f"{REFRESH_TOKEN_PREFIX}{user_id}")
+            created_user_ids.add(user_id)
 
     # 카카오·네이버 성공: 사용자 번호를 문자열로 저장 (값 꺼내기가 제공처 응답 모양과 맞는지)
     c.cookies.clear()
@@ -502,7 +518,7 @@ async def run(c: httpx.AsyncClient) -> None:
     for social_id in ("mobileauth-kakao", "mobileauth-naver"):
         user_id = await scalar(f"SELECT id FROM users WHERE social_id = '{social_id}'")
         if user_id:
-            created_keys.add(f"{REFRESH_TOKEN_PREFIX}{user_id}")
+            created_user_ids.add(user_id)
         check(f"{social_id}: 회원 가입됨", bool(user_id), user_id)
     c.cookies.clear()
 
@@ -514,8 +530,10 @@ async def run(c: httpx.AsyncClient) -> None:
           r.status_code == 200 and bool(access_token) and bool(refresh_token), r.text)
     check("코드 교환: 쿠키를 굽지 않음", not r.headers.get_list("set-cookie"), r.headers.get_list("set-cookie"))
     check("코드 교환: 교환 후 redis 키 삭제", not await redis_client.exists(code_key))
-    saved_refresh = await redis_client.get(f"{REFRESH_TOKEN_PREFIX}{mobile_user_id}")
-    check("코드 교환: refresh_token이 redis에 저장된 값과 같음", saved_refresh == refresh_token)
+    mobile_sessions = await sessions_of(mobile_user_id)
+    check("코드 교환: refresh_token 해시가 redis 세션(client=mobile)에 저장됨",
+          [(v.get("hash"), v.get("client")) for v in mobile_sessions.values()] == [(sha256(refresh_token), "mobile")],
+          mobile_sessions)
     r = await c.post("/auth/mobile/token", json={"code": code})
     check("코드 교환: 같은 코드 두 번째 -> 401",
           r.status_code == 401 and r.json().get("detail") == "exchange_mobile_login_code 유효하지 않은 코드", r.text)
@@ -559,6 +577,8 @@ async def run(c: httpx.AsyncClient) -> None:
     check("만료: 재발급 access 쿠키 max-age 30분",
           f"max-age={ACCESS_TOKEN_EXPIRE_SECONDS}" in refresh_cookie.lower(), refresh_cookie)
     check("refresh(body): 쿠키 굽기는 그대로", any(v.startswith("access_token=") for v in r.headers.get_list("set-cookie")))
+    check("refresh(body): 모바일 회전 꺼짐(기본) -> data.refreshToken은 보낸 값 그대로",
+          data.get("refreshToken") == refresh_token, data.get("refreshToken"))
     c.cookies.clear()  # 재발급 응답이 구운 access_token 쿠키
     r = await c.post("/auth/refresh")
     check("refresh: 쿠키·body 없음 -> 401", r.status_code == 401, r.status_code)
@@ -586,7 +606,7 @@ async def run(c: httpx.AsyncClient) -> None:
     check("Bearer 로그아웃: 200", r.status_code == 200, r.text)
     ttl = await redis_client.ttl(f"{TOKEN_BLACKLIST_PREFIX}{access_token}")
     check("만료: 블랙리스트 TTL = access 30분", near(ttl, ACCESS_TOKEN_EXPIRE_SECONDS), ttl)
-    check("Bearer 로그아웃: redis refresh_token 삭제", not await redis_client.exists(f"{REFRESH_TOKEN_PREFIX}{mobile_user_id}"))
+    check("Bearer 로그아웃: 그 세션 삭제", not await sessions_of(mobile_user_id))
     r = await c.get("/consents/me", headers=bearer)
     check("Bearer 로그아웃: 같은 토큰 -> 401 (블랙리스트)", r.status_code == 401, r.status_code)
     r = await c.post("/auth/refresh", json={"refreshToken": refresh_token})
@@ -622,6 +642,8 @@ async def main() -> int:
             await delete_test_users()
             if created_keys:
                 await redis_client.delete(*created_keys)
+            for user_id in created_user_ids:
+                await AuthService(RedisRepository(redis_client), None).revoke_all_sessions(user_id)
             left = await scalar("SELECT count(*) FROM users WHERE social_id LIKE 'mobileauth-%'")
             print(f"\n정리: 테스트 회원·redis 키 {len(created_keys)}개 삭제, 남은 테스트 회원 {left}명")
 
