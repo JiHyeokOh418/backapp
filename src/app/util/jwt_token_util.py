@@ -44,7 +44,7 @@ def generate_refresh_token(user_claim: UserClaimDTO, session_id: str, expires_at
 
 def _decode(token: str, token_type: str) -> dict:
     payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
-    # typ가 없으면(이 배포 전 형식) 거부한다 -> 다시 로그인
+    # typ가 없으면(이 배포 전 형식) access·refresh 모두 거부한다 -> 배포 직후 기존 사용자는 즉시 다시 로그인
     if payload.get("typ") != token_type:
         raise JWTError("토큰 종류가 다릅니다.")
     return payload

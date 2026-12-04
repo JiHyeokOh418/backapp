@@ -30,7 +30,7 @@ def get_access_token_from_request(request: Request) -> str | None:
 # 토큰을 디코드해서 payload가 필요하다.
 # 한 번에 처리하자!
 # 1. request -> access_token -> 블랙리스트 확인 -> decode -> user_claims
-# - refresh 토큰이나 이 배포 전 형식(typ 없음) 토큰은 parse_token이 거부한다 -> 401
+# - refresh 토큰이나 이 배포 전 형식(typ 없음) 토큰은 parse_token이 거부한다 -> 401 (배포 직후 기존 사용자는 즉시 다시 로그인)
 async def get_current_user(
     request: Request,
     auth_service: AuthService = Depends(get_auth_service)
