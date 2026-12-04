@@ -13,7 +13,7 @@ from app.enums.item_enum import ItemCategory, ItemOwnershipType
 from app.enums.common_enum import Season
 from app.enums.expression_enum import ExpressionCategory
 from app.enums.care_action_log_enum import CareActionLogActionType
-from app.util.date_util import today_kst, now_kst
+from app.util.date_util import today_kst, now_kst, service_day
 from app.schema.myroom_schema import (
     PositionResponseDTO,
     FlowerSummaryResponseDTO,
@@ -588,7 +588,9 @@ class MyroomService:
     async def play(self, user_id: int) -> InteractionResponseDTO:
         character = await self._lock_character_or_404(user_id)
         now, today = now_kst(), today_kst()
-        count = await self.repo.count_actions_on(user_id, CareActionLogActionType.PLAY, today)
+        # 하루 횟수는 서비스 하루(DAY_RESET_HOUR 기준)로 센다. 새벽 1시 놀아주기는 전날 횟수에 들어간다.
+        play_day = service_day(now)
+        count = await self.repo.count_actions_on(user_id, CareActionLogActionType.PLAY, play_day)
         if count >= PLAY_DAILY_LIMIT:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
@@ -600,7 +602,7 @@ class MyroomService:
         exp = round(PLAY_BASE_EXP * 1.0)
         gained = await self._gain_exp(character, exp, now, today)
         await self.repo.add_care_action_log(CareActionLog(
-            user_id=user_id, action_type=CareActionLogActionType.PLAY, action_date=today, exp_gain=exp
+            user_id=user_id, action_type=CareActionLogActionType.PLAY, action_date=play_day, exp_gain=exp
         ))
         await self.repo.commit()
         response = self._to_interaction_response(
