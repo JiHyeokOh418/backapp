@@ -250,7 +250,7 @@ async def logout(
     response_model=ApiResponseDTO[MobileAccessTokenResponseDTO],
     responses={
         401: {
-            "description": "Refresh Token 만료 또는 로그아웃된 토큰",
+            "description": "Refresh Token 만료, 로그아웃·탈퇴, 이미 교체된 옛 토큰(재사용 -> 세션 끊김), 이 배포 전 형식 토큰",
             "content": {
                 "application/json": {
                     "example": {
@@ -281,20 +281,14 @@ async def refresh(
         _delete_token_cookies(error_response)
         return error_response
 
-    response.set_cookie(
-        key="access_token",
-        value=tokens.access_token,
-        httponly=True,
-        secure=COOKIE_SECURE,
-        samesite="lax",
-        max_age=ACCESS_TOKEN_EXPIRE_SECONDS
-    )
+    # 웹: access·refresh 쿠키를 둘 다 새로 심는다. (refresh는 재발급마다 바뀐다)
+    _set_token_cookies(response, tokens)
 
-    # 웹은 쿠키를 쓰고 data는 무시한다. 모바일은 data.accessToken을 보관한다.
+    # 웹은 쿠키를 쓰고 data는 무시한다. 모바일은 data의 accessToken과 refreshToken을 둘 다 보관한다.
     return ApiResponseDTO(
         success=True,
         message="Access Token 재발급 성공",
-        data=MobileAccessTokenResponseDTO(access_token=tokens.access_token)
+        data=MobileAccessTokenResponseDTO(access_token=tokens.access_token, refresh_token=tokens.refresh_token)
     )
 
 

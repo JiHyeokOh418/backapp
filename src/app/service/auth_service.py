@@ -1,5 +1,6 @@
 import os
 import json
+import logging
 import time
 import hashlib
 import secrets
@@ -17,6 +18,7 @@ from app.schema.user_schema import UserClaimDTO, UserCreateDTO
 from app.enums.user_enum import UserRole, UserSignupChannel
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 TOKEN_BLACKLIST_PREFIX = os.getenv("TOKEN_BLACKLIST_PREFIX", "blacklist:")
 # 로그인 세션 (기기마다 1개)
 # - refresh_session:{user_id}:{session_id} -> 해시 {hash: 현재 refresh의 sha256, client, createdAt, expiresAt}, TTL = 세션 만료까지
@@ -25,6 +27,25 @@ TOKEN_BLACKLIST_PREFIX = os.getenv("TOKEN_BLACKLIST_PREFIX", "blacklist:")
 REFRESH_SESSION_PREFIX = "refresh_session:"
 USER_SESSIONS_PREFIX = "user_sessions:"
 MAX_SESSIONS_PER_USER = int(os.getenv("MAX_SESSIONS_PER_USER", "10"))  # 넘으면 가장 오래된 세션부터 지운다
+
+# refresh 회전 (재발급마다 refresh도 새로 발급, 옛 refresh가 다시 오면 탈취로 보고 그 세션을 끊는다)
+# - refresh_grace:{user_id}:{session_id} -> 방금 발급한 새 토큰 묶음(JSON), TTL = 유예 시간
+#   웹 여러 탭·네트워크 재시도로 옛 토큰이 거의 동시에 다시 오면 같은 묶음을 돌려준다.
+#   (같은 묶음을 돌려주려면 원문이 필요해서 유예 시간 동안만 원문을 둔다)
+REFRESH_GRACE_PREFIX = "refresh_grace:"
+REFRESH_REUSE_GRACE_SECONDS = max(int(os.getenv("REFRESH_REUSE_GRACE_SECONDS", "30")), 1)
+# 모바일 세션도 회전할지. 모바일 앱이 재발급 응답의 refreshToken을 저장하도록 배포된 뒤 true로 바꾼다.
+# (false면 모바일 재발급은 받은 refresh를 그대로 돌려준다. 웹은 쿠키라 항상 회전한다)
+REFRESH_ROTATION_MOBILE = os.getenv("REFRESH_ROTATION_MOBILE", "false").lower() == "true"
+
+# 저장된 해시가 지금 받은 refresh의 해시와 같을 때만 새 해시로 바꾸고 유예 묶음을 저장한다. (동시 재발급 중 한 번만 성공)
+# KEYS: 세션 키, 유예 키 / ARGV: 옛 해시, 새 해시, 새 토큰 묶음 JSON, 유예 시간
+ROTATE_SESSION_SCRIPT = """
+if redis.call('HGET', KEYS[1], 'hash') ~= ARGV[1] then return 0 end
+redis.call('HSET', KEYS[1], 'hash', ARGV[2], 'prevHash', ARGV[1])
+redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[4])
+return 1
+"""
 OAUTH_STATE_PREFIX = os.getenv("OAUTH_STATE_PREFIX", "oauth_state:")
 OAUTH_MOBILE_CODE_PREFIX = os.getenv("OAUTH_MOBILE_CODE_PREFIX", "oauth_mobile_code:")
 
@@ -70,6 +91,10 @@ class AuthService:
     @staticmethod
     def _session_key(user_id: int, session_id: str) -> str:
         return f"{REFRESH_SESSION_PREFIX}{user_id}:{session_id}"
+
+    @staticmethod
+    def _grace_key(user_id: int, session_id: str) -> str:
+        return f"{REFRESH_GRACE_PREFIX}{user_id}:{session_id}"
 
     @staticmethod
     def _hash_token(token: str) -> str:
@@ -133,7 +158,7 @@ class AuthService:
 
     # 세션 1개 삭제 (로그아웃, 재사용 감지, 탈퇴 회원)
     async def revoke_session(self, user_id: int, session_id: str) -> None:
-        await self.redis_repo.delete(self._session_key(user_id, session_id))
+        await self.redis_repo.delete_many(self._session_key(user_id, session_id), self._grace_key(user_id, session_id))
         await self.redis_repo.zrem(f"{USER_SESSIONS_PREFIX}{user_id}", session_id)
 
 
@@ -327,10 +352,12 @@ class AuthService:
         await self.revoke_all_sessions(user_id)
 
 
-    # 토큰 재발급
+    # 토큰 재발급 (회전)
     # - refresh 토큰의 세션이 살아 있고, 저장된 해시와 같아야 한다.
     # - 새 토큰은 DB의 현재 회원 정보로 만든다. (탈퇴 회원 거부, 역할 변경 반영)
-    async def refresh(self, refresh_token: str | None) -> JwtTokenDTO:
+    # - access와 refresh를 둘 다 새로 발급한다. refresh 만료는 처음 로그인 기준 그대로다. (절대 만료)
+    # - 이미 교체된 옛 refresh: 유예 시간 안이면 방금 발급한 묶음을 그대로, 지나면 탈취로 보고 세션 삭제 + 401
+    async def refresh(self, refresh_token: str | None, _retried: bool = False) -> JwtTokenDTO:
         if not refresh_token:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
@@ -343,8 +370,22 @@ class AuthService:
         except Exception:
             raise self._invalid_refresh()
 
-        session = await self.redis_repo.hgetall(self._session_key(claims.id, session_id))
-        if not session or session.get("hash") != self._hash_token(refresh_token):
+        session_key = self._session_key(claims.id, session_id)
+        grace_key = self._grace_key(claims.id, session_id)
+        session = await self.redis_repo.hgetall(session_key)
+        if not session:
+            raise self._invalid_refresh()
+
+        token_hash = self._hash_token(refresh_token)
+        if session.get("hash") != token_hash:
+            if session.get("prevHash") == token_hash:
+                grace_tokens = await self.redis_repo.get(grace_key)
+                if grace_tokens:
+                    return JwtTokenDTO.model_validate_json(grace_tokens)
+
+            # 교체된 refresh가 유예 뒤에 다시 왔다 -> 탈취로 보고 이 세션을 끊는다. (토큰·이메일은 남기지 않는다)
+            logger.warning("refresh 토큰 재사용 감지: user_id=%s -> 세션 삭제", claims.id)
+            await self.revoke_session(claims.id, session_id)
             raise self._invalid_refresh()
 
         user_in_db = await self.user_service.find_active_user(claims.id)
@@ -356,11 +397,31 @@ class AuthService:
             )
 
         new_claims = UserClaimDTO.model_validate(user_in_db, from_attributes=True)
-        return JwtTokenDTO(
-            access_token=generate_access_token(new_claims, session_id),
-            refresh_token=refresh_token,
-            refresh_max_age=max(int(session["expiresAt"]) - int(time.time()), 0)
+        expires_at = int(session["expiresAt"])
+        access_token = generate_access_token(new_claims, session_id)
+        refresh_max_age = max(expires_at - int(time.time()), 0)
+
+        # 회전하지 않는 모바일 세션 (REFRESH_ROTATION_MOBILE=false): refresh는 그대로
+        if session.get("client") == OAUTH_CLIENT_MOBILE and not REFRESH_ROTATION_MOBILE:
+            return JwtTokenDTO(access_token=access_token, refresh_token=refresh_token, refresh_max_age=refresh_max_age)
+
+        new_refresh_token = generate_refresh_token(
+            new_claims, session_id, datetime.fromtimestamp(expires_at, timezone.utc)
         )
+        tokens = JwtTokenDTO(access_token=access_token, refresh_token=new_refresh_token, refresh_max_age=refresh_max_age)
+
+        rotated = await self.redis_repo.eval(
+            ROTATE_SESSION_SCRIPT,
+            [session_key, grace_key],
+            [token_hash, self._hash_token(new_refresh_token), tokens.model_dump_json(), REFRESH_REUSE_GRACE_SECONDS]
+        )
+        if not rotated:
+            # 거의 동시에 온 다른 요청이 먼저 교체했다 -> 한 번 더 보면 유예 묶음을 받는다.
+            if _retried:
+                raise self._invalid_refresh()
+            return await self.refresh(refresh_token, _retried=True)
+
+        return tokens
 
 
     @staticmethod
