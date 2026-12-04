@@ -13,10 +13,11 @@ from app.schema.admin_schema import (
     OwnerAssignRequestDTO,
     OwnerAssignResponseDTO,
 )
+from app.schema.hospital_owner_schema import HospitalDoctorResponseDTO
 from app.api.doctor_verification_api import error_example, NOT_ADMIN
 
 
-# 플랫폼 관리자 (C1, C6~C11) - main.py에서 prefix="/admin"으로 등록한다.
+# 플랫폼 관리자 (C1, C6~C13) - main.py에서 prefix="/admin"으로 등록한다.
 # - 의사 승인 신청 관련 /admin/doctor-verifications/*는 doctor_verification_api.admin_router에 있다.
 # - 정지는 기록·조회만 한다. /doctor/*와 매칭을 막는 연결은 협의 후 별도 작업이다.
 router = APIRouter()
@@ -57,6 +58,39 @@ async def get_hospitals(
 ):
     hospitals = await service.get_hospitals(q, suspended, page.offset, page.limit)
     return ApiResponseDTO(success=True, message="병원 목록 조회 완료", data=hospitals)
+
+
+# C12. 병원 상세 (C6 목록의 한 줄과 같은 값)
+@router.get(
+    "/hospitals/{hospital_id}",
+    summary="병원 상세 (관리자)",
+    response_model=ApiResponseDTO[AdminHospitalResponseDTO],
+    responses={403: NOT_ADMIN, 404: HOSPITAL_NOT_FOUND}
+)
+async def get_hospital(
+    hospital_id: int,
+    admin: AdminClaimDTO = Depends(get_admin),
+    service: AdminService = Depends(get_admin_service)
+):
+    return ApiResponseDTO(success=True, message="병원 상세 조회 완료", data=await service.get_hospital(hospital_id))
+
+
+# C13. 병원 소속 의사 목록 (오너용 B5와 같은 항목·순서, 정지된 병원도 조회)
+# - doctorId(users.id)는 C9·C10 의사 정지·해제, C11 오너 재지정의 doctorId로 그대로 쓴다.
+@router.get(
+    "/hospitals/{hospital_id}/doctors",
+    summary="병원 소속 의사 목록 (관리자)",
+    response_model=ApiResponseDTO[PageResponseDTO[HospitalDoctorResponseDTO]],
+    responses={403: NOT_ADMIN, 404: HOSPITAL_NOT_FOUND}
+)
+async def get_hospital_doctors(
+    hospital_id: int,
+    page: PageRequestDTO = Depends(),
+    admin: AdminClaimDTO = Depends(get_admin),
+    service: AdminService = Depends(get_admin_service)
+):
+    doctors = await service.get_hospital_doctors(hospital_id, page.offset, page.limit)
+    return ApiResponseDTO(success=True, message="병원 소속 의사 목록 조회 완료", data=doctors)
 
 
 # C7. 병원 정지
