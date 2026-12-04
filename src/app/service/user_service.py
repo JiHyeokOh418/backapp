@@ -59,6 +59,11 @@ class UserService:
         return await self.repo.find_user_by_social(social_provider, social_id)
 
 
+    # 관리자인지 (웹 로그인 허용 판단)
+    async def is_admin(self, user_id: int) -> bool:
+        return await self.repo.is_admin(user_id)
+
+
     # 소셜 회원가입 - users와 함께 user_settings, 캐릭터(+위치)를 한 트랜잭션으로 만든다
     async def join(self, user: UserCreateDTO) -> UserClaimDTO:
         first_flower_id = await self.myroom_service.pick_first_flower_id()

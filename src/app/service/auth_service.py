@@ -189,8 +189,9 @@ class AuthService:
 
     # 이 계정이 로그인한 곳(웹/앱)에서 쓸 수 있는지 (가입 전이면 True -> 그곳 계정으로 가입된다)
     # - 앱(mobile): 환자 전용. 의사, 웹으로 가입한 계정(승인 전 의사 신청자 포함)은 막는다.
-    # - 웹(web): 의사 전용. 앱으로 가입한 환자는 막는다. (role=doctor는 가입한 곳과 상관없이 허용)
-    # - 토큰 발급 전에 불러야 한다. 발급하면 redis의 refresh_token이 바뀌어 다른 쪽 세션의 재발급이 끊긴다.
+    # - 웹(web): 의사·관리자 전용. 앱으로 가입한 환자는 막는다.
+    #   (role=doctor 또는 admins에 있는 회원은 가입한 곳과 상관없이 허용)
+    # - 토큰 발급 전에 불러야 한다. (막힌 곳에서는 세션을 만들지 않는다)
     async def can_login_from(self, social_user: SocialLoginRequestDTO, client: str) -> bool:
         user_in_db = await self.user_service.get_user_by_social(
             social_user.social_provider,
@@ -202,7 +203,11 @@ class AuthService:
         if client == OAUTH_CLIENT_MOBILE:
             return user_in_db.role != UserRole.DOCTOR and user_in_db.signup_channel == UserSignupChannel.APP
 
-        return user_in_db.role == UserRole.DOCTOR or user_in_db.signup_channel == UserSignupChannel.WEB
+        return (
+            user_in_db.role == UserRole.DOCTOR
+            or user_in_db.signup_channel == UserSignupChannel.WEB
+            or await self.user_service.is_admin(user_in_db.id)
+        )
 
 
     # 소셜 로그인 (없으면 회원가입)
