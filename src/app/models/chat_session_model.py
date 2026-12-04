@@ -47,7 +47,7 @@ class ChatSession(Base):
         SQLEnum(ChatSessionType, native_enum=False, values_callable=lambda e: [m.value for m in e]),
         nullable=False,
         default=ChatSessionType.COUNSELING
-    )  # counseling=일반 AI 상담, intake=초진 전 사전 문진
+    )  # morning/lunch/evening/night=시간대 세션, assessment=척도 검사(PHQ-9), intake=초진 전 사전 문진, counseling=기존 일반 상담(제거 예정)
 
     __table_args__ = (
         Index(
