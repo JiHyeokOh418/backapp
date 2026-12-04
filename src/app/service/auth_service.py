@@ -26,6 +26,8 @@ TOKEN_BLACKLIST_PREFIX = os.getenv("TOKEN_BLACKLIST_PREFIX", "blacklist:")
 # - refresh 토큰 원문은 저장하지 않는다.
 REFRESH_SESSION_PREFIX = "refresh_session:"
 USER_SESSIONS_PREFIX = "user_sessions:"
+# 관리자가 웹으로 로그인한 세션의 refresh 만료(초). access(30분)와 일반 회원·의사(14일)는 그대로다.
+ADMIN_REFRESH_TOKEN_EXPIRE_SECONDS = int(os.getenv("ADMIN_REFRESH_TOKEN_EXPIRE_SECONDS", str(60 * 60 * 8)))  # 8시간
 MAX_SESSIONS_PER_USER = int(os.getenv("MAX_SESSIONS_PER_USER", "10"))  # 넘으면 가장 오래된 세션부터 지운다
 
 # refresh 회전 (재발급마다 refresh도 새로 발급, 옛 refresh가 다시 오면 탈취로 보고 그 세션을 끊는다)
@@ -332,7 +334,14 @@ class AuthService:
         # 3. 세션 만들기 + JWT 토큰 발급
         # - 가입한 곳(signup_channel)과 로그인한 곳은 같다. (다르면 can_login_from이 먼저 막는다)
         client = OAUTH_CLIENT_MOBILE if signup_channel == UserSignupChannel.APP else OAUTH_CLIENT_WEB
-        return await self._create_session(claims, client, REFRESH_TOKEN_EXPIRE_SECONDS)
+        ttl = REFRESH_TOKEN_EXPIRE_SECONDS
+
+        # 관리자의 웹 로그인: 세션을 짧게 하고 기록을 남긴다. (토큰·이메일·IP는 남기지 않는다)
+        if user_in_db and client == OAUTH_CLIENT_WEB and await self.user_service.is_admin(claims.id):
+            ttl = ADMIN_REFRESH_TOKEN_EXPIRE_SECONDS
+            logger.info("관리자 웹 로그인: user_id=%s provider=%s", claims.id, claims.social_provider.value)
+
+        return await self._create_session(claims, client, ttl)
 
 
     # 로그아웃: 이 세션만 끊는다. (같은 계정의 다른 기기는 그대로)
