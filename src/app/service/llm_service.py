@@ -770,9 +770,13 @@ class LlmService:
 
             # 상태 전이: done은 최종 상태다. 이미 받은 답을 덮어쓰지 않는다.
             # (pending -> done/skipped, skipped -> done/skipped는 허용. 건너뛴 항목도 나중에 답하면 done이 될 수 있다)
+            # - 이미 done인 항목의 변경은 오류로 보지 않고 그 변경만 무시한다. (답변 문장은 그대로 저장)
+            #   턴 전체를 거부하면 재시도에서도 같은 실수를 해 답변이 사라지는(502) 일이 있었다.
+            #   저장 단계(_apply_checklist_changes)와 종료 판정(_end_blockers)도 done 항목 변경은 건너뛴다.
             if not self._is_allowed_transition(checklist.status):
-                errors.append(
-                    f"item_id {item_id}는 이미 done인 항목입니다. 이미 done인 항목은 checklist_changes에 넣지 마세요."
+                logger.info(
+                    "이미 done인 체크리스트 항목 변경을 무시합니다. (session_id=%s, item_id=%s)",
+                    session_id, item_id,
                 )
                 continue
 
@@ -825,7 +829,7 @@ class LlmService:
 
     # 5-3-3. 검증 내부: 종료를 막는 사유 목록 (비어 있으면 종료 가능, 순수 함수)
     # - 프롬프트 스냅샷에 이번 출력의 checklist_changes를 덮어써서 "이번 턴이 저장된 뒤"의 상태로 판단한다.
-    #   (이미 done인 항목은 바뀌지 않는다. 잘못된 변경은 위의 검증에서 따로 오류가 된다)
+    #   (이미 done인 항목은 바뀌지 않는다. 그 변경은 무시하고, 그 밖의 잘못된 변경은 위의 검증에서 따로 오류가 된다)
     # - 완료 규칙은 _is_required_item_closed를 _is_checklist_complete(저장 시 최종 확인)와 함께 쓴다.
     @classmethod
     def _end_blockers(
