@@ -23,6 +23,7 @@ from jose import jwt  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 from doctor_api_test import app, AsyncSessionLocal, KST, results, check, token_for, scalar  # noqa: E402
 from app.infrastructure.redis import redis_client  # noqa: E402
+from app.api import auth_api  # noqa: E402
 from app.service.auth_service import AuthService, TOKEN_BLACKLIST_PREFIX, REFRESH_SESSION_PREFIX, OAUTH_STATE_PREFIX  # noqa: E402
 from app.repository.redis_repository import RedisRepository  # noqa: E402
 from app.schema.user_schema import UserClaimDTO  # noqa: E402
@@ -78,10 +79,16 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
         check(f"소셜 로그인({provider}): 307 리다이렉트 + state 발급(Redis)",
               r.status_code == 307 and "state=" in r.headers.get("location", "") and after == before + 1,
               (r.status_code, before, after))
+        # state 검증 실패는 JSON 400이 아니라 웹 로그인 화면으로 돌려보낸다. (제공처 호출·토큰 발급 없음 -> 쿠키 없음)
+        login_failed = f"{auth_api.FRONTEND_URL.rstrip('/')}/login?error=login_failed"
         r = await c.get(f"/auth/{provider}/callback", params={"code": "x", "state": "forged-state"}, follow_redirects=False)
-        check(f"소셜 콜백({provider}): 위조 state -> 400 (외부 호출 전에 차단)", r.status_code == 400, r.status_code)
+        check(f"소셜 콜백({provider}): 위조 state -> 307 /login?error=login_failed (외부 호출 전에 차단)",
+              r.status_code == 307 and r.headers.get("location") == login_failed and not r.headers.get_list("set-cookie"),
+              (r.status_code, r.headers.get("location")))
         r = await c.get(f"/auth/{provider}/callback", params={"code": "x"}, follow_redirects=False)
-        check(f"소셜 콜백({provider}): state 없음 -> 400", r.status_code == 400, r.status_code)
+        check(f"소셜 콜백({provider}): state 없음 -> 307 /login?error=login_failed",
+              r.status_code == 307 and r.headers.get("location") == login_failed and not r.headers.get_list("set-cookie"),
+              (r.status_code, r.headers.get("location")))
     # 테스트가 만든 state 정리
     async for k in redis_client.scan_iter(f"{OAUTH_STATE_PREFIX}*"):
         ttl = await redis_client.ttl(k)
