@@ -30,6 +30,7 @@ def get_access_token_from_request(request: Request) -> str | None:
 # 토큰을 디코드해서 payload가 필요하다.
 # 한 번에 처리하자!
 # 1. request -> access_token -> 블랙리스트 확인 -> decode -> user_claims
+# - refresh 토큰이나 이 배포 전 형식(typ 없음) 토큰은 parse_token이 거부한다 -> 401 (배포 직후 기존 사용자는 즉시 다시 로그인)
 async def get_current_user(
     request: Request,
     auth_service: AuthService = Depends(get_auth_service)
@@ -63,7 +64,7 @@ async def get_current_user(
 # 2. 의사 전용 API: get_current_user + role == doctor 확인 -> 아니면 403
 # - role은 JWT에 담겨 있어 DB 조회 없이 확인한다.
 # - 관리자가 의사 승인(POST /admin/doctor-verifications/{id}/approve)하면 users.role=doctor가 된다.
-#   토큰의 role은 로그인할 때 정해지므로 승인 후 다시 로그인해야 doctor로 바뀐다. (팀 결정)
+#   토큰 재발급(/auth/refresh)은 DB의 현재 role로 토큰을 만들므로, 승인 후 재발급하면 doctor로 바뀐다.
 async def get_current_doctor(
     current_user: UserClaimDTO = Depends(get_current_user)
 ) -> UserClaimDTO:
@@ -78,7 +79,7 @@ async def get_current_doctor(
 
 # 3. request -> access_token, refresh_token(JwtTokenDTO)
 # - 모바일(Bearer)은 refresh_token 쿠키가 없어 None이다.
-#   로그아웃은 user_id로 redis의 refresh_token을 지우므로 None이어도 충분하다.
+#   로그아웃은 access_token의 세션 id로 그 세션을 지우므로 None이어도 충분하다.
 def get_tokens(request: Request) -> JwtTokenDTO:
     access_token = get_access_token_from_request(request)
     refresh_token = request.cookies.get("refresh_token")

@@ -98,7 +98,7 @@ async def withdraw(
     auth_service: AuthService = Depends(get_auth_service)
 ):
     await user_service.withdraw(current_user.id)
-    await auth_service.logout(current_user.id, tokens)
+    await auth_service.logout_all(current_user.id, tokens)  # 모든 기기의 세션을 끊는다
 
     response.delete_cookie("access_token")
     response.delete_cookie("refresh_token")

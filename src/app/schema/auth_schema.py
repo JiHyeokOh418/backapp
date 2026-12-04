@@ -12,10 +12,12 @@ class SocialLoginRequestDTO(BaseModel):
     name: str | None = None  # 제공자가 준 이름 (동의하지 않았거나 없으면 None)
 
 
-# 쿠키에서 꺼낸 토큰 묶음
+# 쿠키에서 꺼낸 토큰 묶음 / 발급한 토큰 묶음
+# - refresh_max_age: 발급할 때만. 세션 만료까지 남은 초 (refresh_token 쿠키 max_age)
 class JwtTokenDTO(BaseModel):
     access_token: str | None = None
     refresh_token: str | None = None
+    refresh_max_age: int | None = None
 
 
 # 모바일 앱: 딥링크로 받은 1회용 코드 -> 토큰 교환 요청 (POST /auth/mobile/token)
@@ -37,5 +39,8 @@ class RefreshRequestDTO(BaseDTO):
 
 
 # 토큰 재발급 응답 data (웹은 쿠키를 쓰고 data는 무시한다)
+# - refresh_token: 재발급마다 새 값으로 바뀐다(회전). 앱은 둘 다 저장해야 한다.
+#   (REFRESH_ROTATION_MOBILE=false인 동안 모바일은 보낸 값과 같다)
 class MobileAccessTokenResponseDTO(BaseDTO):
     access_token: str
+    refresh_token: str

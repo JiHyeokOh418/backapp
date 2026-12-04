@@ -27,7 +27,7 @@ from app.service.myroom_service import MyroomService  # noqa: E402
 from app.service.point_service import PointService  # noqa: E402
 from app.repository.myroom_repository import MyroomRepository  # noqa: E402
 from app.repository.point_repository import PointRepository  # noqa: E402
-from app.service.auth_service import AuthService, REFRESH_TOKEN_PREFIX, clean_social_name  # noqa: E402
+from app.service.auth_service import AuthService, clean_social_name  # noqa: E402
 from app.schema.auth_schema import SocialLoginRequestDTO  # noqa: E402
 from app.enums.user_enum import UserSocialProvider  # noqa: E402
 import seed_doctor_test_data as seed_module  # noqa: E402
@@ -114,9 +114,11 @@ async def main() -> int:
         async with AsyncSessionLocal() as db:
             await seed_module.reset(db)
         if created_ids:
-            await redis_client.delete(*[f"{REFRESH_TOKEN_PREFIX}{i}" for i in created_ids])
+            sessions = AuthService(RedisRepository(redis_client), None)
+            for i in created_ids:
+                await sessions.revoke_all_sessions(i)
         left = await scalar("SELECT count(*) FROM users WHERE social_id LIKE 'signup-%'")
-        print(f"\n정리: 테스트 회원·refresh_token 키 삭제, 남은 테스트 회원 {left}명")
+        print(f"\n정리: 테스트 회원·세션 키 삭제, 남은 테스트 회원 {left}명")
         await redis_client.aclose()
 
     failed = [r for r in results if not r[1]]

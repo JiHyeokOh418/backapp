@@ -5,6 +5,7 @@ from fastapi import Depends
 
 # 모델, ORM
 from app.models.user_model import User
+from app.models.admin_model import Admin
 from app.models.care_request_model import CareRequest
 from app.models.care_relation_model import CareRelation
 from app.models.appointment_model import Appointment
@@ -25,7 +26,7 @@ from app.enums.doctor_verification_enum import DoctorVerificationStatus
 from app.repository.care_request_repository import ACTIVE_STATUSES
 from app.repository.consent_repository import select_latest_consents
 from app.schema.user_schema import UserCreateDTO, UserClaimDTO
-from sqlalchemy import insert, select, update, delete, func
+from sqlalchemy import insert, select, update, delete, func, exists
 
 KST = timezone(timedelta(hours=9)) # UTC+9
 
@@ -66,6 +67,13 @@ class UserRepository:
         result = await self.db.execute(query)
         found_user = result.scalar_one_or_none()
         return found_user
+
+
+    # 관리자인지 (admins에 이 회원이 있는지)
+    # - 관리자 API 권한(get_admin)은 doctor_verification_repository.find_admin_id로 따로 본다.
+    async def is_admin(self, user_id: int) -> bool:
+        result = await self.db.execute(select(exists().where(Admin.user_id == user_id)))
+        return bool(result.scalar())
 
 
     # 2. 회원 정보 조회(social_provider, social_id) - 소셜 로그인용
