@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 from dataclasses import replace
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, NoReturn
 
@@ -27,6 +27,7 @@ from app.service.rag_service import RagService, get_rag_service
 from app.service.care_notice_service import CareNoticeService, get_care_notice_service
 from app.service.care_task_service import CareTaskService, get_care_task_service
 from app.enums.mission_enum import CHAT_MISSION_ID
+from app.util.date_util import service_day, service_day_range
 from app.ml.emotion_analysis import EmotionAnalyzer, get_emotion_analyzer
 from app.models.chat_session_model import ChatSession
 from app.models.message_model import Message
@@ -1379,7 +1380,8 @@ class LlmService:
 
 
     # 8. 스케줄러: 일일 세션 자동 생성 (모든 환자 일괄, 한 트랜잭션)
-    # - 오늘(KST) 00:00 ~ 내일 00:00 접속 가능한 세션을, 오늘 기간에 세션이 없는 환자 모두에게 만든다.
+    # - 서비스 하루(오늘 DAY_RESET_HOUR시 ~ 내일 DAY_RESET_HOUR시, 기본 04시) 동안 접속 가능한 세션을,
+    #   그 기간에 세션이 없는 환자 모두에게 만든다. (date_util.service_day_range)
     #   반복 실행해도 이미 세션이 있는 환자는 빠지므로 중복 생성되지 않는다. (서버가 00시에 꺼져 있었거나 낮에 가입한 환자도 채워진다)
     # - 상담 종류는 환자 개개인의 PHQ-9 접속 이력으로 정한다.
     #   PHQ-9: 접속한 PHQ-9 상담이 없거나(신규 환자 첫 상담), 마지막 접속일부터 PHQ_INTERVAL_DAYS 이상 지났으면
@@ -1417,15 +1419,16 @@ class LlmService:
             missed_count = await self.repo.expire_scheduled_sessions(now)
 
             # (3) 오늘 세션 생성
-            day_start = datetime.combine(now.date(), time.min, tzinfo=KST)
-            day_end = day_start + timedelta(days=1)
+            # 서비스 하루 [오늘 DAY_RESET_HOUR시, 내일 DAY_RESET_HOUR시) (date_util.service_day_range)
+            today = service_day(now)
+            day_start, day_end = service_day_range(today)
             phq_count = 0
             basic_count = 0
 
             user_ids = await self.repo.find_patient_ids_without_session(day_start, day_end)
             if user_ids:
                 last_attended = await self.repo.find_last_attended_at_by_user(user_ids, PHQ_COUNSEL_CHECKLIST)
-                phq_users = [u for u in user_ids if self._is_phq_due(now.date(), last_attended.get(u))]
+                phq_users = [u for u in user_ids if self._is_phq_due(today, last_attended.get(u))]
                 phq_user_set = set(phq_users)
                 basic_users = [u for u in user_ids if u not in phq_user_set]
 
@@ -1449,12 +1452,14 @@ class LlmService:
 
     # 8-1. 일일 세션 내부: 이 환자에게 오늘 PHQ-9를 줄 차례인지 (순수 함수)
     # - last_attended_at: 그 환자가 마지막으로 접속한 PHQ-9 상담의 started_at (없으면 None -> 신규 환자, PHQ-9)
-    # - 접속일(KST 날짜)부터 PHQ_INTERVAL_DAYS 이상 지났으면 PHQ-9
+    # - today: 오늘의 서비스 하루 (DAY_RESET_HOUR 기준)
+    # - 접속일(서비스 하루)부터 PHQ_INTERVAL_DAYS 이상 지났으면 PHQ-9
+    #   (새벽 1시에 접속해도 전날 접속으로 센다. 자정 기준이면 주기가 하루 밀린다)
     @staticmethod
     def _is_phq_due(today: date, last_attended_at: datetime | None) -> bool:
         if last_attended_at is None:
             return True
-        last_date = last_attended_at.astimezone(KST).date()
+        last_date = service_day(last_attended_at)
         return (today - last_date).days >= PHQ_INTERVAL_DAYS
 
 

@@ -3,7 +3,7 @@ from fastapi import Depends, HTTPException, status
 from app.repository.point_repository import PointRepository, get_point_repository
 from app.models.point_history_model import PointHistory
 from app.enums.point_history_enum import PointHistoryType
-from app.util.date_util import today_kst, now_kst, kst_day_range, add_months
+from app.util.date_util import today_kst, now_kst, kst_day_range, add_months, service_today, service_day_range
 from app.schema.point_schema import (
     PointSummaryResponseDTO,
     PointHistoryResponseDTO,
@@ -93,8 +93,9 @@ class PointService:
         ))
 
     # 3. 그날 모은 포인트 = 얻음 − 취소 (60P 상한 확인용)
+    # - day는 서비스 하루. 범위는 [day DAY_RESET_HOUR시, 다음날 DAY_RESET_HOUR시) (미션 log_date와 같은 하루)
     async def earned_on(self, user_id: int, day: date) -> int:
-        start, end = kst_day_range(day)
+        start, end = service_day_range(day)
         earned = await self.repo.sum_amount(user_id, PointHistoryType.EARN, start, end)
         canceled = await self.repo.sum_amount(user_id, PointHistoryType.CANCEL, start, end)
         return earned - canceled
@@ -118,7 +119,7 @@ class PointService:
 
         return PointSummaryResponseDTO(
             point_balance=user.point_balance,
-            earned_today=await self.earned_on(user_id, today),
+            earned_today=await self.earned_on(user_id, service_today()),
             earned_this_month=earned - canceled
         )
 

@@ -11,7 +11,7 @@ from app.schema.care_task_schema import (
     CareTaskItemResponseDTO,
     TodayCareTaskResponseDTO,
 )
-from app.util.date_util import today_kst, now_kst
+from app.util.date_util import service_today, now_kst
 
 logger = logging.getLogger(__name__)
 
@@ -43,10 +43,10 @@ class CareTaskService:
 
 
     # 1. 오늘의 일일목표 (미션 목록 + 오늘 완료 여부)
-    # - 사용 중인 일일목표 전체와 오늘(KST) 내 기록을 각각 한 번씩 조회해서 mission_id로 맞춘다.
+    # - 사용 중인 일일목표 전체와 오늘(서비스 하루) 내 기록을 각각 한 번씩 조회해서 mission_id로 맞춘다.
     # - 오늘 완료한 기록이 있는 미션은 is_completed=True, 없으면 False
     async def get_today(self, user_id: int) -> TodayCareTaskResponseDTO:
-        today = today_kst()
+        today = service_today()  # 서비스 하루 (DAY_RESET_HOUR 기준, 새벽 1시는 전날)
         missions = await self.repo.find_active_missions(MissionType.DAILY_GOAL)
         logs = await self.repo.find_logs_on(user_id, today)
         completed_at = {log.mission_id: log.completed_at for log in logs if _is_completed(log)}
@@ -92,7 +92,7 @@ class CareTaskService:
             return None
         reward_point, reason = mission.reward_point, mission.name
 
-        today = today_kst()
+        today = service_today()  # 서비스 하루 (DAY_RESET_HOUR 기준, 새벽 1시는 전날)
         earned_point = 0
         newly_completed = False
         bonus_completed = False
