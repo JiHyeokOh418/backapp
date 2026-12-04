@@ -125,8 +125,8 @@ class AuthService:
                 },
                 ex=ttl
             )
-            await self.redis_repo.zadd(
-                f"{USER_SESSIONS_PREFIX}{claims.id}", session_id, now, ex=REFRESH_TOKEN_EXPIRE_SECONDS
+            await self.redis_repo.zadd(  # score는 소수점까지 (같은 초에 만든 세션도 순서가 맞도록)
+                f"{USER_SESSIONS_PREFIX}{claims.id}", session_id, time.time(), ex=REFRESH_TOKEN_EXPIRE_SECONDS
             )
         except Exception:
             raise HTTPException(

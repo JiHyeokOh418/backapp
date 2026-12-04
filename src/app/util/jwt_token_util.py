@@ -1,4 +1,5 @@
 import os
+import secrets
 from dotenv import load_dotenv
 from datetime import timedelta, datetime, timezone
 from jose import jwt, JWTError
@@ -18,10 +19,11 @@ TOKEN_TYPE_ACCESS = "access"
 TOKEN_TYPE_REFRESH = "refresh"
 
 
+# - jti: 토큰마다 다른 값. refresh는 재발급해도 회원 정보·세션 id·만료가 같아서, 이것이 없으면 회전해도 같은 토큰이 나온다.
 def _encode(user_claim: UserClaimDTO, token_type: str, session_id: str | None, expire: datetime) -> str:
     claims = user_claim.model_dump(mode="json")  # Enum -> 문자열
     return jwt.encode(
-        {**claims, "typ": token_type, "sid": session_id, "exp": expire},
+        {**claims, "typ": token_type, "sid": session_id, "jti": secrets.token_urlsafe(8), "exp": expire},
         SECRET_KEY,
         algorithm=ALGORITHM
     )
