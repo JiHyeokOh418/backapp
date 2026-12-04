@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 from dataclasses import replace
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, NoReturn
 
@@ -27,6 +27,7 @@ from app.service.rag_service import RagService, get_rag_service
 from app.service.care_notice_service import CareNoticeService, get_care_notice_service
 from app.service.care_task_service import CareTaskService, get_care_task_service
 from app.enums.mission_enum import CHAT_MISSION_ID
+from app.util.date_util import service_day, service_day_range
 from app.ml.emotion_analysis import EmotionAnalyzer, get_emotion_analyzer
 from app.models.chat_session_model import ChatSession
 from app.models.message_model import Message
@@ -770,9 +771,13 @@ class LlmService:
 
             # 상태 전이: done은 최종 상태다. 이미 받은 답을 덮어쓰지 않는다.
             # (pending -> done/skipped, skipped -> done/skipped는 허용. 건너뛴 항목도 나중에 답하면 done이 될 수 있다)
+            # - 이미 done인 항목의 변경은 오류로 보지 않고 그 변경만 무시한다. (답변 문장은 그대로 저장)
+            #   턴 전체를 거부하면 재시도에서도 같은 실수를 해 답변이 사라지는(502) 일이 있었다.
+            #   저장 단계(_apply_checklist_changes)와 종료 판정(_end_blockers)도 done 항목 변경은 건너뛴다.
             if not self._is_allowed_transition(checklist.status):
-                errors.append(
-                    f"item_id {item_id}는 이미 done인 항목입니다. 이미 done인 항목은 checklist_changes에 넣지 마세요."
+                logger.info(
+                    "이미 done인 체크리스트 항목 변경을 무시합니다. (session_id=%s, item_id=%s)",
+                    session_id, item_id,
                 )
                 continue
 
@@ -825,7 +830,7 @@ class LlmService:
 
     # 5-3-3. 검증 내부: 종료를 막는 사유 목록 (비어 있으면 종료 가능, 순수 함수)
     # - 프롬프트 스냅샷에 이번 출력의 checklist_changes를 덮어써서 "이번 턴이 저장된 뒤"의 상태로 판단한다.
-    #   (이미 done인 항목은 바뀌지 않는다. 잘못된 변경은 위의 검증에서 따로 오류가 된다)
+    #   (이미 done인 항목은 바뀌지 않는다. 그 변경은 무시하고, 그 밖의 잘못된 변경은 위의 검증에서 따로 오류가 된다)
     # - 완료 규칙은 _is_required_item_closed를 _is_checklist_complete(저장 시 최종 확인)와 함께 쓴다.
     @classmethod
     def _end_blockers(
@@ -1375,7 +1380,8 @@ class LlmService:
 
 
     # 8. 스케줄러: 일일 세션 자동 생성 (모든 환자 일괄, 한 트랜잭션)
-    # - 오늘(KST) 00:00 ~ 내일 00:00 접속 가능한 세션을, 오늘 기간에 세션이 없는 환자 모두에게 만든다.
+    # - 서비스 하루(오늘 DAY_RESET_HOUR시 ~ 내일 DAY_RESET_HOUR시, 기본 04시) 동안 접속 가능한 세션을,
+    #   그 기간에 세션이 없는 환자 모두에게 만든다. (date_util.service_day_range)
     #   반복 실행해도 이미 세션이 있는 환자는 빠지므로 중복 생성되지 않는다. (서버가 00시에 꺼져 있었거나 낮에 가입한 환자도 채워진다)
     # - 상담 종류는 환자 개개인의 PHQ-9 접속 이력으로 정한다.
     #   PHQ-9: 접속한 PHQ-9 상담이 없거나(신규 환자 첫 상담), 마지막 접속일부터 PHQ_INTERVAL_DAYS 이상 지났으면
@@ -1413,15 +1419,16 @@ class LlmService:
             missed_count = await self.repo.expire_scheduled_sessions(now)
 
             # (3) 오늘 세션 생성
-            day_start = datetime.combine(now.date(), time.min, tzinfo=KST)
-            day_end = day_start + timedelta(days=1)
+            # 서비스 하루 [오늘 DAY_RESET_HOUR시, 내일 DAY_RESET_HOUR시) (date_util.service_day_range)
+            today = service_day(now)
+            day_start, day_end = service_day_range(today)
             phq_count = 0
             basic_count = 0
 
             user_ids = await self.repo.find_patient_ids_without_session(day_start, day_end)
             if user_ids:
                 last_attended = await self.repo.find_last_attended_at_by_user(user_ids, PHQ_COUNSEL_CHECKLIST)
-                phq_users = [u for u in user_ids if self._is_phq_due(now.date(), last_attended.get(u))]
+                phq_users = [u for u in user_ids if self._is_phq_due(today, last_attended.get(u))]
                 phq_user_set = set(phq_users)
                 basic_users = [u for u in user_ids if u not in phq_user_set]
 
@@ -1445,12 +1452,14 @@ class LlmService:
 
     # 8-1. 일일 세션 내부: 이 환자에게 오늘 PHQ-9를 줄 차례인지 (순수 함수)
     # - last_attended_at: 그 환자가 마지막으로 접속한 PHQ-9 상담의 started_at (없으면 None -> 신규 환자, PHQ-9)
-    # - 접속일(KST 날짜)부터 PHQ_INTERVAL_DAYS 이상 지났으면 PHQ-9
+    # - today: 오늘의 서비스 하루 (DAY_RESET_HOUR 기준)
+    # - 접속일(서비스 하루)부터 PHQ_INTERVAL_DAYS 이상 지났으면 PHQ-9
+    #   (새벽 1시에 접속해도 전날 접속으로 센다. 자정 기준이면 주기가 하루 밀린다)
     @staticmethod
     def _is_phq_due(today: date, last_attended_at: datetime | None) -> bool:
         if last_attended_at is None:
             return True
-        last_date = last_attended_at.astimezone(KST).date()
+        last_date = service_day(last_attended_at)
         return (today - last_date).days >= PHQ_INTERVAL_DAYS
 
 
