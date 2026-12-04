@@ -124,7 +124,7 @@ class AssessmentTrendResponseDTO(BaseDTO):
 # 8. AI 상담 기록 위젯 - 세션 1건
 class ChatRecordResponseDTO(BaseDTO):
     id: int
-    session_type: ChatSessionType          # counseling: 상담 / intake: 사전 문진
+    session_type: ChatSessionType          # morning/lunch/evening/night: 시간대 세션 / assessment: 척도 검사 / intake: 사전 문진 / counseling: 기존 상담(제거 예정)
     status: ChatSessionStatus
     started_at: KstDateTime | None = None
     ended_at: KstDateTime | None = None
