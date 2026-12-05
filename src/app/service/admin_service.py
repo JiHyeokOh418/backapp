@@ -17,7 +17,7 @@ from app.schema.hospital_owner_schema import HospitalDoctorResponseDTO
 
 
 # 플랫폼 관리자 기능 (병원 목록·상세·소속 의사, 의사·병원 정지, 오너 재지정)
-# - 정지는 기록·조회만 한다. /doctor/*와 매칭을 막는 연결은 협의 후 별도 작업이다.
+# - 정지된 의사(본인·소속 병원)는 의사 전용 API(get_current_doctor)가 403 DOCTOR_SUSPENDED. 매칭에서 빼는 연결은 별도 작업이다.
 # - 병원 소속 의사 목록(C13)은 오너용 B5와 같은 쿼리(HospitalOwnerRepository.find_doctors)를 쓴다.
 class AdminService:
 

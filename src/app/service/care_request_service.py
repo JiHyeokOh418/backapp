@@ -718,7 +718,7 @@ async def run_care_request_expire_loop(
                 result = await service.run_once()
 
             if result.expired_contact_count > 0 or result.expired_request_count > 0:
-                print(f"진료 요청 무응답 처리: 연락 {result.expired_contact_count}건, 요청 {result.expired_request_count}건")
+                logger.info("진료 요청 무응답 처리: 연락 %s건, 요청 %s건", result.expired_contact_count, result.expired_request_count)
 
         except Exception:
             logger.exception("진료 요청 무응답 스케줄러 실행 중 오류")

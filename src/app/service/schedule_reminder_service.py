@@ -74,7 +74,7 @@ async def run_schedule_reminder_loop(
                 result = await service.run_once()
 
             if result.created_count > 0:
-                print(f"일정 알림 {result.created_count}건 생성")
+                logger.info("일정 알림 %s건 생성", result.created_count)
 
         except Exception:
             logger.exception("일정알림 스케줄러 실행 중 오류")

@@ -10,7 +10,8 @@ from app.enums.admin_enum import SuspensionTargetType
 # "활동 중인 의사·병원" 공통 조건 (NOT EXISTS 서브쿼리)
 # - 다른 쿼리에 .where(...)로 붙여 쓴다. 인자로 바깥 쿼리의 id 칼럼을 넘기면 그 칼럼과 연결(correlate)된다.
 # - suspensions에 진행 중 정지(lifted_at IS NULL)가 없으면 항상 참이라, 정지 기능을 쓰지 않는 동안 결과가 바뀌지 않는다.
-# - 이번 작업에서는 관리자·오너 API에서만 쓴다. 매칭 코드와 get_current_doctor에는 아직 연결하지 않았다(협의 후).
+# - 관리자·오너 API에서 쓴다. get_current_doctor(의사 전용 API)는 doctor_suspended·hospital_suspended로 정지 의사를 403으로 막는다.
+# - 진료 요청 매칭(병원·의사 검색)에는 아직 연결하지 않았다(별도 작업).
 
 
 # 대상의 진행 중 정지가 있는지 (EXISTS)

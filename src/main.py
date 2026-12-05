@@ -1,4 +1,7 @@
+import os
 import asyncio
+import logging
+from dotenv import load_dotenv
 from fastapi import FastAPI, Depends
 from app.security.cors import setup_cors
 from app.security.security_headers import set_up_security
@@ -17,29 +20,46 @@ from app.service.schedule_reminder_service import run_schedule_reminder_loop
 from app.service.care_request_service import run_care_request_expire_loop
 from app.service.llm_service import run_daily_session_loop
 
+load_dotenv()
+
+# 앱 로그 설정 (한 곳): app.* 모듈과 main의 logging.getLogger(__name__) 로그를 콘솔로 출력한다.
+# - 레벨은 LOG_LEVEL(기본 INFO). uvicorn 로거와 루트 로거는 건드리지 않는다. (propagate=False로 중복 출력 방지)
+LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO").upper()
+for _name in ("app", __name__):
+    _logger = logging.getLogger(_name)
+    if not _logger.handlers:
+        _handler = logging.StreamHandler()
+        _handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        _logger.addHandler(_handler)
+    _logger.setLevel(LOG_LEVEL)
+    _logger.propagate = False
+
+logger = logging.getLogger(__name__)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 비동기 연결
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-        print("PostgreSQL 연결 성공!")
+        logger.info("PostgreSQL 연결 성공")
 
     async with start_redis_client(app):
-        print("Redis 연결 성공!")
+        logger.info("Redis 연결 성공")
 
         async with start_s3_client(app):
-            print("S3 연결 성공!")
+            logger.info("S3 연결 성공")
 
             async with start_kakao_map_client(app):
-                print("카카오맵 클라이언트 준비 완료!")
+                logger.info("카카오맵 클라이언트 준비 완료")
 
                 # 4. 감정분석 모델 로드 (서버가 요청을 받기 전에. 실패하면 감정분석 없이 진행)
                 try:
                     app.state.emotion_analyzer = await asyncio.to_thread(EmotionAnalyzer)
-                    print(f"감정분석 모델 로드 성공! ({app.state.emotion_analyzer.model_version})")
-                except Exception as e:
+                    logger.info("감정분석 모델 로드 성공 (%s)", app.state.emotion_analyzer.model_version)
+                except Exception:
                     app.state.emotion_analyzer = None
-                    print(f"감정분석 모델 로드 실패: {e!r}")
+                    logger.exception("감정분석 모델 로드 실패 (감정분석 없이 진행)")
 
                 # 5. 백그라운드 스케줄러 시작 (일정 알림, 진료 요청 무응답 처리, 일일 상담 세션 생성/정리. 서버 종료 시 취소)
                 # - lifespan의 yield는 이 한 곳뿐이다. yield 앞은 시작 처리, finally는 종료 처리

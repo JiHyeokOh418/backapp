@@ -1541,9 +1541,9 @@ async def run_daily_session_loop(
                 result = await service.create_daily_sessions()
 
             if result.created_count or result.timed_out_count or result.missed_count:
-                print(
-                    f"일일 세션: 생성 {result.created_count}건 (PHQ-9 {result.phq_count}, 기본 {result.basic_count}), "
-                    f"방치 정리 {result.timed_out_count}건, 미접속 {result.missed_count}건"
+                logger.info(
+                    "일일 세션: 생성 %s건 (PHQ-9 %s, 기본 %s), 방치 정리 %s건, 미접속 %s건",
+                    result.created_count, result.phq_count, result.basic_count, result.timed_out_count, result.missed_count
                 )
 
             for session_id in result.summary_session_ids:
