@@ -366,8 +366,9 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
     s1, _ = await call("GET", "/doctor/hospital/verifications", cookies=OWNER)
     s2, _ = await call("GET", "/doctor/hospital/doctors", cookies=OWNER)
     check("9. 오너 본인 정지 -> /doctor/hospital/* 403", s == 200 and s1 == 403 and s2 == 403, (s, s1, s2))
-    s3, _ = await call("GET", "/doctor/patients", cookies=OWNER)
-    check("[관찰] 정지된 오너도 /doctor/* (환자 목록)는 아직 200 (get_current_doctor 미연결, 이번 범위 밖)", s3 == 200, s3)
+    r = await c.get("/doctor/patients", cookies=OWNER)
+    check("9. 정지된 오너는 의사 API(환자 목록)도 403 DOCTOR_SUSPENDED (get_current_doctor)",
+          r.status_code == 403 and r.json().get("detail", "").startswith("DOCTOR_SUSPENDED"), (r.status_code, r.text))
     await call("POST", f"/admin/doctors/{u['owner_a'].id}/resume")
     s, _ = await call("GET", "/doctor/hospital/verifications", cookies=OWNER)
     check("9. 오너 정지 해제 -> 다시 200", s == 200, s)
