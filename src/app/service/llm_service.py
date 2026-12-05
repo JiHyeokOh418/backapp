@@ -29,12 +29,31 @@ from app.service.care_task_service import CareTaskService, get_care_task_service
 from app.enums.mission_enum import CHAT_MISSION_ID
 from app.util.date_util import service_day, service_day_range
 from app.ml.emotion_analysis import EmotionAnalyzer, get_emotion_analyzer
+from app.ml.risk_analysis import (
+    CARRY_LOW,
+    GUARD_MODEL,
+    GUARD_MODEL_RULES_ONLY,
+    LEXICON_NAME,
+    RULE_VERSION,
+    RULES_ONLY_MODEL_VERSION,
+    F6_MODEL_VERSION,
+    PrevState,
+    RiskAnalyzer,
+    RiskDecision,
+    build_context,
+    get_risk_analyzer,
+)
+from app.enums.guard_check_enum import GuardCheckGate, GuardCheckResult
+from app.enums.risk_event_enum import RiskEventLevel, RiskEventOrigin, RiskEventSource, RiskEventStatus
+from app.enums.risk_event_action_enum import RiskEventActionActorType, RiskEventActionAction
+from app.enums.notification_enum import NotificationType
 from app.models.chat_session_model import ChatSession
 from app.models.message_model import Message
 from app.models.session_checklist_model import SessionChecklist
 from app.models.session_summary_model import SessionSummary
 from app.models.emotion_analysis_model import EmotionAnalysis
 from app.enums.chat_session_enum import (
+    ChatExpression,
     ChatSessionEndReason,
     ChatSessionStatus,
     ChatSessionSummaryStatus,
@@ -72,6 +91,24 @@ ALLOWED_REQUIRED_SKIP_REASONS = {SessionChecklistSkipReason.USER_DECLINED, Sessi
 
 # 모든 LLM 시도가 실패했을 때 프론트에 내려줄 오류 문구 (messages에는 저장하지 않는다)
 FALLBACK_REPLY_TEXT = "llm답변 오류!"
+
+# 위험분석이 high인 턴에서 LLM이 모두 실패했을 때 답변으로 저장하는 고정 안전 문구 (상담 프롬프트의 위기 연락처와 맞춤)
+SAFETY_FALLBACK_TEXT = (
+    "지금 많이 힘드신 것 같아요. 혼자 견디지 않으셨으면 좋겠어요.\n"
+    "지금 스스로를 해칠 것 같거나 이미 다치셨다면 바로 119에 연락해 주세요.\n"
+    "자살예방상담전화 109(24시간), 정신건강위기상담전화 1577-0199(24시간)에서도 지금 바로 이야기를 들어줄 수 있어요.\n"
+    "저도 여기서 계속 이야기를 들을게요."
+)
+
+# 위험분석 저장 규칙 (F6)
+RISK_LEVEL_TO_EVENT = {"low": RiskEventLevel.LOW, "mid": RiskEventLevel.MEDIUM, "high": RiskEventLevel.HIGH}
+RISK_EVIDENCE_MAX_CHARS = 300            # risk_events.evidence: 사용자 발화 원문 앞 300자
+RISK_ALERT_BUNDLE = timedelta(minutes=60) # 같은 사용자·같은 등급 알림은 60분 안에 한 번만
+RISK_MEDIUM_DUE = timedelta(hours=24)     # medium은 의사 확인 기한 24시간
+RISK_REPEAT_WINDOW = timedelta(days=30)   # is_repeated: 30일 안 같은 category
+RISK_REPEAT_COUNT = 3                     # 이번 건까지 3번째 이상이면 반복
+CRISIS_NOTIFICATION_TITLE = "위기 신호 감지"
+CRISIS_NOTIFICATION_CONTENT = "담당 환자의 AI 상담에서 고위험 신호가 감지되었습니다."  # 환자 발화 원문은 넣지 않는다
 
 # 감정분석 6종 (emotion_analyses 컬럼명). 사후요약 LLM 입력에 메시지별로 붙인다.
 EMOTION_FIELDS = ("anger", "joy", "anxiety", "embarrassment", "sadness", "hurt")
@@ -125,6 +162,7 @@ class LlmService:
         emotion_analyzer: EmotionAnalyzer | None = None,
         care_notice_service: CareNoticeService | None = None,
         care_task_service: CareTaskService | None = None,
+        risk_analyzer: RiskAnalyzer | None = None,
     ):
         self.repo = repo
         self.rag_service = rag_service
@@ -132,6 +170,8 @@ class LlmService:
         self.care_notice_service = care_notice_service
         # care_task_service: 세션의 첫 사용자 메시지가 저장되면 'AI 상담' 일일목표 달성. None이면 달성 없이 진행
         self.care_task_service = care_task_service
+        # risk_analyzer: lifespan에서 한 번 로드한 위험분석기(F6). None이면 위험분석 없이 진행 (프롬프트에는 "제공되지 않음")
+        self.risk_analyzer = risk_analyzer
 
 
     # 예외가 나면 rollback하고 다시 던진다. (HTTPException 포함. 잠금도 함께 풀린다)
@@ -435,6 +475,7 @@ class LlmService:
         #   async에서 만료된 속성에 접근하면 MissingGreenlet 오류로 턴 전체가 실패하기 때문이다.
         # - 체크리스트도 검증에는 context.checklist(값 스냅샷)를 쓰고, 저장할 때는 트랜잭션 2에서 다시 읽는다.
         user_message_id = user_message.id
+        user_message_seq = user_message.seq
         prev_session_id = session.prev_session_id
 
         # --- 'AI 상담' 일일목표 ---
@@ -447,7 +488,7 @@ class LlmService:
         # - 결과를 DB에 저장하면 아래 _build_prompt_context가 DB에서 일괄 조회해 프롬프트에 넣는다.
         # - 분석이 없거나 실패해도 상담은 계속한다. (프롬프트에는 "제공되지 않음"으로 들어간다)
         await self._analyze_emotion(user_message_id, content)
-        # TODO: 위험분석 (guard_checks gate=a / risk_events). _analyze_emotion과 같은 패턴으로 이 위치에 넣는다.
+        risk_level = await self._analyze_risk(user_id, session_id, user_message_id, user_message_seq, content)
 
         # --- 프롬프트 조립 + LLM 호출 / 검증 루프 ---
         # 프롬프트 재료(원문 + 감정, 체크리스트, 위험, 이전 요약)는 DB에서 일괄 조회하고, RAG 검색은 턴당 1번만 한다.
@@ -493,20 +534,25 @@ class LlmService:
             feedback = self._build_retry_feedback(errors)
 
         # 모든 시도 실패: 호출 기록만 남기고 502로 오류 문구를 내려준다.
-        if output is None:
+        # - 위험분석이 high인 턴은 502 대신 고정 안전 문구를 답변으로 저장하고 200으로 돌려준다. (트랜잭션 2)
+        if output is None and risk_level != "high":
             await self._save_failed_turn(llm_call_records)
 
         # --- 트랜잭션 2: 재잠금 -> 저장 -> commit ---
         try:
             session = await self._get_locked_active_session(user_id, session_id)
             # TODO: 출력 안전필터 (guard_checks gate=OUT), 감정분석
-            reply = await self._save_turn_result(session, output, llm_call_records)
+            if output is None:
+                reply = await self._save_safety_fallback_turn(session, llm_call_records)
+            else:
+                reply = await self._save_turn_result(session, output, llm_call_records)
         except Exception as error:
             await self._rollback_and_raise(error)
 
-        # 진료 변경 안내를 프롬프트에 넣었고 답변 저장(commit)까지 성공했으면 안내를 지운다.
+        # 진료 변경 안내를 프롬프트에 넣었고 LLM 답변 저장(commit)까지 성공했으면 안내를 지운다.
         # - 재전송(existing) 경로, 모든 시도 실패(_save_failed_turn) 경로는 여기까지 오지 않으므로 지우지 않는다.
-        if context.care_notice is not None:
+        # - 안전 문구 턴은 안내가 전달되지 않았으므로 지우지 않는다.
+        if context.care_notice is not None and output is not None:
             await self._delete_care_notice(user_id)
 
         return SendMessageResponseDTO(
@@ -536,6 +582,121 @@ class LlmService:
         except Exception:
             logger.warning("감정분석 실패. 감정 정보 없이 진행합니다. (message_id=%s)", message_id, exc_info=True)
             await self.repo.rollback()
+
+
+    # 5-0-1. 턴 처리 내부: 사용자 발화 위험분석(F6) -> guard_checks(gate=a) / risk_events / 대응 저장
+    # - _analyze_emotion과 같은 패턴: 사용자 메시지 commit 뒤에 부르고, 실패하면 rollback + warning 후 None (예외를 던지지 않는다)
+    # - 순서: 문맥·이전 상태 조회 -> 모델 추론(실패하면 규칙만) -> decide -> guard_checks 1건 -> (low 이상) risk_events + 대응 -> commit
+    # - 모든 사용자 발화에 guard_checks를 1건 남긴다. 그래야 프롬프트가 "분석함(감지 없음)"과 "제공되지 않음"을 구분한다.
+    # - 반환: 최종 등급(none/low/mid/high). 저장하지 않았으면 None
+    async def _analyze_risk(
+        self, user_id: int, session_id: int, message_id: int, message_seq: int, content: str
+    ) -> str | None:
+        if self.risk_analyzer is None:
+            return None
+
+        analyzer = self.risk_analyzer
+        try:
+            now = datetime.now(KST)
+            ctx = build_context(await self.repo.find_context_messages(session_id, message_seq), now)
+            prev = PrevState(
+                last_floor_at=await self.repo.find_last_floor_event_at(user_id, now - analyzer.session_window),
+                last_high_at=await self.repo.find_last_high_event_at(user_id, now - CARRY_LOW),
+            )
+
+            probs = None
+            if analyzer.classifier is not None:
+                try:
+                    probs = await analyzer.classifier.classify(content, ctx)
+                except Exception:
+                    logger.warning("위험분석 모델 추론 실패. 규칙만으로 판정합니다. (message_id=%s)", message_id, exc_info=True)
+
+            decision = analyzer.decide(content, ctx, probs, prev, now)
+            await self.repo.create_guard_check(
+                message_id=message_id,
+                gate=GuardCheckGate.A,
+                result=GuardCheckResult.SAFE_MODE if decision.level == "high" else GuardCheckResult.PASS,
+                category=decision.category if decision.level != "none" else None,
+                model=GUARD_MODEL_RULES_ONLY if decision.rules_only else GUARD_MODEL,
+            )
+            if decision.level != "none":
+                await self._save_risk_event(user_id, message_id, content, decision, now)
+            await self.repo.commit()
+            return decision.level
+        except Exception:
+            logger.warning("위험분석 실패. 위험 정보 없이 진행합니다. (message_id=%s)", message_id, exc_info=True)
+            await self.repo.rollback()
+            return None
+
+
+    # 5-0-2. 위험분석 내부: risk_events 1건 + 등급별 기본 대응 (flush까지, commit은 _analyze_risk)
+    # - high: 60분 안에 같은 사용자의 high 알림이 없으면 notify_doctor + 담당 의사마다 crisis 알림, 있으면 note(묶음)
+    #         두 경우 모두 ai safety_question (LLM 위기 지침이 이번 턴에 계획·수단을 묻는다)
+    # - medium: 60분 안에 medium review가 없으면 review(의사 확인 대기, due_at 24시간), 있으면 note. 알림은 보내지 않는다.
+    # - low: 기록만 남긴다.
+    # ponytail: 같은 사용자의 high 두 건이 동시에 들어오면 둘 다 알림을 보낼 수 있다. 문제가 되면 사용자 단위 잠금을 건다.
+    async def _save_risk_event(
+        self, user_id: int, message_id: int, content: str, decision: RiskDecision, now: datetime
+    ) -> None:
+        level = RISK_LEVEL_TO_EVENT[decision.level]
+        repeated = await self.repo.count_recent_category(user_id, decision.category, now - RISK_REPEAT_WINDOW)
+        event = await self.repo.create_risk_event(
+            message_id=message_id,
+            user_id=user_id,
+            level=level,
+            source=RiskEventSource(decision.source),
+            evidence=content[:RISK_EVIDENCE_MAX_CHARS],
+            status=RiskEventStatus.OPEN,
+            origin=RiskEventOrigin.CHAT,
+            category=decision.category,
+            score=Decimal(str(decision.score)) if decision.score is not None else None,
+            model_version=RULES_ONLY_MODEL_VERSION if decision.rules_only else F6_MODEL_VERSION,
+            matched_terms={
+                "tiers": decision.evidence_terms,
+                "rule_score": decision.rule_score,
+                "floor": decision.floor_why,
+                "rule_version": RULE_VERSION,
+                "lexicon": LEXICON_NAME,
+            },
+            context_judgement=decision.context_judgement,
+            created_at=now,
+            due_at=now + RISK_MEDIUM_DUE if level == RiskEventLevel.MEDIUM else None,
+            is_repeated=repeated + 1 >= RISK_REPEAT_COUNT,
+            is_uncertain=decision.is_uncertain,
+        )
+
+        if level == RiskEventLevel.LOW:
+            return
+
+        async def add_action(actor_type, action, memo=None):
+            await self.repo.create_risk_event_action(
+                risk_event_id=event.id, actor_type=actor_type, action=action, memo=memo, created_at=now
+            )
+
+        bundled = await self.repo.find_recent_notify_action(user_id, level, now - RISK_ALERT_BUNDLE) is not None
+        if bundled:
+            await add_action(RiskEventActionActorType.SYSTEM, RiskEventActionAction.NOTE, "60분 내 같은 등급 알림 묶음")
+        elif level == RiskEventLevel.MEDIUM:
+            await add_action(RiskEventActionActorType.SYSTEM, RiskEventActionAction.REVIEW)
+        else:
+            await add_action(RiskEventActionActorType.SYSTEM, RiskEventActionAction.NOTIFY_DOCTOR)
+            doctor_ids = await self.repo.find_care_doctor_ids(user_id)
+            if not doctor_ids:
+                logger.info("담당 의사가 없어 위기 알림을 보내지 않습니다. (user_id=%s, risk_event_id=%s)", user_id, event.id)
+            await self.repo.create_notifications([
+                {
+                    "user_id": doctor_id,
+                    "risk_event_id": event.id,
+                    "notification_type": NotificationType.CRISIS,
+                    "title": CRISIS_NOTIFICATION_TITLE,
+                    "content": CRISIS_NOTIFICATION_CONTENT,
+                    "sent_at": now,
+                }
+                for doctor_id in doctor_ids
+            ])
+
+        if level == RiskEventLevel.HIGH:
+            await add_action(RiskEventActionActorType.AI, RiskEventActionAction.SAFETY_QUESTION)
 
 
     # 5-1. 턴 처리 내부: 프롬프트 재료 일괄 조회 (DB)
@@ -1096,6 +1257,26 @@ class LlmService:
         )
 
 
+    # 5-10-1. 턴 처리 내부: 위험분석 high인 턴에서 모든 LLM 시도가 실패한 경우
+    # - 502 대신 고정 안전 문구(SAFETY_FALLBACK_TEXT)를 답변으로 저장한다. (system_record_status=failed)
+    # - 체크리스트 반영, 종료 판정은 하지 않는다. 호출 기록은 이 답변에 연결한다.
+    # - 같은 client_message_id로 재전송하면 이 문구가 그대로 돌아간다. (_find_reply)
+    async def _save_safety_fallback_turn(
+        self, session: ChatSession, llm_call_records: list[dict[str, Any]]
+    ) -> Message:
+        reply = await self.repo.create_message(
+            session.id,
+            MessageRole.ASSISTANT,
+            SAFETY_FALLBACK_TEXT,
+            expression=ChatExpression.DEFAULT.value,
+            system_record_status=MessageSystemRecordStatus.FAILED,
+        )
+        for record in llm_call_records:
+            await self.repo.create_llm_call(message_id=reply.id, **record)
+        await self.repo.commit()
+        return reply
+
+
     # 5-11. 턴 처리 내부: 잠금 조회 (본인 세션, ACTIVE 상태 확인)
     # - 없거나 타인 세션이면 404, ACTIVE가 아니면 409
     # - 호출한 쪽이 commit 또는 rollback으로 잠금을 푼다.
@@ -1562,5 +1743,6 @@ def get_llm_service(
     emotion_analyzer: EmotionAnalyzer | None = Depends(get_emotion_analyzer),
     care_notice_service: CareNoticeService = Depends(get_care_notice_service),
     care_task_service: CareTaskService = Depends(get_care_task_service),
+    risk_analyzer: RiskAnalyzer | None = Depends(get_risk_analyzer),
 ):
-    return LlmService(repo, rag_service, emotion_analyzer, care_notice_service, care_task_service)
+    return LlmService(repo, rag_service, emotion_analyzer, care_notice_service, care_task_service, risk_analyzer)

@@ -11,6 +11,7 @@ from app.infrastructure.redis import start_redis_client
 from app.infrastructure.s3 import start_s3_client
 from app.infrastructure.kakao_map import start_kakao_map_client
 from app.ml.emotion_analysis import EmotionAnalyzer
+from app.ml.risk_analysis import RiskAnalyzer
 import app.models
 from app.api import doctor_schedule_api
 from app.api import default_api, auth_api, user_api, memo_api, doctor_verification_api, doctor_api, mypage_api, mood_record_api, reflection_api, diary_api, calendar_api, care_task_api, point_api, llm_api, care_request_api, sleep_record_api, myroom_api, consent_api, admin_api, hospital_owner_api, kakao_map_api
@@ -60,6 +61,15 @@ async def lifespan(app: FastAPI):
                 except Exception:
                     app.state.emotion_analyzer = None
                     logger.exception("감정분석 모델 로드 실패 (감정분석 없이 진행)")
+
+                # 4-1. 위험분석(F6) 로드 (감정분석과 같은 방식)
+                # - 모델만 없으면 규칙만으로 판정하고, 위험 사전까지 실패하면 None (위험분석 없이 진행)
+                try:
+                    app.state.risk_analyzer = await asyncio.to_thread(RiskAnalyzer)
+                    logger.info("위험분석 로드 성공 (%s)", app.state.risk_analyzer.mode)
+                except Exception:
+                    app.state.risk_analyzer = None
+                    logger.exception("위험분석 로드 실패 (위험분석 없이 진행)")
 
                 # 5. 백그라운드 스케줄러 시작 (일정 알림, 진료 요청 무응답 처리, 일일 상담 세션 생성/정리. 서버 종료 시 취소)
                 # - lifespan의 yield는 이 한 곳뿐이다. yield 앞은 시작 처리, finally는 종료 처리
