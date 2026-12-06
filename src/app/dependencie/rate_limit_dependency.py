@@ -1,4 +1,5 @@
 import os
+import math
 import time
 import logging
 from typing import Literal
@@ -11,20 +12,29 @@ from app.schema.user_schema import UserClaimDTO
 load_dotenv()
 logger = logging.getLogger(__name__)
 
-# 레이트 리밋 (Redis 고정 구간 카운터)
+# 레이트 리밋 (Redis 슬라이딩 구간 카운터, sliding window counter)
 # - 키: rate_limit:{name}:{user_id 또는 ip}:{구간 번호}. 구간 번호 = 지금(초) // window_seconds
-# - 한도를 넘으면 429 + Retry-After(이 구간이 끝날 때까지 남은 초)
+# - 요청 수 추정값 = 이전 구간 수 × (1 − 현재 구간 경과 비율) + 현재 구간 수. 추정값이 한도를 넘으면 초과
+#   (고정 구간은 경계 앞뒤로 한도의 2배까지 통과한다. 예: 20회/60초에서 59초에 20회 + 61초에 20회)
+# - 초과한 요청도 센다. (계속 두드리면 계속 막힌다)
+# - 한도를 넘으면 429 + Retry-After(현재 구간이 끝날 때까지 남은 초, 대략적인 안내)
 # - Redis 오류면 막지 않고 통과시킨다. (Redis가 잠깐 끊겼다고 서비스 전체가 멈추지 않게. 경고 로그만 남긴다)
 # - 한도는 환경 변수 RATE_LIMIT_{NAME}="횟수/초"로 바꿀 수 있다. (예: RATE_LIMIT_CHAT_MESSAGE=20/60)
 RATE_LIMIT_PREFIX = "rate_limit:"
 RATE_LIMITED_DETAIL = "RATE_LIMITED 요청이 너무 많아요. 잠시 후 다시 시도해 주세요."
 
-# 첫 증가 때만 만료를 건다. INCR과 EXPIRE를 한 번에 처리해야 만료 없는 키가 남지 않는다.
-# KEYS: 카운터 키 / ARGV: 만료(초)
-INCR_SCRIPT = """
-local count = redis.call('INCR', KEYS[1])
-if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
-return count
+# 현재 구간을 1 늘리고, 이전 구간과 합친 추정값이 한도를 넘었는지 (넘었으면 1, 아니면 0)
+# - 한 스크립트라 원자적이다. 첫 증가 때만 만료를 건다. (만료 없는 키가 남지 않게)
+# - 만료는 2 × 구간: 다음 구간에서 이 키를 "이전 구간"으로 읽어야 한다.
+# - 경과 비율은 서버(Python)가 계산해 넘긴다. (테스트에서 시각을 고정할 수 있게)
+# KEYS: 현재 구간 키, 이전 구간 키 / ARGV: 한도, 현재 구간 경과 비율(0~1), 만료(초)
+SLIDING_WINDOW_SCRIPT = """
+local current = redis.call('INCR', KEYS[1])
+if current == 1 then redis.call('EXPIRE', KEYS[1], ARGV[3]) end
+local previous = tonumber(redis.call('GET', KEYS[2]) or '0')
+local estimate = previous * (1 - tonumber(ARGV[2])) + current
+if estimate > tonumber(ARGV[1]) then return 1 end
+return 0
 """
 
 # Swagger 문서용 429 응답
@@ -53,18 +63,31 @@ def _read_limit(name: str, limit: int, window_seconds: int) -> tuple[int, int]:
 # - 429 JSON(rate_limit)과 로그인 화면 리다이렉트(rate_limit_check)가 이 함수 하나를 같이 쓴다.
 # - Redis 오류면 막지 않는다. (False + 경고 로그)
 async def is_limited(redis_repo: RedisRepository, name: str, subject: str, limit: int, window_seconds: int) -> bool:
-    window_no = int(time.time()) // window_seconds
+    now = _now()
+    window_no = int(now // window_seconds)
+    elapsed_ratio = (now % window_seconds) / window_seconds
+    key = f"{RATE_LIMIT_PREFIX}{name}:{subject}"
     try:
-        count = await redis_repo.eval(INCR_SCRIPT, [f"{RATE_LIMIT_PREFIX}{name}:{subject}:{window_no}"], [window_seconds])
+        limited = await redis_repo.eval(
+            SLIDING_WINDOW_SCRIPT,
+            [f"{key}:{window_no}", f"{key}:{window_no - 1}"],
+            [limit, elapsed_ratio, window_seconds * 2]
+        )
     except Exception as e:
         logger.warning("레이트 리밋 확인 실패 -> 통과: name=%s %s", name, type(e).__name__)
         return False
-    return count > limit
+    return limited == 1
 
 
-# Retry-After: 이 구간이 끝날 때까지 남은 초 (최소 1)
+# 지금 시각(초). 테스트가 바꿔치기해 시각을 고정한다.
+def _now() -> float:
+    return time.time()
+
+
+# Retry-After: 현재 구간이 끝날 때까지 남은 초 (최소 1)
+# - 슬라이딩 구간이라 정확히 이때 풀린다는 뜻은 아니다. 이전 구간 몫이 남아 있으면 조금 더 막힐 수 있는 대략적인 안내다.
 def retry_after_seconds(window_seconds: int) -> int:
-    return max(window_seconds - int(time.time()) % window_seconds, 1)
+    return max(math.ceil(window_seconds - _now() % window_seconds), 1)
 
 
 # 레이트 리밋 대상 (회원 id 또는 접속 IP)

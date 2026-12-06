@@ -6,7 +6,8 @@
 
 - 운영 설정 검사: 모듈 상수(app_env.IS_PRODUCTION, MOBILE_REDIRECT_URI_PREFIXES, COOKIE_SECURE, SECRET_KEY, CORS_ORIGINS)를
   바꿔 가며 check_production_settings()를 부른다. 끝나면 원래 값으로 되돌린다.
-- 레이트 리밋: 테스트용 작은 앱(실제 get_current_user·Redis)에 한도 3회/2초를 걸어 확인한다.
+- 레이트 리밋: 테스트용 작은 앱(실제 get_current_user·Redis)에 한도 3회/60초를 걸어 확인한다.
+  시각은 rate_limit_dependency._now를 바꿔 고정한다. (sleep 없음)
   카운터 키 이름은 실행마다 달라서 다른 키와 섞이지 않고, 끝나면 지운다.
 - 보안 헤더: main.app을 lifespan 없이 부른다. (state.redis만 넣는다)
 실패한 케이스가 있으면 종료 코드 1.
@@ -158,9 +159,13 @@ def token(user_id: int) -> str:
     return jwt_token_util.generate_access_token(claims)
 
 
-# 다음 구간이 막 시작될 때까지 기다린다 (구간 경계에 걸려 결과가 흔들리지 않게)
-async def wait_next_window(window: int) -> None:
-    await asyncio.sleep(window - (time.time() % window) + 0.05)
+# 레이트 리밋이 보는 시각을 고정한다 (rate_limit_dependency._now 대신)
+class FakeClock:
+    def __init__(self, now: float):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
 
 
 class BrokenRedisRepo:
@@ -170,8 +175,11 @@ class BrokenRedisRepo:
 
 async def test_rate_limit() -> None:
     run_id = uuid.uuid4().hex[:8]
-    limit, window = 3, 2
+    limit, window = 3, 60
     user_name, ip_name = f"test_user_{run_id}", f"test_ip_{run_id}"
+    base = (int(time.time()) // window + 1000) * window  # 어떤 구간의 시작 시각 (실제 시각과 겹치지 않게 먼 미래)
+    clock = FakeClock(base + 10)
+    original_now = rate_limit_dependency._now
 
     # get_current_user를 몇 번 해석하는지 센다 (같은 요청에서 재사용하는지)
     parse_calls = []
@@ -193,20 +201,19 @@ async def test_rate_limit() -> None:
         return {"ok": True}
 
     auth_dependency.parse_token = counting_parse
+    rate_limit_dependency._now = clock
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as c:
             a = {"Authorization": f"Bearer {token(900001)}"}
             b = {"Authorization": f"Bearer {token(900002)}"}
 
-            await wait_next_window(window)
             statuses = [(await c.get("/user", headers=a)).status_code for _ in range(limit)]
             check(f"레이트 리밋(user): 한도 {limit}회까지 200", statuses == [200] * limit, statuses)
             r = await c.get("/user", headers=a)
-            retry_after = r.headers.get("retry-after")
             check("레이트 리밋(user): 다음 요청 429 + RATE_LIMITED",
                   r.status_code == 429 and r.json().get("detail") == RATE_LIMITED_DETAIL, (r.status_code, r.text))
-            check("레이트 리밋(user): Retry-After = 구간 끝까지 남은 초 (1~2)",
-                  retry_after is not None and 1 <= int(retry_after) <= window, retry_after)
+            check("레이트 리밋(user): Retry-After = 현재 구간 끝까지 남은 초 (구간 10초 지점 -> 50)",
+                  r.headers.get("retry-after") == "50", r.headers.get("retry-after"))
             r = await c.get("/user", headers=b)
             check("레이트 리밋(user): 다른 회원은 따로 셈 -> 200", r.status_code == 200, r.status_code)
 
@@ -217,21 +224,37 @@ async def test_rate_limit() -> None:
             r = await c.get("/user")
             check("레이트 리밋(user): 토큰 없음 -> 401 (세지 않음)", r.status_code == 401, r.status_code)
 
-            await wait_next_window(window)
-            r = await c.get("/user", headers=a)
-            check("레이트 리밋(user): 구간이 지나면 다시 200", r.status_code == 200, r.status_code)
+            # 구간 경계: 이전 구간 끝에 한도만큼 + 다음 구간 시작에 1번 -> 거부 (고정 구간이면 통과했을 요청)
+            d = {"Authorization": f"Bearer {token(900003)}"}
+            clock.now = base + window - 0.1
+            statuses = [(await c.get("/user", headers=d)).status_code for _ in range(limit)]
+            check("슬라이딩: 구간 끝(59.9초)에 한도만큼 200", statuses == [200] * limit, statuses)
+            clock.now = base + window + 0.1
+            r = await c.get("/user", headers=d)
+            check("슬라이딩: 다음 구간 시작(60.1초)에 추가 요청 -> 429 (경계에서 2배 통과 안 함)", r.status_code == 429, r.status_code)
+            check("슬라이딩: Retry-After 최소 1 이상, 구간 이하",
+                  1 <= int(r.headers.get("retry-after", "0")) <= window, r.headers.get("retry-after"))
 
-            # PTTL(밀리초): 만료 없는 키는 -1. (TTL은 1초 미만 남은 키를 0으로 내림해서 쓰지 않는다)
+            # 이전 구간 몫이 줄어들면 다시 통과: 다음 구간 50초 지점 -> 3 × (1 − 50/60) + 2 = 2.5 <= 3
+            clock.now = base + window + 50
+            r = await c.get("/user", headers=d)
+            check("슬라이딩: 이전 구간 몫이 줄면 같은 구간 안에서도 다시 200", r.status_code == 200, r.status_code)
+
+            clock.now = base + window * 3 + 1
+            r = await c.get("/user", headers=a)
+            check("슬라이딩: 충분히 시간이 지나면 다시 200", r.status_code == 200, r.status_code)
+
+            # PTTL(밀리초): 만료 없는 키는 -1. 다음 구간에서 이전 구간으로 읽으므로 만료는 2 × 구간
             ttls = [await redis_client.pttl(k) async for k in redis_client.scan_iter(f"rate_limit:{user_name}:*")]
-            check("레이트 리밋: 카운터 키에 만료가 걸림 (0 < PTTL <= 구간)",
-                  bool(ttls) and all(0 < t <= window * 1000 for t in ttls), ttls)
+            check("레이트 리밋: 카운터 키에 만료가 걸림 (구간 < PTTL <= 2 × 구간)",
+                  bool(ttls) and all(window * 1000 < t <= window * 2000 for t in ttls), ttls)
 
         # IP 기준: 접속 IP별로 따로 센다
+        clock.now = base + 10
         ip_a = httpx.ASGITransport(app=app, client=("10.0.0.1", 1111))
         ip_b = httpx.ASGITransport(app=app, client=("10.0.0.2", 2222))
         async with httpx.AsyncClient(transport=ip_a, base_url="http://test") as ca, \
                 httpx.AsyncClient(transport=ip_b, base_url="http://test") as cb:
-            await wait_next_window(window)
             statuses = [(await ca.get("/ip")).status_code for _ in range(limit + 1)]
             check(f"레이트 리밋(ip): {limit}회 200 다음 429", statuses == [200] * limit + [429], statuses)
             r = await ca.get("/ip", headers={"X-Forwarded-For": "10.9.9.9"})
@@ -253,6 +276,7 @@ async def test_rate_limit() -> None:
             rate_limit_dependency.logger.removeHandler(logs)
     finally:
         auth_dependency.parse_token = original_parse
+        rate_limit_dependency._now = original_now
         keys = [k async for k in redis_client.scan_iter(f"rate_limit:test_*_{run_id}:*")]
         if keys:
             await redis_client.delete(*keys)
