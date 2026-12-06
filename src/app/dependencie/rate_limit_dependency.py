@@ -49,49 +49,72 @@ def _read_limit(name: str, limit: int, window_seconds: int) -> tuple[int, int]:
     return limit, window_seconds
 
 
-# 한 번 세고, 한도를 넘었으면 429
-async def hit(redis_repo: RedisRepository, name: str, subject: str, limit: int, window_seconds: int) -> None:
-    now = int(time.time())
-    window_no = now // window_seconds
+# 한 번 세고 한도를 넘었는지 판정 (넘었으면 True)
+# - 429 JSON(rate_limit)과 로그인 화면 리다이렉트(rate_limit_check)가 이 함수 하나를 같이 쓴다.
+# - Redis 오류면 막지 않는다. (False + 경고 로그)
+async def is_limited(redis_repo: RedisRepository, name: str, subject: str, limit: int, window_seconds: int) -> bool:
+    window_no = int(time.time()) // window_seconds
     try:
         count = await redis_repo.eval(INCR_SCRIPT, [f"{RATE_LIMIT_PREFIX}{name}:{subject}:{window_no}"], [window_seconds])
     except Exception as e:
         logger.warning("레이트 리밋 확인 실패 -> 통과: name=%s %s", name, type(e).__name__)
-        return
-
-    if count > limit:
-        retry_after = (window_no + 1) * window_seconds - now
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=RATE_LIMITED_DETAIL,
-            headers={"Retry-After": str(max(retry_after, 1))}
-        )
+        return False
+    return count > limit
 
 
-# 레이트 리밋 의존성 만들기
-# - 사용: @router.post(..., dependencies=[Depends(rate_limit("chat_message", 20, 60))])
-# - name이 같으면 같은 카운터를 쓴다. (예: 세션 시작·종료가 한 한도를 나눠 쓴다)
+# Retry-After: 이 구간이 끝날 때까지 남은 초 (최소 1)
+def retry_after_seconds(window_seconds: int) -> int:
+    return max(window_seconds - int(time.time()) % window_seconds, 1)
+
+
+# 레이트 리밋 대상 (회원 id 또는 접속 IP)
 # - key="user": 로그인 회원별. get_current_user는 같은 요청 안에서 FastAPI가 결과를 재사용하므로 토큰을 두 번 해석하지 않는다.
 # - key="ip": 접속 IP별 (로그인 전 API). request.client.host만 쓴다.
 #   X-Forwarded-For는 위조할 수 있어 쓰지 않는다. 프록시(로드밸런서·ngrok 등) 뒤에 두면 모두 프록시 IP 하나로 세어지므로,
 #   그때는 uvicorn --proxy-headers --forwarded-allow-ips=<프록시 IP>로 신뢰할 프록시만 지정해 client.host를 실제 IP로 바꾼다.
+async def _user_subject(current_user: UserClaimDTO = Depends(get_current_user)) -> str:
+    return str(current_user.id)
+
+
+async def _ip_subject(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+SUBJECTS = {"user": _user_subject, "ip": _ip_subject}
+
+
+def _checker(name: str, limit: int, window_seconds: int, key: str):
+    if key not in SUBJECTS:
+        raise ValueError(f"rate_limit key는 user 또는 ip여야 합니다: {key}")
+
+    async def check(
+        subject: str = Depends(SUBJECTS[key]),
+        redis_repo: RedisRepository = Depends(get_redis_repository)
+    ) -> bool:
+        return await is_limited(redis_repo, name, subject, limit, window_seconds)
+    return check
+
+
+# 레이트 리밋 의존성: 한도를 넘으면 429 JSON + Retry-After (앱·웹 코드가 직접 부르는 API)
+# - 사용: @router.post(..., dependencies=[Depends(rate_limit("chat_message", 20, 60))])
+# - name이 같으면 같은 카운터를 쓴다. (예: 세션 시작·종료가 한 한도를 나눠 쓴다)
 def rate_limit(name: str, limit: int, window_seconds: int, key: Literal["user", "ip"] = "user"):
     limit, window_seconds = _read_limit(name, limit, window_seconds)
+    check = _checker(name, limit, window_seconds, key)
 
-    if key == "user":
-        async def by_user(
-            current_user: UserClaimDTO = Depends(get_current_user),
-            redis_repo: RedisRepository = Depends(get_redis_repository)
-        ) -> None:
-            await hit(redis_repo, name, str(current_user.id), limit, window_seconds)
-        return by_user
+    async def enforce(limited: bool = Depends(check)) -> None:
+        if limited:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=RATE_LIMITED_DETAIL,
+                headers={"Retry-After": str(retry_after_seconds(window_seconds))}
+            )
+    return enforce
 
-    if key == "ip":
-        async def by_ip(
-            request: Request,
-            redis_repo: RedisRepository = Depends(get_redis_repository)
-        ) -> None:
-            await hit(redis_repo, name, request.client.host if request.client else "unknown", limit, window_seconds)
-        return by_ip
 
-    raise ValueError(f"rate_limit key는 user 또는 ip여야 합니다: {key}")
+# 레이트 리밋 판정만 하는 의존성: 넘었으면 True (예외를 던지지 않는다)
+# - 브라우저로 여는 주소(소셜 로그인 시작·콜백)는 JSON 429 대신 로그인 화면·앱 딥링크로 돌려보내야 해서 라우터가 직접 처리한다.
+# - 사용: rate_limited: bool = Depends(rate_limit_check("auth_start", 30, 60, key="ip"))
+def rate_limit_check(name: str, limit: int, window_seconds: int, key: Literal["user", "ip"] = "user"):
+    limit, window_seconds = _read_limit(name, limit, window_seconds)
+    return _checker(name, limit, window_seconds, key)

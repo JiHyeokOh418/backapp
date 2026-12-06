@@ -26,6 +26,12 @@
   11) PKCE (S256): 올바른 verifier -> 교환 성공, 틀린 verifier -> 401 + 코드 삭제(맞는 verifier로 다시 해도 401),
      challenge 있는데 verifier 없음 -> 401, method plain·형식 틀린 challenge -> 시작 400,
      challenge 없이 시작: 개발은 통과(경고 로그), 운영은 400 (app_env.IS_PRODUCTION을 바꿔서 확인), 웹은 challenge를 저장하지 않음
+  12) 레이트 리밋 초과 (rate_limit_dependency.is_limited를 이름별로 True로 바꿔 강제한다. 실제 카운팅은 security_settings_test.py)
+     시작: 웹·허용 안 된 redirect_uri·redirect_uri 없음 -> FRONTEND_URL/login?error=rate_limited, 허용된 앱 딥링크 -> redirect_uri?error=rate_limited,
+           어느 경우든 state를 만들지 않음
+     콜백: 모바일 state -> 딥링크 ?error=rate_limited + state 남김(풀린 뒤 같은 state로 로그인 이어짐), state 없음·모름 -> 웹 로그인 화면
+     코드 교환·재발급: 그대로 JSON 429 + Retry-After
+- 레이트 리밋은 doctor_api_test를 import할 때 꺼진다. (로그인 시작을 1분에 30번 넘게 부른다)
 """
 import asyncio
 import base64
@@ -55,6 +61,8 @@ from app.service.auth_service import (  # noqa: E402
 from app.repository.redis_repository import RedisRepository  # noqa: E402
 from app.dependencie.auth_dependency import get_access_token_from_request  # noqa: E402
 from app.dependencie.consent_dependency import get_optional_user  # noqa: E402
+from app.dependencie import rate_limit_dependency  # noqa: E402
+from app.dependencie.rate_limit_dependency import RATE_LIMITED_DETAIL  # noqa: E402
 from app.util.jwt_token_util import ACCESS_TOKEN_EXPIRE_SECONDS, REFRESH_TOKEN_EXPIRE_SECONDS  # noqa: E402
 import seed_doctor_test_data as seed_module  # noqa: E402
 
@@ -735,6 +743,80 @@ async def run(c: httpx.AsyncClient) -> None:
     check("PKCE 웹: state에 codeChallenge 없음", s == 307 and "codeChallenge" not in saved, saved)
     s, _, state = await start("google", code_challenge="bad", code_challenge_method="plain")
     check("PKCE 웹: 잘못된 challenge도 무시 -> 307", s == 307, s)
+
+    # ===== 12) 레이트 리밋 초과 =====
+    c.cookies.clear()
+    original_is_limited = rate_limit_dependency.is_limited
+
+    # 이름이 names에 있는 레이트 리밋만 초과로 만든다
+    def force_limit(*names: str) -> None:
+        async def fake(redis_repo, name, *args, **kwargs) -> bool:
+            return name in names
+        rate_limit_dependency.is_limited = fake
+
+    async def state_keys() -> set[str]:
+        return {k async for k in redis_client.scan_iter(f"{OAUTH_STATE_PREFIX}*")}
+
+    try:
+        force_limit("auth_start")
+        before = await state_keys()
+        for label, params, expected in (
+            ("웹", {}, web_login_error("rate_limited")),
+            ("모바일 허용된 redirect_uri", {"client": "mobile", "redirect_uri": MOBILE_REDIRECT, **pkce},
+             f"{MOBILE_REDIRECT}?error=rate_limited"),
+            ("모바일 허용 안 된 redirect_uri", {"client": "mobile", "redirect_uri": "https://evil.example/cb"},
+             web_login_error("rate_limited")),
+            ("모바일 redirect_uri 없음", {"client": "mobile"}, web_login_error("rate_limited")),
+        ):
+            r = await c.get("/auth/kakao", params=params)
+            check(f"시작 레이트 리밋({label}) -> {expected}", is_redirect(r, expected),
+                  (r.status_code, r.headers.get("location")))
+        check("시작 레이트 리밋: state를 만들지 않음", await state_keys() == before)
+
+        # 콜백: 모바일 state는 남기고 딥링크로
+        rate_limit_dependency.is_limited = original_is_limited
+        fake_userinfo = google_user("ratelimit")
+        _, _, state = await start("google", **pkce)
+        force_limit("auth_callback")
+        r = await callback("google", code="provider-code", state=state)
+        check("콜백 레이트 리밋(모바일 state) -> redirect_uri?error=rate_limited",
+              is_redirect(r, f"{MOBILE_REDIRECT}?error=rate_limited"), (r.status_code, r.headers.get("location")))
+        check("콜백 레이트 리밋: state를 지우지 않음", await redis_client.exists(f"{OAUTH_STATE_PREFIX}{state}") == 1)
+        check("콜백 레이트 리밋: 회원을 만들지 않음",
+              not await scalar("SELECT count(*) FROM users WHERE social_id = 'mobileauth-ratelimit'"))
+
+        rate_limit_dependency.is_limited = original_is_limited
+        r = await callback("google", code="provider-code", state=state)
+        code = query_of(r.headers.get("location", "")).get("code")
+        if code:
+            created_keys.add(f"{OAUTH_MOBILE_CODE_PREFIX}{code}")
+        check("콜백 레이트 리밋이 풀린 뒤: 같은 state로 로그인 이어짐 -> redirect_uri?code=...", bool(code), r.headers.get("location"))
+        check("콜백 레이트 리밋이 풀린 뒤: state는 한 번 쓰고 삭제", not await redis_client.exists(f"{OAUTH_STATE_PREFIX}{state}"))
+        user_id = await scalar("SELECT id FROM users WHERE social_id = 'mobileauth-ratelimit'")
+        if user_id:
+            created_user_ids.add(user_id)
+
+        force_limit("auth_callback")
+        for label, params in (("state 없음", {"code": "x"}), ("모르는 state", {"code": "x", "state": "no-such-state"})):
+            r = await callback("naver", **params)
+            check(f"콜백 레이트 리밋({label}) -> 웹 /login?error=rate_limited",
+                  is_redirect(r, web_login_error("rate_limited")), (r.status_code, r.headers.get("location")))
+        _, _, web_state = await start("google")
+        r = await callback("google", code="x", state=web_state)
+        check("콜백 레이트 리밋(웹 state) -> 웹 /login?error=rate_limited",
+              is_redirect(r, web_login_error("rate_limited")), (r.status_code, r.headers.get("location")))
+
+        # 앱·웹 코드가 직접 부르는 API는 그대로 JSON 429
+        force_limit("auth_mobile_token", "auth_refresh")
+        for path, body in (("/auth/mobile/token", {"code": "x", "codeVerifier": PKCE_VERIFIER}),
+                           ("/auth/refresh", {"refreshToken": "x"})):
+            r = await c.post(path, json=body)
+            check(f"{path} 레이트 리밋 -> JSON 429 + Retry-After",
+                  r.status_code == 429 and r.json().get("detail") == RATE_LIMITED_DETAIL
+                  and int(r.headers.get("retry-after", "0")) >= 1, (r.status_code, r.text, r.headers.get("retry-after")))
+    finally:
+        rate_limit_dependency.is_limited = original_is_limited
+        c.cookies.clear()
 
 
 async def main() -> int:

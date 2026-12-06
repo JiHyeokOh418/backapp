@@ -286,6 +286,20 @@ class AuthService:
     # - state가 없거나 만료·재사용이면 None (라우터가 로그인 화면으로 돌려보낸다)
     async def validate_oauth_state(self, state: str | None) -> dict | None:
         saved = await self.redis_repo.pop(f"{OAUTH_STATE_PREFIX}{state}") if state else None
+        return self._parse_oauth_context(saved)
+
+
+    # state를 지우지 않고 읽기만 한다. (콜백이 레이트 리밋에 걸렸을 때 어느 클라이언트로 돌려보낼지 알기 위해)
+    # - 지우지 않으므로 사용자가 잠시 뒤 다시 시도하면 남은 유효시간(5분) 안에서 같은 state로 이어갈 수 있다.
+    #   state는 여전히 validate_oauth_state에서 한 번만 쓰인다.
+    async def peek_oauth_state(self, state: str | None) -> dict | None:
+        saved = await self.redis_repo.get(f"{OAUTH_STATE_PREFIX}{state}") if state else None
+        return self._parse_oauth_context(saved)
+
+
+    # redis에 저장한 state 값 -> oauth_context (없으면 None)
+    @staticmethod
+    def _parse_oauth_context(saved: str | None) -> dict | None:
         if saved is None:
             return None
 

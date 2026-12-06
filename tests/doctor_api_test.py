@@ -37,11 +37,11 @@ from app.dependencie import rate_limit_dependency  # noqa: E402
 
 
 # 레이트 리밋은 끈다. (같은 회원·IP로 1분에 여러 번 부른다. 레이트 리밋 확인은 security_settings_test.py)
-async def _no_rate_limit(*args, **kwargs) -> None:
-    return None
+async def _no_rate_limit(*args, **kwargs) -> bool:
+    return False
 
 
-rate_limit_dependency.hit = _no_rate_limit
+rate_limit_dependency.is_limited = _no_rate_limit
 
 KST = timezone(timedelta(hours=9))
 engine.echo = False  # SQL 로그 끄기
