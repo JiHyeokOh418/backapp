@@ -688,6 +688,17 @@ class CareRequestService:
             followup_choice=followup_choice,
         )
 
+    # GET /care-requests/appointments/{appointment_id}: 본인 예약이 아니면 404 (존재 여부를 숨긴다)
+    async def get_my_appointment(self, current_user: UserClaimDTO, appointment_id: int) -> PatientAppointmentDetailDTO:
+        self._ensure_patient(current_user)
+        appointment = await self.repo.find_appointment(appointment_id)
+        if not appointment or appointment.patient_id != current_user.id:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="예약이 존재하지 않습니다."
+            )
+        return self._to_appointment_detail(appointment, await self.repo.find_followup_choice(appointment_id))
+
     # GET /care-requests/appointments/pending-followup
     # - 완료(completed)됐고 선택 기록이 없는 내 예약 중 completed_at 최신 1건, 없으면 None
     # - 완료 후 FOLLOWUP_PENDING_DAYS(14일)가 지난 예약은 뺀다. [가정]

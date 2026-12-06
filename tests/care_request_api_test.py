@@ -460,6 +460,21 @@ async def run_stage4(send, u: dict, req3: int, winner: str, loser: str, winner_h
     check("알림 API(2-3): 예약 확정 알림에 appointmentId·requestId",
           s == 200 and item and item["appointmentId"] == appointment_id and item["requestId"] == req3, item)
 
+    detail = f"/care-requests/appointments/{appointment_id}"
+    s, d = await send("GET", detail, who="p2")
+    check("예약 상세(2-2): 본인 200, 병원 좌표·의사 이름, followupChoice null",
+          s == 200 and d["appointmentId"] == appointment_id and d["requestId"] == req3 and d["status"] == "booked"
+          and d["hospital"]["hospitalId"] == winner_hospital.hospital_id
+          and d["hospital"]["latitude"] == float(winner_hospital.latitude)
+          and d["doctor"] == {"doctorId": u[winner].id, "name": u[winner].name}
+          and d["followupChoice"] is None and d["completedAt"] is None, d)
+    s, _ = await send("GET", detail, who="p1")
+    check("예약 상세(2-2): 남의 예약 -> 404", s == 404, s)
+    s, _ = await send("GET", "/care-requests/appointments/999999999", who="p2")
+    check("예약 상세(2-2): 없는 예약 -> 404", s == 404, s)
+    s, _ = await send("GET", detail, who=winner)
+    check("예약 상세(2-2): 환자가 아님 -> 403", s == 403, s)
+
     s, _ = await send("POST", path, {**body, "scheduledAt": (start + timedelta(hours=2)).isoformat()}, who=winner)
     check("예약 확정: 이미 booked (connected 아님) -> 409", s == 409, s)
 
@@ -545,6 +560,8 @@ async def run_stage5(send, u: dict, h: dict, appointment_id: int, winner: str, w
         s, _ = await send("POST", register, {"choice": choice}, who="p2")
         check(f"두 번째 선택(2-4): {choice} -> 409", s == 409, s)
     check("DB(2-4): 두 번째 선택 뒤에도 1건", await followups(appointment_id) == ["register"], await followups(appointment_id))
+    s, d = await send("GET", f"/care-requests/appointments/{appointment_id}", who="p2")
+    check("예약 상세(2-2): followupChoice register", s == 200 and d["followupChoice"] == "register", d)
     s, d = await send("GET", pending, who="p2")
     check("선택 대기(2-4): 선택 후 null", s == 200 and d is None, d)
 

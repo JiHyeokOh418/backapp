@@ -217,6 +217,30 @@ async def get_pending_followup_appointment(
     )
 
 
+# 2-2. 내 예약 상세 (S9·S10): 병원(좌표 포함)·의사·진료 후 선택
+@router.get(
+    "/appointments/{appointment_id}",
+    summary="내 예약 상세 조회",
+    response_model=ApiResponseDTO[PatientAppointmentDetailDTO],
+    responses={
+        403: NOT_PATIENT,
+        404: error_example("예약이 없거나 내 예약이 아님", "예약이 존재하지 않습니다."),
+    }
+)
+async def get_my_appointment(
+    appointment_id: int,
+    current_user: UserClaimDTO = Depends(get_current_user),
+    care_request_service: CareRequestService = Depends(get_care_request_service)
+):
+    appointment = await care_request_service.get_my_appointment(current_user, appointment_id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="예약 상세 조회 완료",
+        data=appointment
+    )
+
+
 # 9. 진료 후 담당 등록 (연결-09): register = 이 의사를 담당으로 / once = 이번만 (data=null)
 # - 두 선택 모두 appointment_followups에 저장한다. 이미 선택한 예약이면 409.
 @router.post(
