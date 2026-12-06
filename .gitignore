@@ -104,3 +104,12 @@ environment.yaml
 .claude
 src/scripts
 resource
+# 모델 가중치 (F6 위험분석 등, 따로 전달)
+src/app/weight/*
+!src/app/weight/.gitkeep
+
+# 위험 사전: AI Hub 파생물이라 GitHub 업로드 금지 (따로 전달, F6_LEXICON)
+src/app/ml/resources/risk_lexicon_*.yaml
+
+# 테스트 기대값 CSV: 모델 담당이 전달 (평가셋·시나리오 원문이 들어 있어 커밋하지 않는다)
+tests/fixtures/*.csv

@@ -45,3 +45,4 @@ dependencies:
         - llama_index
         - anthropic
         - transformers
+        - pyyaml

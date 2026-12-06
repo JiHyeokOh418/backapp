@@ -18,8 +18,11 @@ from app.models.care_relation_model import CareRelation
 from app.models.emotion_analysis_model import EmotionAnalysis
 from app.models.risk_event_model import RiskEvent
 from app.models.guard_check_model import GuardCheck
+from app.models.risk_event_action_model import RiskEventAction
+from app.models.notification_model import Notification
 from app.models.user_model import User
-from app.enums.risk_event_enum import RiskEventOrigin
+from app.enums.risk_event_enum import RiskEventLevel, RiskEventOrigin
+from app.enums.risk_event_action_enum import RiskEventActionAction
 from app.enums.guard_check_enum import GuardCheckGate
 from app.enums.chat_session_enum import ChatSessionStatus, ChatSessionType
 from app.enums.message_enum import MessageRole
@@ -33,6 +36,8 @@ KST = timezone(timedelta(hours=9)) # UTC+9
 # 일일 세션 스케줄러 중복 실행 방지용 advisory lock 번호
 # (일정 알림 20261125, 진료 요청 20261126·20261127과 겹치지 않게)
 DAILY_SESSION_LOCK_KEY = 20261129
+# 위험분석 저장: 같은 환자의 위험 저장·알림을 줄 세운다 (동시 high 알림 중복 방지)
+RISK_EVENT_LOCK_KEY = 20261206
 
 
 # AI 상담(세션, 메시지, 체크리스트, LLM 호출) DB 접근
@@ -681,6 +686,114 @@ class LlmRepository:
         self.db.add(analysis)
         await self.db.flush()
         return analysis
+
+
+    # 위험분석 (F6)
+    # 28. 위험분석 문맥: 같은 세션에서 before_seq 앞의 메시지 limit개 (seq 내림차순)
+    # - 반환: (role 값, content, created_at). 6시간 끊기는 service(build_context)가 한다.
+    async def find_context_messages(
+        self, session_id: int, before_seq: int, limit: int = 3
+    ) -> list[tuple[str, str, datetime]]:
+        query = (
+            select(Message.role, Message.content, Message.created_at)
+            .where(Message.session_id == session_id, Message.seq < before_seq)
+            .order_by(Message.seq.desc())
+            .limit(limit)
+        )
+        result = await self.db.execute(query)
+        return [(MessageRole(role).value, content, created_at) for role, content, created_at in result.all()]
+
+
+    # 29. 이 사용자의 규칙 하한 직접 발동(근거가 session이 아닌 것) 최근 시각 (since 이후, 없으면 None)
+    async def find_last_floor_event_at(self, user_id: int, since: datetime) -> datetime | None:
+        floor_why = RiskEvent.matched_terms["floor"].astext
+        query = select(func.max(RiskEvent.created_at)).where(
+            RiskEvent.user_id == user_id,
+            RiskEvent.origin == RiskEventOrigin.CHAT,
+            RiskEvent.created_at >= since,
+            floor_why.is_not(None),
+            floor_why != "session",
+        )
+        return (await self.db.execute(query)).scalar()
+
+
+    # 30. 이 사용자의 high 최근 시각 (since 이후, 없으면 None)
+    async def find_last_high_event_at(self, user_id: int, since: datetime) -> datetime | None:
+        query = select(func.max(RiskEvent.created_at)).where(
+            RiskEvent.user_id == user_id,
+            RiskEvent.origin == RiskEventOrigin.CHAT,
+            RiskEvent.level == RiskEventLevel.HIGH,
+            RiskEvent.created_at >= since,
+        )
+        return (await self.db.execute(query)).scalar()
+
+
+    # 31. 같은 사용자·같은 등급 위험에 붙은 알림성 대응(notify_doctor, review)의 최근 시각 (60분 묶기용)
+    async def find_recent_notify_action(
+        self, user_id: int, level: RiskEventLevel, since: datetime
+    ) -> datetime | None:
+        query = (
+            select(func.max(RiskEventAction.created_at))
+            .join(RiskEvent, RiskEventAction.risk_event_id == RiskEvent.id)
+            .where(
+                RiskEvent.user_id == user_id,
+                RiskEvent.level == level,
+                RiskEventAction.action.in_([RiskEventActionAction.NOTIFY_DOCTOR, RiskEventActionAction.REVIEW]),
+                RiskEventAction.created_at >= since,
+            )
+        )
+        return (await self.db.execute(query)).scalar()
+
+
+    # 32. since 이후 같은 category 위험 기록 수 (is_repeated용, 이번 건은 아직 저장 전)
+    async def count_recent_category(self, user_id: int, category: str, since: datetime) -> int:
+        query = select(func.count(RiskEvent.id)).where(
+            RiskEvent.user_id == user_id,
+            RiskEvent.category == category,
+            RiskEvent.created_at >= since,
+        )
+        return (await self.db.execute(query)).scalar_one()
+
+
+    # 33. 환자의 담당 의사 id (종료되지 않은 관계, doctor_repository.care_patient_ids와 같은 조건)
+    async def find_care_doctor_ids(self, patient_id: int) -> list[int]:
+        query = select(CareRelation.doctor_id).where(
+            CareRelation.patient_id == patient_id,
+            CareRelation.ended_at.is_(None),
+        )
+        return list((await self.db.execute(query)).scalars().all())
+
+
+    # 33-1. 같은 환자의 위험 저장을 줄 세운다 (트랜잭션이 끝나면 자동으로 풀림)
+    # - "60분 묶기 확인 -> 알림 저장" 사이에 같은 환자의 다른 발화 저장이 끼어들지 못하게 한다.
+    # - care_request_repository.lock_patient와 같은 두 정수 키 버전(int4, int4). 스케줄러의 단일 키 잠금과 겹치지 않는다.
+    async def lock_user_risk(self, user_id: int) -> None:
+        await self.db.execute(select(func.pg_advisory_xact_lock(RISK_EVENT_LOCK_KEY, user_id % 2_147_483_647)))
+
+
+    # 34. 저장 (flush까지만, commit은 service)
+    async def create_guard_check(self, **fields: Any) -> GuardCheck:
+        return await self._add(GuardCheck(**fields))
+
+
+    async def create_risk_event(self, **fields: Any) -> RiskEvent:
+        return await self._add(RiskEvent(**fields))
+
+
+    async def create_risk_event_action(self, **fields: Any) -> RiskEventAction:
+        return await self._add(RiskEventAction(**fields))
+
+
+    async def create_notifications(self, rows: list[dict]) -> None:
+        if rows:
+            self.db.add_all([Notification(**row) for row in rows])
+            await self.db.flush()
+
+
+    async def _add(self, row):
+        self.db.add(row)
+        await self.db.flush()
+        return row
 
 
 
