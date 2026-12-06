@@ -12,6 +12,7 @@ from app.schema.auth_schema import (
 )
 from app.service.auth_service import AuthService, get_auth_service, OAUTH_CLIENT_WEB, OAUTH_CLIENT_MOBILE
 from app.dependencie.auth_dependency import get_current_user, get_tokens
+from app.dependencie.rate_limit_dependency import rate_limit, RATE_LIMITED_RESPONSE
 from app.util.jwt_token_util import ACCESS_TOKEN_EXPIRE_SECONDS, REFRESH_TOKEN_EXPIRE_SECONDS
 
 # 소셜 로그인용
@@ -45,7 +46,8 @@ START_RESPONSES = {
             "code_challenge_method가 S256이 아님, code_challenge 형식이 틀림, (운영) code_challenge 없음"
         ),
         "content": {"application/json": {"example": {"detail": "validate_mobile_redirect_uri 허용되지 않은 redirect_uri입니다."}}}
-    }
+    },
+    429: RATE_LIMITED_RESPONSE
 }
 
 # 소셜 로그인 실패 시 넘기는 error 코드
@@ -55,6 +57,12 @@ LOGIN_ERROR_SOCIAL_INFO = "social_info_missing"      # 이메일 미동의 등 �
 LOGIN_ERROR_FAILED = "login_failed"                  # state 검증 실패, 제공처 응답 실패, 회원 조회/가입 중 서버 오류
 LOGIN_ERROR_DOCTOR_ACCOUNT = "doctor_account"        # (모바일) 의사 계정·웹으로 가입한 계정 (앱은 환자 전용)
 LOGIN_ERROR_PATIENT_ACCOUNT = "patient_account"      # (웹) 앱으로 가입한 환자 계정 (웹은 의사 전용)
+
+# 레이트 리밋 (로그인 전 API라 접속 IP별). 제공처 세 곳이 한 카운터를 나눠 쓴다.
+AUTH_START_LIMIT = rate_limit("auth_start", 30, 60, key="ip")
+AUTH_CALLBACK_LIMIT = rate_limit("auth_callback", 30, 60, key="ip")
+MOBILE_TOKEN_LIMIT = rate_limit("auth_mobile_token", 10, 60, key="ip")
+REFRESH_LIMIT = rate_limit("auth_refresh", 30, 60, key="ip")
 
 # 제공처(구글·카카오·네이버) 요청 제한 시간(초)
 PROVIDER_TIMEOUT_SECONDS = 10
@@ -75,7 +83,8 @@ CALLBACK_RESPONSES = {
             "- patient_account: (웹) 앱으로 가입한 환자 계정\n"
             "- doctor_account: (모바일) 의사 계정 또는 웹으로 가입한 계정"
         )
-    }
+    },
+    429: RATE_LIMITED_RESPONSE
 }
 
 
@@ -89,7 +98,7 @@ GOOGLE_REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI")                # 웹용 �
 GOOGLE_MOBILE_REDIRECT_URI = os.getenv("GOOGLE_MOBILE_REDIRECT_URI")  # 앱용 콜백 주소 (비어 있으면 웹용)
 
 # /auth/google
-@router.get("/google", status_code=307, responses=START_RESPONSES, summary="구글 로그인 리다이렉트")
+@router.get("/google", status_code=307, responses=START_RESPONSES, dependencies=[Depends(AUTH_START_LIMIT)], summary="구글 로그인 리다이렉트")
 async def google_login(
     client: str = Query(default=OAUTH_CLIENT_WEB, description=CLIENT_QUERY_DESCRIPTION),
     redirect_uri: str | None = Query(default=None, description=REDIRECT_URI_QUERY_DESCRIPTION),
@@ -105,7 +114,7 @@ async def google_login(
 
 
 # /auth/google/callback
-@router.get("/google/callback", summary="구글 로그인 콜백", status_code=307, responses=CALLBACK_RESPONSES)
+@router.get("/google/callback", summary="구글 로그인 콜백", status_code=307, responses=CALLBACK_RESPONSES, dependencies=[Depends(AUTH_CALLBACK_LIMIT)])
 async def google_login_callback(
     code: str | None = None,
     state: str | None = None,
@@ -144,7 +153,7 @@ KAKAO_TOKEN_URL = os.getenv("KAKAO_TOKEN_URL")
 KAKAO_USERINFO_URL = os.getenv("KAKAO_USERINFO_URL")
 
 # /auth/kakao
-@router.get("/kakao", status_code=307, responses=START_RESPONSES, summary="카카오 로그인 리다이렉트")
+@router.get("/kakao", status_code=307, responses=START_RESPONSES, dependencies=[Depends(AUTH_START_LIMIT)], summary="카카오 로그인 리다이렉트")
 async def kakao_login(
     client: str = Query(default=OAUTH_CLIENT_WEB, description=CLIENT_QUERY_DESCRIPTION),
     redirect_uri: str | None = Query(default=None, description=REDIRECT_URI_QUERY_DESCRIPTION),
@@ -160,7 +169,7 @@ async def kakao_login(
 
 
 # /auth/kakao/callback
-@router.get("/kakao/callback", summary="카카오 로그인 콜백", status_code=307, responses=CALLBACK_RESPONSES)
+@router.get("/kakao/callback", summary="카카오 로그인 콜백", status_code=307, responses=CALLBACK_RESPONSES, dependencies=[Depends(AUTH_CALLBACK_LIMIT)])
 async def kakao_login_callback(
     code: str | None = None,
     state: str | None = None,
@@ -201,7 +210,7 @@ NAVER_TOKEN_URL = os.getenv("NAVER_TOKEN_URL")
 NAVER_USERINFO_URL = os.getenv("NAVER_USERINFO_URL")
 
 # /auth/naver
-@router.get("/naver", status_code=307, responses=START_RESPONSES, summary="네이버 로그인 리다이렉트")
+@router.get("/naver", status_code=307, responses=START_RESPONSES, dependencies=[Depends(AUTH_START_LIMIT)], summary="네이버 로그인 리다이렉트")
 async def naver_login(
     client: str = Query(default=OAUTH_CLIENT_WEB, description=CLIENT_QUERY_DESCRIPTION),
     redirect_uri: str | None = Query(default=None, description=REDIRECT_URI_QUERY_DESCRIPTION),
@@ -217,7 +226,7 @@ async def naver_login(
 
 
 # /auth/naver/callback
-@router.get("/naver/callback", summary="네이버 로그인 콜백", status_code=307, responses=CALLBACK_RESPONSES)
+@router.get("/naver/callback", summary="네이버 로그인 콜백", status_code=307, responses=CALLBACK_RESPONSES, dependencies=[Depends(AUTH_CALLBACK_LIMIT)])
 async def naver_login_callback(
     code: str | None = None,
     state: str | None = None,
@@ -284,8 +293,10 @@ async def logout(
                     }
                 }
             }
-        }
-    }
+        },
+        429: RATE_LIMITED_RESPONSE
+    },
+    dependencies=[Depends(REFRESH_LIMIT)]
 )
 async def refresh(
     request: Request,
@@ -341,8 +352,10 @@ async def refresh(
                     }
                 }
             }
-        }
-    }
+        },
+        429: RATE_LIMITED_RESPONSE
+    },
+    dependencies=[Depends(MOBILE_TOKEN_LIMIT)]
 )
 async def exchange_mobile_token(
     token_request: MobileTokenRequestDTO,

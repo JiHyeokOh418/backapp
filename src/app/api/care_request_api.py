@@ -18,6 +18,7 @@ from app.schema.doctor_schema import AppointmentDetailResponseDTO
 from app.schema.common_schema import ApiResponseDTO
 from app.enums.care_request_enum import CareRequestStatus
 from app.dependencie.auth_dependency import get_current_user, get_current_doctor
+from app.dependencie.rate_limit_dependency import rate_limit, RATE_LIMITED_RESPONSE
 from app.dependencie.consent_dependency import require_consents
 from app.enums.consent_enum import ConsentType
 
@@ -51,6 +52,12 @@ NEARBY_REQUEST_CONSENTS = require_consents(
 # - 담당 의사에게 빠른 진료 요청 / 진료 후 담당 의사 등록: 의료진 제공
 MEDICAL_STAFF_CONSENTS = require_consents(ConsentType.MEDICAL_STAFF_SHARING)
 
+# 레이트 리밋 (회원별)
+# - 진료 요청(근처 병원·담당 의사): 한 카운터를 나눠 쓴다. 요청마다 병원에 알림이 가므로 1시간 단위로 묶는다.
+# - 예약 채팅 메시지 보내기
+CARE_REQUEST_CREATE_LIMIT = rate_limit("care_request_create", 10, 3600)
+CARE_REQUEST_MESSAGE_LIMIT = rate_limit("care_request_message", 30, 60)
+
 # 요청 결과 상태별 안내 문구 (위기 상태여도 위험도 문구는 쓰지 않는다, 공통-05)
 CREATE_MESSAGES = {
     CareRequestStatus.CONTACTING: "주변 병원에 연락했어요.",
@@ -73,8 +80,9 @@ CREATE_MESSAGES = {
     responses={
         403: NOT_PATIENT,
         409: error_example("진행 중인 요청이 있음", "진행 중인 진료 요청이 있습니다."),
+        429: RATE_LIMITED_RESPONSE,
     },
-    dependencies=[Depends(NEARBY_REQUEST_CONSENTS)]
+    dependencies=[Depends(NEARBY_REQUEST_CONSENTS), Depends(CARE_REQUEST_CREATE_LIMIT)]
 )
 async def create_care_request(
     dto: CareRequestCreateDTO,
@@ -145,8 +153,9 @@ async def cancel_care_request(
     responses={
         403: NOT_PATIENT,
         409: error_example("진행 중인 요청이 있음 / 담당 의사 없음", "담당 의사가 없습니다."),
+        429: RATE_LIMITED_RESPONSE,
     },
-    dependencies=[Depends(MEDICAL_STAFF_CONSENTS)]
+    dependencies=[Depends(MEDICAL_STAFF_CONSENTS), Depends(CARE_REQUEST_CREATE_LIMIT)]
 )
 async def create_direct_care_request(
     dto: CareRequestDirectCreateDTO,
@@ -228,7 +237,9 @@ async def get_request_messages(
         403: NOT_CHAT_MEMBER,
         404: REQUEST_NOT_EXISTS,
         409: error_example("연결 전·취소·만료 또는 예약 진료일이 지남", "메시지를 보낼 수 없는 상태의 요청입니다."),
-    }
+        429: RATE_LIMITED_RESPONSE,
+    },
+    dependencies=[Depends(CARE_REQUEST_MESSAGE_LIMIT)]
 )
 async def send_request_message(
     request_id: int,

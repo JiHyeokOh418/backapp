@@ -1,0 +1,97 @@
+import os
+import time
+import logging
+from typing import Literal
+from dotenv import load_dotenv
+from fastapi import Depends, HTTPException, Request, status
+from app.repository.redis_repository import RedisRepository, get_redis_repository
+from app.dependencie.auth_dependency import get_current_user
+from app.schema.user_schema import UserClaimDTO
+
+load_dotenv()
+logger = logging.getLogger(__name__)
+
+# 레이트 리밋 (Redis 고정 구간 카운터)
+# - 키: rate_limit:{name}:{user_id 또는 ip}:{구간 번호}. 구간 번호 = 지금(초) // window_seconds
+# - 한도를 넘으면 429 + Retry-After(이 구간이 끝날 때까지 남은 초)
+# - Redis 오류면 막지 않고 통과시킨다. (Redis가 잠깐 끊겼다고 서비스 전체가 멈추지 않게. 경고 로그만 남긴다)
+# - 한도는 환경 변수 RATE_LIMIT_{NAME}="횟수/초"로 바꿀 수 있다. (예: RATE_LIMIT_CHAT_MESSAGE=20/60)
+RATE_LIMIT_PREFIX = "rate_limit:"
+RATE_LIMITED_DETAIL = "RATE_LIMITED 요청이 너무 많아요. 잠시 후 다시 시도해 주세요."
+
+# 첫 증가 때만 만료를 건다. INCR과 EXPIRE를 한 번에 처리해야 만료 없는 키가 남지 않는다.
+# KEYS: 카운터 키 / ARGV: 만료(초)
+INCR_SCRIPT = """
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+return count
+"""
+
+# Swagger 문서용 429 응답
+RATE_LIMITED_RESPONSE = {
+    "description": "요청이 너무 많음 (Retry-After 헤더: 다시 시도할 수 있을 때까지 남은 초)",
+    "content": {"application/json": {"example": {"detail": RATE_LIMITED_DETAIL}}}
+}
+
+
+# 환경 변수 RATE_LIMIT_{NAME}="횟수/초"가 있으면 그 값, 없으면 기본값. 형식이 틀리면 서버 시작을 멈춘다.
+def _read_limit(name: str, limit: int, window_seconds: int) -> tuple[int, int]:
+    env_name = f"RATE_LIMIT_{name.upper()}"
+    raw = os.getenv(env_name)
+    if not raw:
+        return limit, window_seconds
+    try:
+        limit, window_seconds = (int(part) for part in raw.split("/"))
+    except ValueError:
+        raise RuntimeError(f"{env_name}는 '횟수/초' 형식이어야 합니다. (예: 20/60)")
+    if limit < 1 or window_seconds < 1:
+        raise RuntimeError(f"{env_name}의 횟수와 초는 1 이상이어야 합니다.")
+    return limit, window_seconds
+
+
+# 한 번 세고, 한도를 넘었으면 429
+async def hit(redis_repo: RedisRepository, name: str, subject: str, limit: int, window_seconds: int) -> None:
+    now = int(time.time())
+    window_no = now // window_seconds
+    try:
+        count = await redis_repo.eval(INCR_SCRIPT, [f"{RATE_LIMIT_PREFIX}{name}:{subject}:{window_no}"], [window_seconds])
+    except Exception as e:
+        logger.warning("레이트 리밋 확인 실패 -> 통과: name=%s %s", name, type(e).__name__)
+        return
+
+    if count > limit:
+        retry_after = (window_no + 1) * window_seconds - now
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=RATE_LIMITED_DETAIL,
+            headers={"Retry-After": str(max(retry_after, 1))}
+        )
+
+
+# 레이트 리밋 의존성 만들기
+# - 사용: @router.post(..., dependencies=[Depends(rate_limit("chat_message", 20, 60))])
+# - name이 같으면 같은 카운터를 쓴다. (예: 세션 시작·종료가 한 한도를 나눠 쓴다)
+# - key="user": 로그인 회원별. get_current_user는 같은 요청 안에서 FastAPI가 결과를 재사용하므로 토큰을 두 번 해석하지 않는다.
+# - key="ip": 접속 IP별 (로그인 전 API). request.client.host만 쓴다.
+#   X-Forwarded-For는 위조할 수 있어 쓰지 않는다. 프록시(로드밸런서·ngrok 등) 뒤에 두면 모두 프록시 IP 하나로 세어지므로,
+#   그때는 uvicorn --proxy-headers --forwarded-allow-ips=<프록시 IP>로 신뢰할 프록시만 지정해 client.host를 실제 IP로 바꾼다.
+def rate_limit(name: str, limit: int, window_seconds: int, key: Literal["user", "ip"] = "user"):
+    limit, window_seconds = _read_limit(name, limit, window_seconds)
+
+    if key == "user":
+        async def by_user(
+            current_user: UserClaimDTO = Depends(get_current_user),
+            redis_repo: RedisRepository = Depends(get_redis_repository)
+        ) -> None:
+            await hit(redis_repo, name, str(current_user.id), limit, window_seconds)
+        return by_user
+
+    if key == "ip":
+        async def by_ip(
+            request: Request,
+            redis_repo: RedisRepository = Depends(get_redis_repository)
+        ) -> None:
+            await hit(redis_repo, name, request.client.host if request.client else "unknown", limit, window_seconds)
+        return by_ip
+
+    raise ValueError(f"rate_limit key는 user 또는 ip여야 합니다: {key}")
