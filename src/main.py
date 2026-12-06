@@ -16,6 +16,7 @@ from app.dependencie.consent_dependency import require_signup_consents
 from app.service.schedule_reminder_service import run_schedule_reminder_loop
 from app.service.care_request_service import run_care_request_expire_loop
 from app.service.llm_service import run_daily_session_loop
+from app.seed.base_data import run_startup_seed
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -23,6 +24,9 @@ async def lifespan(app: FastAPI):
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         print("PostgreSQL 연결 성공!")
+
+    # 기준 데이터(미션·체크리스트·아이템·표정·꽃) 중 없는 id만 넣는다. (AUTO_SEED_BASE_DATA=false면 건너뜀)
+    await run_startup_seed()
 
     async with start_redis_client(app):
         print("Redis 연결 성공!")
