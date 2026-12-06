@@ -260,6 +260,11 @@ async def run_stage2(send, u: dict, h: dict, req_cancelled: int) -> None:
     titles = [t for (t,) in await rows(
         "select title from notifications where user_id = :u and request_id = :r", u=u["p2"].id, r=req3)]
     check("DB: 환자 알림 1건 '병원이 연락 가능해요'", titles == ["병원이 연락 가능해요"], titles)
+    s, d = await send("GET", "/notifications", who="p2")
+    item = next((x for x in (d or {}).get("items", []) if x["title"] == "병원이 연락 가능해요"), None)
+    check("알림 API(2-3): 연락 가능 알림에 requestId", s == 200 and item and item["requestId"] == req3
+          and item["appointmentId"] is None, item)
+
     s, d = await send("GET", "/doctor/care-requests?tab=connected", who=winner)
     item = find(d, req3)
     check("connected 탭: 이긴 병원, patient 이름 있음",
@@ -447,6 +452,11 @@ async def run_stage4(send, u: dict, req3: int, winner: str, loser: str, winner_h
           s == 200 and d["status"] == "booked" and ap and ap["appointmentId"] == appointment_id
           and ap["contactMethod"] == "chat" and ap["status"] == "booked" and ap["createdAt"]
           and ap["scheduledAt"] == start.isoformat(), d)
+    s, d = await send("GET", "/notifications", who="p2")
+    item = next((x for x in (d or {}).get("items", []) if x["notificationType"] == "appointment"), None)
+    check("알림 API(2-3): 예약 확정 알림에 appointmentId·requestId",
+          s == 200 and item and item["appointmentId"] == appointment_id and item["requestId"] == req3, item)
+
     s, _ = await send("POST", path, {**body, "scheduledAt": (start + timedelta(hours=2)).isoformat()}, who=winner)
     check("예약 확정: 이미 booked (connected 아님) -> 409", s == 409, s)
 

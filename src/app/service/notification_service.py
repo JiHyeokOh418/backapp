@@ -26,6 +26,8 @@ class NotificationService:
             content=notification.content,
             created_at=notification.created_at,
             read_at=notification.read_at,
+            request_id=notification.request_id,
+            appointment_id=notification.appointment_id,
             schedule=NotificationScheduleDTO(
                 schedule_id=schedule.schedule_id,
                 title=schedule.title,
@@ -60,8 +62,6 @@ class NotificationService:
 
         await self.repo.mark_read(user_id, notification_id)
         return self._to_response(await self.repo.find_notification(user_id, notification_id))
-
-
 
 # 레포지토리 주입 팩토리 함수
 def get_notification_service(repo: NotificationRepository = Depends(get_notification_repository)):

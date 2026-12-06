@@ -19,8 +19,11 @@ class NotificationResponseDTO(BaseDTO):
     created_at: KstDateTime
     read_at: KstDateTime | None = None     # null이면 안 읽음
     schedule: NotificationScheduleDTO | None = None  # 일정이 연결돼 있으면 (일정이 지워졌으면 null)
+    request_id: int | None = None       # 관련 진료 요청 (누르면 요청 결과 화면 S7)
+    appointment_id: int | None = None   # 관련 예약 (누르면 예약 상세 S9)
 
 
 # 알림 목록 (페이지 + 안 읽은 개수)
 class NotificationPageResponseDTO(PageResponseDTO[NotificationResponseDTO]):
     unread_count: int   # 위기 알림을 뺀 안 읽은 알림 전체 개수 (페이지와 무관)
+
