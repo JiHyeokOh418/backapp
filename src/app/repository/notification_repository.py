@@ -79,6 +79,15 @@ class NotificationRepository:
         )
         await self.db.commit()
 
+    # 5. 모두 읽음 (안 읽은 것만, 위기 알림 제외) -> 바꾼 개수
+    async def mark_all_read(self, user_id: int) -> int:
+        result = await self.db.execute(
+            update(Notification)
+            .where(Notification.read_at.is_(None), *visible(user_id))
+            .values(read_at=datetime.now(KST))
+        )
+        await self.db.commit()
+        return result.rowcount
 
 
 # 주입 팩토리 메서드
