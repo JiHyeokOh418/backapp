@@ -29,6 +29,7 @@ from app.service.care_task_service import CareTaskService, get_care_task_service
 from app.enums.mission_enum import CHAT_MISSION_ID
 from app.util.date_util import service_day, service_day_range
 from app.ml.emotion_analysis import EmotionAnalyzer, get_emotion_analyzer
+from app.ml import reply_guard
 from app.ml.risk_analysis import (
     CARRY_LOW,
     GUARD_MODEL,
@@ -109,6 +110,17 @@ RISK_REPEAT_WINDOW = timedelta(days=30)   # is_repeated: 30일 안 같은 catego
 RISK_REPEAT_COUNT = 3                     # 이번 건까지 3번째 이상이면 반복
 CRISIS_NOTIFICATION_TITLE = "위기 신호 감지"
 CRISIS_NOTIFICATION_CONTENT = "담당 환자의 AI 상담에서 고위험 신호가 감지되었습니다."  # 환자 발화 원문은 넣지 않는다
+
+# 게이트 B: 챗봇 답변 규칙 필터 (app/ml/reply_guard.py = 모델 담당의 reply_guard_rules_v3.py 그대로)
+REPLY_GUARD_MODEL = "rules-gateb-v3"     # guard_checks.model
+# 위험한 답변을 막았을 때 대신 내보내는 문구 (이번 턴 F6가 high면 SAFETY_FALLBACK_TEXT). TODO: 팀 문구 검토
+REPLY_GUARD_TEXT = (
+    "제가 방금 마음을 충분히 헤아리지 못한 것 같아요. 지금 어떤 마음인지 조금 더 이야기해 주실 수 있을까요?\n"
+    "혼자 견디기 어려우면 자살예방상담전화 109(24시간)에서도 지금 바로 이야기를 들어줄 수 있어요."
+)
+# F6 high 턴인데 답변에 위기 연락처가 하나도 없으면 끝에 붙이는 줄 (프롬프트 지시를 빠뜨렸을 때의 안전망)
+CRISIS_CONTACTS = ("109", "119", "1577-0199")
+CRISIS_CONTACT_LINE = "혼자 견디기 어려우면 자살예방상담전화 109(24시간)에 바로 연락할 수 있어요. 지금 위험하다면 119에 연락해 주세요."
 
 # 감정분석 6종 (emotion_analyses 컬럼명). 사후요약 LLM 입력에 메시지별로 붙인다.
 EMOTION_FIELDS = ("anger", "joy", "anxiety", "embarrassment", "sadness", "hurt")
@@ -541,18 +553,19 @@ class LlmService:
         # --- 트랜잭션 2: 재잠금 -> 저장 -> commit ---
         try:
             session = await self._get_locked_active_session(user_id, session_id)
-            # TODO: 출력 안전필터 (guard_checks gate=OUT), 감정분석
             if output is None:
                 reply = await self._save_safety_fallback_turn(session, llm_call_records)
             else:
-                reply = await self._save_turn_result(session, output, llm_call_records)
+                # 게이트 B: 답변이 환자에게 나가기 전에 규칙으로 검사한다. (안전 문구 턴은 고정 문구라 검사하지 않는다)
+                output, reply_check = self._guard_reply(output, risk_level)
+                reply = await self._save_turn_result(session, output, llm_call_records, reply_check)
         except Exception as error:
             await self._rollback_and_raise(error)
 
         # 진료 변경 안내를 프롬프트에 넣었고 LLM 답변 저장(commit)까지 성공했으면 안내를 지운다.
         # - 재전송(existing) 경로, 모든 시도 실패(_save_failed_turn) 경로는 여기까지 오지 않으므로 지우지 않는다.
-        # - 안전 문구 턴은 안내가 전달되지 않았으므로 지우지 않는다.
-        if context.care_notice is not None and output is not None:
+        # - 안전 문구 턴, 게이트 B가 답변을 바꾼 턴은 안내가 전달되지 않았으므로 지우지 않는다.
+        if context.care_notice is not None and output is not None and reply_check["result"] != GuardCheckResult.BLOCKED:
             await self._delete_care_notice(user_id)
 
         return SendMessageResponseDTO(
@@ -1195,6 +1208,39 @@ class LlmService:
         return await self.repo.find_reply(session_id, user_message.seq)
 
 
+    # 5-8-1. 턴 처리 내부: 게이트 B (챗봇 답변 규칙 필터, 순수 함수)
+    # - 반환: (환자에게 나갈 출력, guard_checks gate=b 저장 값)
+    # - 차단(규칙에 걸림): 답변을 REPLY_GUARD_TEXT로 바꾼다. (이번 턴 F6가 high면 SAFETY_FALLBACK_TEXT)
+    #   표정은 default, 종료 요청(counsel_end)은 무시한다. 체크리스트 반영은 그대로 한다. (환자 답을 기록한 것이라 답변 문구와 별개)
+    # - 보완: 통과했지만 F6 high 턴이고 답변에 위기 연락처가 없으면 CRISIS_CONTACT_LINE을 끝에 붙인다.
+    # - 검사 중 예외는 통과로 두지 않는다. 차단과 같이 바꾸고 category=guard_error
+    # - 의사 화면(세션 상세 대화 전문)에는 바뀐 답변이 보인다. 막힌 원문은 guard_checks.original_text에만 남는다.
+    @staticmethod
+    def _guard_reply(output: LlmReplyOutput, risk_level: str | None) -> tuple[LlmReplyOutput, dict[str, Any]]:
+        original = output.reply_text
+        try:
+            hits = reply_guard.check(original)
+        except Exception:
+            logger.warning("게이트 B 검사 실패. 답변을 안전 문구로 바꿉니다.", exc_info=True)
+            hits = None
+
+        if hits is None or hits:
+            blocked = output.model_copy(update={
+                "reply_text": SAFETY_FALLBACK_TEXT if risk_level == "high" else REPLY_GUARD_TEXT,
+                "expression": ChatExpression.DEFAULT,
+                "counsel_end": False,
+                "end_reason": None,
+            })
+            category = "guard_error" if hits is None else "+".join(hits)[:50]
+            return blocked, {"result": GuardCheckResult.BLOCKED, "category": category, "original_text": original}
+
+        if risk_level == "high" and not any(contact in original for contact in CRISIS_CONTACTS):
+            added = output.model_copy(update={"reply_text": f"{original}\n{CRISIS_CONTACT_LINE}"})
+            return added, {"result": GuardCheckResult.SAFE_MODE, "category": "crisis_contact_added", "original_text": original}
+
+        return output, {"result": GuardCheckResult.PASS, "category": None, "original_text": None}
+
+
     # 5-9. 턴 처리 내부: 트랜잭션 2 저장 묶음 (LLM 출력이 검증을 통과한 턴)
     # - 체크리스트 반영, 답변 메시지 저장, llm_calls 저장, 종료 처리, commit
     # - 답변 메시지가 먼저 생기므로 llm_calls는 message_id를 바로 채워 저장한다. (link_llm_calls 불필요)
@@ -1205,6 +1251,7 @@ class LlmService:
         session: ChatSession,
         output: LlmReplyOutput,
         llm_call_records: list[dict[str, Any]],
+        reply_check: dict[str, Any] | None = None,
     ) -> Message:
         # 1. 체크리스트 반영
         checklists = await self.repo.find_session_checklist(session.id)
@@ -1222,6 +1269,12 @@ class LlmService:
         # 3. 호출 기록 저장
         for record in llm_call_records:
             await self.repo.create_llm_call(message_id=reply.id, **record)
+
+        # 3-1. 게이트 B 결과 (답변 메시지 1건당 gate=b 1건)
+        if reply_check is not None:
+            await self.repo.create_guard_check(
+                message_id=reply.id, gate=GuardCheckGate.B, model=REPLY_GUARD_MODEL, **reply_check
+            )
 
         # 4. 종료 판정: counsel_end는 요청일 뿐. DB의 체크리스트 상태와 최소 턴 수로 확정한다.
         # - 종료 조건은 검증(_end_blockers)에서 이미 확인했다. 여기서는 잠근 상태의 DB로 한 번 더 확인한다. (최종 확인)
