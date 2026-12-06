@@ -5,6 +5,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Depends
 from app.security.cors import setup_cors
 from app.security.security_headers import set_up_security
+from app.security.settings_check import check_production_settings
 from contextlib import asynccontextmanager
 from app.infrastructure.postgresql import engine, Base, AsyncSessionLocal
 from app.infrastructure.redis import start_redis_client
@@ -36,6 +37,10 @@ for _name in ("app", __name__):
     _logger.propagate = False
 
 logger = logging.getLogger(__name__)
+
+# 운영(APP_ENV=production)에서 개발용 설정이 남아 있으면 여기서 서버 시작을 멈춘다. (개발 환경은 검사 안 함)
+# - 로그 설정 뒤에 불러야 CORS 경고가 위 형식으로 찍힌다.
+check_production_settings()
 
 
 @asynccontextmanager
