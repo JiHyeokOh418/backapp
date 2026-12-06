@@ -5,6 +5,7 @@ from app.schema.notification_schema import (
     NotificationScheduleDTO,
     NotificationResponseDTO,
     NotificationPageResponseDTO,
+    NotificationReadAllResponseDTO,
 )
 
 
@@ -62,6 +63,13 @@ class NotificationService:
 
         await self.repo.mark_read(user_id, notification_id)
         return self._to_response(await self.repo.find_notification(user_id, notification_id))
+
+    # 3. 모두 읽음 (위기 알림은 목록과 같이 대상에서 뺀다)
+    async def read_all(self, user_id: int) -> NotificationReadAllResponseDTO:
+        updated_count = await self.repo.mark_all_read(user_id)
+        unread_count = await self.repo.count_notifications(user_id, unread_only=True)
+        return NotificationReadAllResponseDTO(updated_count=updated_count, unread_count=unread_count)
+
 
 # 레포지토리 주입 팩토리 함수
 def get_notification_service(repo: NotificationRepository = Depends(get_notification_repository)):

@@ -101,6 +101,24 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
                      a=ids["other"], b=ids["crisis"])
     check("DB: 거절된 알림은 안 읽음 그대로", n == 2, n)
 
+    # ===== 모두 읽음 (2-6) =====
+    s, d = await call("GET", "/notifications")
+    before_unread = d["unreadCount"]
+    s, d = await call("POST", "/notifications/read-all")
+    check("모두 읽음: updatedCount = 처리 전 안 읽은 수, unreadCount 0",
+          s == 200 and d == {"updatedCount": before_unread, "unreadCount": 0} and before_unread > 0, (before_unread, d))
+    n = await scalar("select count(*) from notifications where notification_id in (:a, :b) and read_at is null",
+                     a=ids["other"], b=ids["crisis"])
+    check("모두 읽음: 위기 알림·다른 사람 알림은 안 읽음 그대로", n == 2, n)
+    s, d = await call("POST", f"/notifications/{ids['schedule']}/read")
+    check("모두 읽음: 이미 읽은 알림은 처음 readAt 보존", d and d["readAt"] == first_read, d)
+    s, d = await call("POST", "/notifications/read-all")
+    check("모두 읽음: 두 번째는 updatedCount 0", s == 200 and d == {"updatedCount": 0, "unreadCount": 0}, d)
+    s, d = await call("GET", "/notifications")
+    check("목록(2-3): requestId·appointmentId 필드 있음 (연결 없으면 null)",
+          all("requestId" in x and "appointmentId" in x for x in d["items"])
+          and by_id[ids["system"]]["requestId"] is None, d["items"][:1])
+
 
 async def main() -> int:
     async with app.router.lifespan_context(app):

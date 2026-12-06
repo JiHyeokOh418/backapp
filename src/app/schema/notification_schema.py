@@ -27,3 +27,8 @@ class NotificationResponseDTO(BaseDTO):
 class NotificationPageResponseDTO(PageResponseDTO[NotificationResponseDTO]):
     unread_count: int   # 위기 알림을 뺀 안 읽은 알림 전체 개수 (페이지와 무관)
 
+
+# 모두 읽음 처리 결과 (POST /notifications/read-all)
+class NotificationReadAllResponseDTO(BaseDTO):
+    updated_count: int   # 이번에 읽음 처리한 개수
+    unread_count: int    # 처리 후 남은 안 읽은 개수 (위기 알림 제외, 보통 0)
