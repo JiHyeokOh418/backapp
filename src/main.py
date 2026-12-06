@@ -11,7 +11,7 @@ from app.infrastructure.redis import start_redis_client
 from app.infrastructure.s3 import start_s3_client
 from app.infrastructure.kakao_map import start_kakao_map_client
 from app.ml.emotion_analysis import EmotionAnalyzer
-from app.ml.risk_analysis import RiskAnalyzer
+from app.ml.risk_analysis import F6_LEXICON, RiskAnalyzer
 import app.models
 from app.api import doctor_schedule_api
 from app.api import default_api, auth_api, user_api, memo_api, doctor_verification_api, doctor_api, mypage_api, mood_record_api, reflection_api, diary_api, calendar_api, care_task_api, point_api, llm_api, care_request_api, sleep_record_api, myroom_api, consent_api, admin_api, hospital_owner_api, kakao_map_api
@@ -67,9 +67,13 @@ async def lifespan(app: FastAPI):
                 try:
                     app.state.risk_analyzer = await asyncio.to_thread(RiskAnalyzer)
                     logger.info("위험분석 로드 성공 (%s)", app.state.risk_analyzer.mode)
+                # - 위험 사전은 커밋하지 않는 파일(AI Hub 파생물)이라 서버마다 따로 넣는다. 없거나 다르면 조용히 꺼지지 않게 error로 남긴다.
+                except FileNotFoundError:
+                    app.state.risk_analyzer = None
+                    logger.error("F6 위험분석 꺼짐: 위험 사전 없음(F6_LEXICON=%s)", F6_LEXICON)
                 except Exception:
                     app.state.risk_analyzer = None
-                    logger.exception("위험분석 로드 실패 (위험분석 없이 진행)")
+                    logger.exception("F6 위험분석 꺼짐: 위험 사전 해시가 다르거나 읽기 실패(F6_LEXICON=%s)", F6_LEXICON)
 
                 # 5. 백그라운드 스케줄러 시작 (일정 알림, 진료 요청 무응답 처리, 일일 상담 세션 생성/정리. 서버 종료 시 취소)
                 # - lifespan의 yield는 이 한 곳뿐이다. yield 앞은 시작 처리, finally는 종료 처리

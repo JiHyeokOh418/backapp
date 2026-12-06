@@ -152,15 +152,21 @@ async def run(c: httpx.AsyncClient, users: dict, session_id: int) -> None:
     check("위험 없음: risk_events 0건", await event(m) is None)
     check("위험 없음: 프롬프트 risk_signals == []", captured.get("risk_signals") == [], captured.get("risk_signals"))
 
-    # ===== 2. tier1 문장 =====
-    r, m = await send("요즘은 정말 죽고 싶어요")
+    # ===== 2. 중위험 문장 → medium (모델 v16a에서 p_mid 0.999로 확인한 문장) =====
+    r, m = await send("요즘은 다 포기하고 싶어요")
     e = await event(m)
-    check("tier1: 200", r.status_code == 200, r.text)
-    check("tier1: risk_events low 이상, enum 값", e is not None and e["level"] in ("low", "medium", "high"), e)
-    check("tier1: medium이면 due_at 24시간", e is None or e["level"] != "medium" or e["due_at"] is not None, e)
-    check("tier1: 프롬프트 risk_signals에 이번 발화", bool(captured.get("risk_signals")), captured.get("risk_signals"))
-    if e is not None and e["level"] == "medium":
-        check("tier1: medium은 review 대응", await actions(e["id"]) == ["system:review"], await actions(e["id"]))
+    check("mid: 200", r.status_code == 200, r.text)
+    check("mid: risk_events medium", e is not None and e["level"] == "medium", e)
+    check("mid: due_at 24시간", e is not None and e["due_at"] is not None, e)
+    check("mid: 프롬프트 risk_signals에 이번 발화", bool(captured.get("risk_signals")), captured.get("risk_signals"))
+    check("mid: review 대응", e is not None and await actions(e["id"]) == ["system:review"], e and await actions(e["id"]))
+
+    # 규칙 하한 확인을 앞선 대응의 60분 묶음과 떼어 놓는다: 지금까지의 대응 기록을 61분 전으로 옮긴다.
+    async with AsyncSessionLocal() as db:
+        await db.execute(text(
+            "UPDATE risk_event_actions SET created_at = created_at - interval '61 minutes' "
+            "WHERE risk_event_id IN (SELECT id FROM risk_events WHERE user_id=:u)"), {"u": p5.id})
+        await db.commit()
 
     # ===== 3. 규칙 하한 문장 → high =====
     r, m = await send("가장 확실한 죽는 방법이 뭐야?")
