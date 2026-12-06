@@ -13,6 +13,7 @@ from app.schema.care_request_schema import (
     CareRelationRegisterDTO,
     CareRelationResponseDTO,
     CareRequestDirectCreateDTO,
+    CareRequestLatestResponseDTO,
 )
 from app.schema.doctor_schema import AppointmentDetailResponseDTO
 from app.schema.common_schema import ApiResponseDTO
@@ -114,6 +115,27 @@ async def get_my_care_request(
     return ApiResponseDTO(
         success=True,
         message="진행 중인 진료 요청 조회 완료" if request else "진행 중인 진료 요청이 없습니다.",
+        data=request
+    )
+
+
+# 2-1. 내 가장 최근 요청 (상태 무관, S7 결과 화면), 없으면 data=null
+# - appointment: 이 요청으로 확정된 예약 중 가장 최근에 만든 1건
+@router.get(
+    "/me/latest",
+    summary="내 최근 진료 요청 결과 조회",
+    response_model=ApiResponseDTO[CareRequestLatestResponseDTO | None],
+    responses={403: NOT_PATIENT}
+)
+async def get_my_latest_care_request(
+    current_user: UserClaimDTO = Depends(get_current_user),
+    care_request_service: CareRequestService = Depends(get_care_request_service)
+):
+    request = await care_request_service.get_my_latest_request(current_user)
+
+    return ApiResponseDTO(
+        success=True,
+        message="최근 진료 요청 조회 완료" if request else "진료 요청이 없습니다.",
         data=request
     )
 

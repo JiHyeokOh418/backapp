@@ -7,7 +7,7 @@ from app.schema.doctor_schema import DoctorPatientBriefDTO
 from app.enums.care_request_enum import CareRequestMode, CareRequestType, CareRequestStatus
 from app.enums.request_contact_enum import RequestContactStatus
 from app.enums.user_enum import UserRole
-from app.enums.appointment_enum import AppointmentContactMethod, AppointmentKind
+from app.enums.appointment_enum import AppointmentContactMethod, AppointmentKind, AppointmentStatus
 
 KST = timezone(timedelta(hours=9)) # UTC+9
 
@@ -55,6 +55,23 @@ class CareRequestResponseDTO(BaseDTO):
     contact_count: int                          # 연락한 병원 수
     expires_at: KstDateTime | None              # 응답 기한 = 가장 늦게 보낸 연락의 sent_at + 제한 시간
     hospital: ConnectedHospitalDTO | None = None
+
+
+# 요청으로 확정된 예약 요약 (S7·S8)
+# - 모바일은 created_at(예약 확정 시각)으로 채팅 사이에 예약 확정 카드를 끼워 넣는다.
+class CareRequestAppointmentSummaryDTO(BaseDTO):
+    appointment_id: int
+    scheduled_at: KstDateTime
+    end_at: KstDateTime | None
+    contact_method: AppointmentContactMethod
+    status: AppointmentStatus
+    created_at: KstDateTime
+
+
+# 최근 진료 요청 결과 (GET /care-requests/me/latest, S7)
+# - 기존 응답 + appointment (예약이 여러 건이면 가장 최근에 만든 1건, 없으면 null)
+class CareRequestLatestResponseDTO(CareRequestResponseDTO):
+    appointment: CareRequestAppointmentSummaryDTO | None = None
 
 
 # ============================================================

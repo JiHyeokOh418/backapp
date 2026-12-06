@@ -33,6 +33,8 @@ from app.schema.care_request_schema import (
     CareRelationRegisterDTO,
     CareRelationResponseDTO,
     CareRequestDirectCreateDTO,
+    CareRequestLatestResponseDTO,
+    CareRequestAppointmentSummaryDTO,
 )
 from app.models.request_message_model import RequestMessage
 from app.repository.doctor_repository import DoctorRepository, get_doctor_repository
@@ -258,6 +260,19 @@ class CareRequestService:
         self._ensure_patient(current_user)
         request = await self.repo.find_active_request(current_user.id)
         return self._to_response(request) if request else None
+
+    # GET /care-requests/me/latest: 가장 최근 요청 1건 (상태 무관), 없으면 None
+    # - [가정] 끝난 요청을 며칠 전 것까지 보여 줄지는 제한하지 않는다.
+    async def get_my_latest_request(self, current_user: UserClaimDTO) -> CareRequestLatestResponseDTO | None:
+        self._ensure_patient(current_user)
+        request = await self.repo.find_latest_request(current_user.id)
+        if not request:
+            return None
+        appointment = await self.repo.find_latest_request_appointment(request.request_id)
+        return CareRequestLatestResponseDTO(
+            **self._to_response(request).model_dump(),
+            appointment=CareRequestAppointmentSummaryDTO.model_validate(appointment) if appointment else None,
+        )
 
     # POST /care-requests/{request_id}/cancel
     async def cancel_request(self, current_user: UserClaimDTO, request_id: int) -> CareRequestResponseDTO:

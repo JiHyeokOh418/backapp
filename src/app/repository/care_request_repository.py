@@ -59,6 +59,26 @@ class CareRequestRepository:
         )
         return result.scalar_one_or_none()
 
+    # 환자의 가장 최근 요청 1건 (상태 무관, created_at 최신순)
+    async def find_latest_request(self, patient_id: int) -> CareRequest | None:
+        result = await self.db.execute(
+            self._request_query()
+            .where(CareRequest.patient_id == patient_id)
+            .order_by(CareRequest.created_at.desc(), CareRequest.request_id.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
+    # 요청으로 만든 예약 중 가장 최근에 만든 1건 (취소된 예약 포함, status로 구분)
+    async def find_latest_request_appointment(self, request_id: int) -> Appointment | None:
+        result = await self.db.execute(
+            select(Appointment)
+            .where(Appointment.request_id == request_id)
+            .order_by(Appointment.created_at.desc(), Appointment.appointment_id.desc())
+            .limit(1)
+        )
+        return result.scalar_one_or_none()
+
     # 같은 환자의 요청 만들기를 줄 세운다 (트랜잭션이 끝나면 자동으로 풀림)
     # - "진행 중 요청 확인 -> 저장" 사이에 같은 환자의 다른 요청이 끼어들지 못하게 한다.
     # - 두 정수 키 버전(int4, int4)이라 patient_id를 int4 범위로 맞춘다.

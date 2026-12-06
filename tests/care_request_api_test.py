@@ -126,6 +126,14 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
     s, _ = await send("POST", "/care-requests", request_body())
     check("요청: 진행 중 요청이 있으면 409", s == 409, s)
 
+    s, d = await send("GET", "/care-requests/me/latest")
+    check("최근 요청(2-1): 진행 중 -> contacting, appointment null",
+          s == 200 and d and d["requestId"] == req1 and d["status"] == "contacting" and d["appointment"] is None, d)
+    s, d = await send("GET", "/care-requests/me/latest", who="p2")
+    check("최근 요청(2-1): 요청이 없으면 data null", s == 200 and d is None, d)
+    s, _ = await send("GET", "/care-requests/me/latest", who="d1")
+    check("최근 요청(2-1): 의사 계정 -> 403", s == 403, s)
+
     s, d = await send("GET", "/care-requests/me")
     check("내 요청: 진행 중 요청 반환", s == 200 and d and d["requestId"] == req1, d)
     s, d = await send("GET", "/care-requests/me", who="p2")
@@ -164,6 +172,9 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
 
     s, d = await send("GET", "/care-requests/me")
     check("내 요청: 만료되면 data null", s == 200 and d is None, d)
+    s, d = await send("GET", "/care-requests/me/latest")
+    check("최근 요청(2-1): 만료 후 -> expired 그대로 보임", s == 200 and d and d["requestId"] == req1
+          and d["status"] == "expired" and d["appointment"] is None, d)
 
     # ===== 1단계: 취소 =====
     s, d = await send("POST", "/care-requests", request_body())
@@ -176,6 +187,11 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
     check("취소: 없는 요청 -> 404", s == 404, s)
     s, d = await send("POST", f"/care-requests/{req2}/cancel")
     check("취소: cancelled", s == 200 and d["status"] == "cancelled", d)
+    s, d = await send("GET", "/care-requests/me/latest")
+    check("최근 요청(2-1): 취소 후 -> cancelled (가장 최근 요청)",
+          s == 200 and d and d["requestId"] == req2 and d["status"] == "cancelled", d)
+    s, d = await send("GET", "/care-requests/me")
+    check("내 요청(/me 그대로): 취소 후 data null", s == 200 and d is None, d)
     n = await scalar("select count(*) from request_contacts where request_id = :r", r=req2)
     check("DB: 취소해도 연락 내역 3건은 그대로", n == 3, n)
     s, _ = await send("POST", f"/care-requests/{req2}/cancel")
@@ -244,7 +260,6 @@ async def run_stage2(send, u: dict, h: dict, req_cancelled: int) -> None:
     titles = [t for (t,) in await rows(
         "select title from notifications where user_id = :u and request_id = :r", u=u["p2"].id, r=req3)]
     check("DB: 환자 알림 1건 '병원이 연락 가능해요'", titles == ["병원이 연락 가능해요"], titles)
-
     s, d = await send("GET", "/doctor/care-requests?tab=connected", who=winner)
     item = find(d, req3)
     check("connected 탭: 이긴 병원, patient 이름 있음",
@@ -426,6 +441,12 @@ async def run_stage4(send, u: dict, req3: int, winner: str, loser: str, winner_h
     req_status = await scalar("select status from care_requests where request_id = :r", r=req3)
     check("DB: 요청 booked", req_status == "booked", req_status)
 
+    s, d = await send("GET", "/care-requests/me/latest", who="p2")
+    ap = d and d["appointment"]
+    check("최근 요청(2-1): 예약 확정 후 booked + appointment 요약",
+          s == 200 and d["status"] == "booked" and ap and ap["appointmentId"] == appointment_id
+          and ap["contactMethod"] == "chat" and ap["status"] == "booked" and ap["createdAt"]
+          and ap["scheduledAt"] == start.isoformat(), d)
     s, _ = await send("POST", path, {**body, "scheduledAt": (start + timedelta(hours=2)).isoformat()}, who=winner)
     check("예약 확정: 이미 booked (connected 아님) -> 409", s == 409, s)
 
