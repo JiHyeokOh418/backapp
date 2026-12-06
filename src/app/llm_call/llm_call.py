@@ -3,7 +3,7 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, TypeVar
@@ -12,6 +12,7 @@ import anthropic
 from anthropic import AsyncAnthropic
 from pydantic import BaseModel, ValidationError
 
+from app.enums.chat_session_enum import ChatSessionType
 from app.enums.llm_call_enum import LlmCallPurpose
 from app.schema.llm_schema import LlmReplyOutput, LlmSummaryOutput
 
@@ -48,7 +49,20 @@ ERROR_TEXT_LIMIT = 500  # llm_calls.error에 남길 최대 길이
 
 PROMPT_DIR = Path(__file__).parent / "prompts"
 REPLY_PROMPT_FILE = "rag_counseling_system_prompt.txt"
+REPLY_PROMPT_PREFIX = "counsel"
 SUMMARY_PROMPT_FILE = "session_summary_system_prompt.txt"
+
+# 세션 종류(session_type 값) -> 상담 턴 system prompt (파일명, 버전 접두사)
+# - 시간대 세션은 시간대 파일, 척도 검사(PHQ-9)는 assessment 파일
+# - 목록에 없는 종류(INTAKE, 기존 COUNSELING)는 REPLY_PROMPT_FILE을 쓴다.
+# - 버전 접두사가 llm_calls.prompt_version에 남는다. (예: morning-0.1)
+REPLY_PROMPT_BY_SESSION_TYPE: dict[str, tuple[str, str]] = {
+    ChatSessionType.MORNING.value: ("morning_prompt.txt", "morning"),
+    ChatSessionType.LUNCH.value: ("lunch_prompt.txt", "lunch"),
+    ChatSessionType.EVENING.value: ("evening_prompt.txt", "evening"),
+    ChatSessionType.NIGHT.value: ("night_prompt.txt", "night"),
+    ChatSessionType.ASSESSMENT.value: ("assessment_prompt.txt", "assessment"),
+}
 
 # RAG 문서 source -> 프롬프트 태그. 목록에 없는 문서는 reference_qna로 넣는다.
 REFERENCE_TAG_BY_SOURCE = {
@@ -130,6 +144,14 @@ class ReferenceChunk:
     content: str
 
 
+# 이전 세션 요약 1건 (top-k 이전 맥락)
+@dataclass(frozen=True)
+class PreviousSummary:
+    session_type: str  # morning / assessment 등
+    scheduled_at: str  # 배치 시각 (KST, "2026-12-07 06:00")
+    context_summary: str
+
+
 # 상담 턴 입력
 @dataclass(frozen=True)
 class ReplyContext:
@@ -141,12 +163,14 @@ class ReplyContext:
     risk_signals: list[RiskSignal] | None
     # RAG 검색 결과. None이면 검색 실패 또는 미사용 (RAG 없이 진행)
     references: list[ReferenceChunk] | None
-    previous_summary: str | None = None  # 이전 세션의 context_summary
+    # 이전 세션 요약 top-k (오래된 순). 빈 목록이면 이전 세션 요약이 없다.
+    previous_summaries: list[PreviousSummary] = field(default_factory=list)
     care_notice: str | None = None  # 서버가 만든 진료 변경 안내 문장 (의사 탈퇴 등). 없으면 None
     user_turns: int = 0  # 이번 메시지를 포함한 사용자 발화 수
     min_user_turns: int = 0  # 종료할 수 있는 최소 사용자 발화 수 (service의 MIN_USER_TURNS)
     feedback: str | None = None  # 직전 시도의 검증 실패 사유
     attempt: int = 1
+    session_type: str | None = None  # 세션 종류 값 (morning / assessment / intake 등). system prompt 선택용
 
 
 # 사후 요약 입력
@@ -179,6 +203,25 @@ def load_prompt(file_name: str, prefix: str) -> PromptFile:
     match = re.search(r"^버전:\s*(\S+)", text, re.MULTILINE)
     version = match.group(1) if match else "unknown"
     return PromptFile(text=text, version=f"{prefix}-{version}")
+
+
+# 세션 종류에 맞는 상담 턴 system prompt
+# - 매핑된 파일이 비어 있으면(아직 작성 전) 기본 상담 프롬프트로 대신하고 경고를 남긴다.
+#   빈 system prompt로 호출하면 출력 규칙이 빠져 검증 실패가 반복되기 때문이다.
+# - 결과를 캐시하므로 경고는 프로세스당 종류별 1번만 남는다. (프롬프트 파일을 고치면 서버 재시작 필요, load_prompt와 같다)
+@lru_cache(maxsize=None)
+def get_reply_prompt(session_type: str | None) -> PromptFile:
+    mapped = REPLY_PROMPT_BY_SESSION_TYPE.get(session_type) if session_type else None
+    if mapped is not None:
+        file_name, prefix = mapped
+        prompt = load_prompt(file_name, prefix)
+        if prompt.text:
+            return prompt
+        logger.warning(
+            "세션 종류 %s의 프롬프트 파일(%s)이 비어 있어 기본 상담 프롬프트(%s)로 대신합니다.",
+            session_type, file_name, REPLY_PROMPT_FILE
+        )
+    return load_prompt(REPLY_PROMPT_FILE, REPLY_PROMPT_PREFIX)
 
 
 @lru_cache(maxsize=None)
@@ -294,6 +337,16 @@ def _render_session_state(user_turns: int, min_user_turns: int) -> str:
     return "\n".join(lines)
 
 
+# 이전 세션 요약 top-k -> 오래된 순, 세션마다 배치 시각과 종류를 머리에 붙인다.
+def _render_previous_summaries(summaries: list[PreviousSummary]) -> str:
+    if not summaries:
+        return NOT_PROVIDED
+    return "\n\n".join(
+        f"[{summary.scheduled_at} {summary.session_type}]\n{_escape(summary.context_summary)}"
+        for summary in summaries
+    )
+
+
 # 상담 턴 user 메시지
 # - 순서: 세션 상태 -> 이전 요약 -> 체크리스트 -> 위험/감정 분석 -> RAG -> 대화 원문 -> 재시도 사유(맨 끝)
 def build_reply_user_content(context: ReplyContext) -> str:
@@ -302,7 +355,7 @@ def build_reply_user_content(context: ReplyContext) -> str:
 
     sections = [
         _tag("session_state", _render_session_state(context.user_turns, context.min_user_turns)),
-        _tag("previous_session_summary", _escape(context.previous_summary) if context.previous_summary else NOT_PROVIDED),
+        _tag("previous_session_summary", _render_previous_summaries(context.previous_summaries)),
         _tag("care_notice", _escape(context.care_notice) if context.care_notice else NOT_PROVIDED),
         _tag("checklist", _render_checklist(context.checklist)),
         _tag("risk_analysis", _render_risk(context.risk_signals, latest_user_seq)),
@@ -454,7 +507,7 @@ async def call_reply(context: ReplyContext) -> tuple[LlmReplyOutput | None, dict
         model=LLM_MODEL,
         effort=LLM_EFFORT,
         max_tokens=LLM_MAX_TOKENS,
-        prompt=load_prompt(REPLY_PROMPT_FILE, "counsel"),
+        prompt=get_reply_prompt(context.session_type),
         user_content=build_reply_user_content(context),
         output_model=LlmReplyOutput,
         attempt=context.attempt,

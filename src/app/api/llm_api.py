@@ -105,10 +105,15 @@ async def get_past_sessions(
 )
 async def start_session(
     session_id: int,
+    background_tasks: BackgroundTasks,
     current_user: UserClaimDTO = Depends(get_current_user),
     llm_service: LlmService = Depends(get_llm_service)
 ):
-    session = await llm_service.start_session(current_user.id, session_id)
+    session, summary_session_ids = await llm_service.start_session(current_user.id, session_id)
+
+    # 시작 전에 자동 종료한 이전 세션(마감 지난 ACTIVE)의 사후요약은 응답을 보낸 뒤 만든다.
+    for summary_session_id in summary_session_ids:
+        background_tasks.add_task(run_session_summary, summary_session_id)
 
     return ApiResponseDTO(
         success=True,
