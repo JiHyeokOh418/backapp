@@ -1,6 +1,7 @@
 from datetime import datetime
 from fastapi import Depends
 from sqlalchemy import select, insert, update, exists, func, and_, or_, not_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from app.infrastructure.postgresql import get_postgresql_db
@@ -15,6 +16,7 @@ from app.models.risk_event_model import RiskEvent
 from app.models.request_message_model import RequestMessage
 from app.models.appointment_model import Appointment
 from app.models.care_relation_model import CareRelation
+from app.models.appointment_followup_model import AppointmentFollowup
 from app.enums.care_request_enum import CareRequestStatus
 from app.enums.request_contact_enum import RequestContactStatus
 from app.enums.appointment_enum import AppointmentStatus
@@ -396,11 +398,49 @@ class CareRequestRepository:
     # 진료 후 담당 등록 + 빠른 진료 예약 (5단계)
     # ------------------------------------------------------------
 
+    # 예약 + 의사·병원 (예약 상세 S9·S10에서도 쓴다)
     async def find_appointment(self, appointment_id: int) -> Appointment | None:
         result = await self.db.execute(
             select(Appointment)
-            .options(selectinload(Appointment.doctor))
+            .options(selectinload(Appointment.doctor), selectinload(Appointment.hospital))
             .where(Appointment.appointment_id == appointment_id)
+        )
+        return result.scalar_one_or_none()
+
+    # 진료 후 선택 (없으면 None)
+    async def find_followup_choice(self, appointment_id: int):
+        result = await self.db.execute(
+            select(AppointmentFollowup.choice).where(AppointmentFollowup.appointment_id == appointment_id)
+        )
+        return result.scalar_one_or_none()
+
+    # 진료 후 선택 1건 넣기 (commit은 부르는 쪽에서)
+    # - appointment_id UNIQUE에 걸리면(이미 선택함·동시에 두 번) rollback 후 False
+    async def add_followup(self, values: dict) -> bool:
+        try:
+            await self.db.execute(insert(AppointmentFollowup).values(**values))
+        except IntegrityError:
+            await self.db.rollback()
+            return False
+        return True
+
+    async def commit(self) -> None:
+        await self.db.commit()
+
+    # 진료 후 선택을 기다리는 예약: 본인 + completed + since 이후 완료 + 선택 기록 없음, completed_at 최신 1건
+    async def find_pending_followup_appointment(self, patient_id: int, since: datetime) -> Appointment | None:
+        has_followup = exists().where(AppointmentFollowup.appointment_id == Appointment.appointment_id)
+        result = await self.db.execute(
+            select(Appointment)
+            .options(selectinload(Appointment.doctor), selectinload(Appointment.hospital))
+            .where(
+                Appointment.patient_id == patient_id,
+                Appointment.status == AppointmentStatus.COMPLETED,
+                Appointment.completed_at >= since,
+                ~has_followup,
+            )
+            .order_by(Appointment.completed_at.desc(), Appointment.appointment_id.desc())
+            .limit(1)
         )
         return result.scalar_one_or_none()
 

@@ -14,6 +14,7 @@ from app.schema.care_request_schema import (
     CareRelationResponseDTO,
     CareRequestDirectCreateDTO,
     CareRequestLatestResponseDTO,
+    PatientAppointmentDetailDTO,
 )
 from app.schema.doctor_schema import AppointmentDetailResponseDTO
 from app.schema.common_schema import ApiResponseDTO
@@ -194,7 +195,30 @@ async def create_direct_care_request(
     )
 
 
+# 2-4. 진료 후 선택을 기다리는 예약 (S10): 완료됐고 선택 기록이 없는 내 예약 중 최신 1건, 없으면 data=null
+# - 완료 후 14일이 지난 예약은 뺀다. [가정]
+# - 라우트 순서: "/appointments/{appointment_id}"(int)보다 먼저 등록한다.
+@router.get(
+    "/appointments/pending-followup",
+    summary="진료 후 선택 대기 예약 조회",
+    response_model=ApiResponseDTO[PatientAppointmentDetailDTO | None],
+    responses={403: NOT_PATIENT}
+)
+async def get_pending_followup_appointment(
+    current_user: UserClaimDTO = Depends(get_current_user),
+    care_request_service: CareRequestService = Depends(get_care_request_service)
+):
+    appointment = await care_request_service.get_pending_followup(current_user)
+
+    return ApiResponseDTO(
+        success=True,
+        message="진료 후 선택 대기 예약 조회 완료" if appointment else "선택할 예약이 없습니다.",
+        data=appointment
+    )
+
+
 # 9. 진료 후 담당 등록 (연결-09): register = 이 의사를 담당으로 / once = 이번만 (data=null)
+# - 두 선택 모두 appointment_followups에 저장한다. 이미 선택한 예약이면 409.
 @router.post(
     "/appointments/{appointment_id}/register",
     summary="진료 후 담당 의사 등록 선택",
@@ -202,7 +226,7 @@ async def create_direct_care_request(
     responses={
         403: NOT_PATIENT,
         404: error_example("예약이 없거나 내 예약이 아님", "예약이 존재하지 않습니다."),
-        409: error_example("진료를 마치지 않은 예약", "진료를 마친 예약만 선택할 수 있습니다."),
+        409: error_example("진료를 마치지 않은 예약 / 이미 선택한 예약", "이미 선택한 예약입니다."),
     },
     dependencies=[Depends(MEDICAL_STAFF_CONSENTS)]
 )

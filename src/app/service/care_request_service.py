@@ -35,7 +35,12 @@ from app.schema.care_request_schema import (
     CareRequestDirectCreateDTO,
     CareRequestLatestResponseDTO,
     CareRequestAppointmentSummaryDTO,
+    PatientAppointmentDetailDTO,
+    AppointmentHospitalDTO,
+    AppointmentDoctorDTO,
 )
+from app.models.appointment_model import Appointment
+from app.enums.appointment_followup_enum import AppointmentFollowupChoice
 from app.models.request_message_model import RequestMessage
 from app.repository.doctor_repository import DoctorRepository, get_doctor_repository
 from app.service.doctor_service import DoctorService, SCHEDULE_BY_KIND, DEFAULT_APPOINTMENT_MINUTES
@@ -62,6 +67,11 @@ REQUEST_TYPE_LABEL = {
 
 # 병원 정보를 보여 주는 상태 (연결된 뒤)
 HOSPITAL_VISIBLE_STATUSES = (CareRequestStatus.CONNECTED, CareRequestStatus.BOOKED)
+
+# [가정] 진료 후 선택(S10)을 다시 물어보는 기간: 완료 후 14일
+# - 근거: 2주가 지나면 진료 기억이 흐려져 "이 의사를 담당으로 등록할까요?" 질문이 어색하고,
+#   그 사이 새 예약이 생기면 오래된 예약을 계속 띄우게 된다. 명세에 기준이 없어 임시로 둔다.
+FOLLOWUP_PENDING_DAYS = 14
 
 # 병원 측 closed 탭은 최근 30일만 (임의 결정 D-55)
 CLOSED_TAB_DAYS = 30
@@ -603,8 +613,10 @@ class CareRequestService:
         )
 
     # POST /care-requests/appointments/{appointment_id}/register
+    # - register·once 모두 appointment_followups에 1건 저장한다. 이미 저장된 예약이면 409.
     # - register: 기존 담당 관계는 끝내고 예약 의사와 새 관계 (이미 그 의사가 담당이면 그대로)
-    # - once: 아무것도 만들지 않는다 (None)
+    # - once: 선택만 저장하고 None
+    # - 동시에 두 번 눌러도 appointment_id UNIQUE 때문에 1건만 남고 나머지는 409.
     async def register_after_visit(
         self, current_user: UserClaimDTO, appointment_id: int, dto: CareRelationRegisterDTO
     ) -> CareRelationResponseDTO | None:
@@ -622,21 +634,69 @@ class CareRequestService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="진료를 마친 예약만 선택할 수 있습니다."
             )
+        doctor_id = appointment.doctor_id
+
+        if dto.choice == "register":
+            # 같은 환자가 동시에 눌러도 담당 관계가 2건 생기지 않게 줄 세운다
+            await self.repo.lock_patient(patient_id)
+
+        now = now_kst()
+        if not await self.repo.add_followup({
+            "appointment_id": appointment_id,
+            "patient_id": patient_id,
+            "choice": AppointmentFollowupChoice(dto.choice),
+            "created_at": now,
+        }):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="이미 선택한 예약입니다."
+            )
 
         if dto.choice == "once":
+            await self.repo.commit()
             return None
 
-        # 같은 환자가 동시에 눌러도 담당 관계가 2건 생기지 않게 줄 세운다
-        await self.repo.lock_patient(patient_id)
         current = await self.repo.find_current_relation(patient_id)
-        if current and current.doctor_id == appointment.doctor_id:
-            # 바꿀 것 없음: DTO를 먼저 만들고 lock만 풀어 준다 (rollback하면 세션 객체가 만료된다)
+        if current and current.doctor_id == doctor_id:
+            # 담당은 그대로: DTO를 먼저 만들고 선택 기록만 commit
             relation = self._to_relation_dto(current)
-            await self.repo.rollback()
+            await self.repo.commit()
             return relation
 
-        await self.repo.register_relation(patient_id, appointment.doctor_id, now_kst())
+        await self.repo.register_relation(patient_id, doctor_id, now)  # 선택 기록과 함께 commit
         return self._to_relation_dto(await self.repo.find_current_relation(patient_id))
+
+    # ------------------------------------------------------------
+    # 예약 상세 (S9·S10)
+    # ------------------------------------------------------------
+
+    @staticmethod
+    def _to_appointment_detail(
+        appointment: Appointment, followup_choice: AppointmentFollowupChoice | None
+    ) -> PatientAppointmentDetailDTO:
+        return PatientAppointmentDetailDTO(
+            appointment_id=appointment.appointment_id,
+            request_id=appointment.request_id,
+            status=appointment.status,
+            kind=appointment.kind,
+            contact_method=appointment.contact_method,
+            scheduled_at=appointment.scheduled_at,
+            end_at=appointment.end_at,
+            completed_at=appointment.completed_at,
+            hospital=AppointmentHospitalDTO.model_validate(appointment.hospital),
+            doctor=AppointmentDoctorDTO(doctor_id=appointment.doctor.id, name=appointment.doctor.name),
+            followup_choice=followup_choice,
+        )
+
+    # GET /care-requests/appointments/pending-followup
+    # - 완료(completed)됐고 선택 기록이 없는 내 예약 중 completed_at 최신 1건, 없으면 None
+    # - 완료 후 FOLLOWUP_PENDING_DAYS(14일)가 지난 예약은 뺀다. [가정]
+    async def get_pending_followup(self, current_user: UserClaimDTO) -> PatientAppointmentDetailDTO | None:
+        self._ensure_patient(current_user)
+        appointment = await self.repo.find_pending_followup_appointment(
+            current_user.id, now_kst() - timedelta(days=FOLLOWUP_PENDING_DAYS)
+        )
+        return self._to_appointment_detail(appointment, None) if appointment else None
 
     # ------------------------------------------------------------
     # 빠른 진료 예약 (5단계, 연결-10): 담당 의사에게 직접
