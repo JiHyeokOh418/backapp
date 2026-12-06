@@ -23,8 +23,12 @@
      -> login_failed, 회원 안 만듦, 로그에 제공처·단계·상태만 (코드·토큰·이메일 없음), 제한 시간 10초
   10) 콜백 주소 웹·앱 분리: 웹은 {PROVIDER}_REDIRECT_URI, 모바일은 {PROVIDER}_MOBILE_REDIRECT_URI(테스트용 값으로 바꿈)
      -> 제공처 로그인 주소·state의 callbackUri·토큰 요청 redirect_uri가 같은 값. 앱용이 비었거나 옛 state면 웹용
+  11) PKCE (S256): 올바른 verifier -> 교환 성공, 틀린 verifier -> 401 + 코드 삭제(맞는 verifier로 다시 해도 401),
+     challenge 있는데 verifier 없음 -> 401, method plain·형식 틀린 challenge -> 시작 400,
+     challenge 없이 시작: 개발은 통과(경고 로그), 운영은 400 (app_env.IS_PRODUCTION을 바꿔서 확인), 웹은 challenge를 저장하지 않음
 """
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -43,6 +47,7 @@ from sqlalchemy import text  # noqa: E402
 from doctor_api_test import app, AsyncSessionLocal, results, check, scalar  # noqa: E402
 from app.infrastructure.redis import redis_client  # noqa: E402
 from app.api import auth_api  # noqa: E402
+from app.security import app_env  # noqa: E402
 from app.service import auth_service as auth_service_module  # noqa: E402
 from app.service.auth_service import (  # noqa: E402
     AuthService, OAUTH_STATE_PREFIX, OAUTH_MOBILE_CODE_PREFIX, REFRESH_SESSION_PREFIX, TOKEN_BLACKLIST_PREFIX
@@ -84,6 +89,15 @@ async def sessions_of(user_id) -> dict[str, dict]:
 
 def sha256(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+# PKCE challenge = base64url(sha256(verifier)), 패딩 없음 (RFC 7636 부록 B 값으로 확인한다)
+def pkce_challenge(verifier: str) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+
+
+PKCE_VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+PKCE_CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
 
 
 # auth_api의 httpx.AsyncClient 대신 쓰는 가짜 클라이언트 (토큰 요청 -> 가짜 토큰, 사용자 정보 -> fake_userinfo)
@@ -611,6 +625,116 @@ async def run(c: httpx.AsyncClient) -> None:
     check("Bearer 로그아웃: 같은 토큰 -> 401 (블랙리스트)", r.status_code == 401, r.status_code)
     r = await c.post("/auth/refresh", json={"refreshToken": refresh_token})
     check("Bearer 로그아웃: refresh도 401", r.status_code == 401, r.status_code)
+
+    # ===== 11) PKCE =====
+    c.cookies.clear()
+    check("PKCE: RFC 7636 부록 B 값", pkce_challenge(PKCE_VERIFIER) == PKCE_CHALLENGE)
+    fake_userinfo = google_user("pkce")
+    pkce = {"client": "mobile", "redirect_uri": MOBILE_REDIRECT,
+            "code_challenge": PKCE_CHALLENGE, "code_challenge_method": "S256"}
+
+    # PKCE로 로그인 -> 1회용 코드
+    async def pkce_login(**params) -> str | None:
+        _, _, state = await start("google", **params)
+        r = await callback("google", code="provider-code", state=state)
+        code = query_of(r.headers.get("location", "")).get("code")
+        if code:
+            created_keys.add(f"{OAUTH_MOBILE_CODE_PREFIX}{code}")
+        return code
+
+    s, _, state = await start("google", **pkce)
+    saved = json.loads(await redis_client.get(f"{OAUTH_STATE_PREFIX}{state}"))
+    check("PKCE 시작: state에 codeChallenge 저장", s == 307 and saved.get("codeChallenge") == PKCE_CHALLENGE, saved)
+    r = await callback("google", code="provider-code", state=state)
+    code = query_of(r.headers.get("location", "")).get("code")
+    created_keys.add(f"{OAUTH_MOBILE_CODE_PREFIX}{code}")
+    saved = json.loads(await redis_client.get(f"{OAUTH_MOBILE_CODE_PREFIX}{code}") or "{}")
+    check("PKCE 콜백: 코드 값 = {tokens, codeChallenge}",
+          set(saved) == {"tokens", "codeChallenge"} and saved["codeChallenge"] == PKCE_CHALLENGE
+          and bool(saved["tokens"].get("access_token")), list(saved))
+    pkce_user_id = await scalar("SELECT id FROM users WHERE social_id = 'mobileauth-pkce'")
+    if pkce_user_id:
+        created_user_ids.add(pkce_user_id)
+
+    log_handler.messages.clear()
+    r = await c.post("/auth/mobile/token", json={"code": code, "codeVerifier": PKCE_VERIFIER})
+    data = r.json().get("data") or {}
+    check("PKCE 교환: 올바른 verifier -> 200 + 토큰",
+          r.status_code == 200 and bool(data.get("accessToken")) and bool(data.get("refreshToken")), r.text)
+
+    code = await pkce_login(**pkce)
+    wrong = "x" * 43
+    r = await c.post("/auth/mobile/token", json={"code": code, "codeVerifier": wrong})
+    check("PKCE 교환: 틀린 verifier -> 401 (같은 문구)",
+          r.status_code == 401 and r.json().get("detail") == "exchange_mobile_login_code 유효하지 않은 코드", r.text)
+    check("PKCE 교환: 틀린 verifier여도 코드 삭제", not await redis_client.exists(f"{OAUTH_MOBILE_CODE_PREFIX}{code}"))
+    r = await c.post("/auth/mobile/token", json={"code": code, "codeVerifier": PKCE_VERIFIER})
+    check("PKCE 교환: 그 뒤 맞는 verifier -> 401 (코드가 이미 사라짐)", r.status_code == 401, r.status_code)
+
+    code = await pkce_login(**pkce)
+    r = await c.post("/auth/mobile/token", json={"code": code})
+    check("PKCE 교환: challenge 있는데 verifier 없음 -> 401", r.status_code == 401, r.status_code)
+
+    code = await pkce_login(**pkce)
+    r = await c.post("/auth/mobile/token", json={"code": code, "codeVerifier": "short"})
+    check("PKCE 교환: verifier 형식 틀림(43자 미만) -> 401 (422 아님)", r.status_code == 401, r.status_code)
+    for verifier in ("a" * 129, "a" * 42 + "!"):
+        code = await pkce_login(**pkce)
+        r = await c.post("/auth/mobile/token", json={"code": code, "codeVerifier": verifier})
+        check(f"PKCE 교환: verifier 형식 틀림({len(verifier)}자) -> 401", r.status_code == 401, r.status_code)
+
+    app_env.IS_PRODUCTION = True
+    try:
+        code = await pkce_login(**pkce)
+        r = await c.post("/auth/mobile/token", json={"code": code})
+        check("PKCE 교환(운영): challenge 있는데 verifier 없음 -> 401", r.status_code == 401, r.status_code)
+    finally:
+        app_env.IS_PRODUCTION = False
+    c.cookies.clear()
+
+    log = " | ".join(log_handler.messages)
+    check("PKCE: 로그에 코드·verifier·challenge 값 없음",
+          all(v not in log for v in (PKCE_VERIFIER, PKCE_CHALLENGE, wrong)), log)
+
+    for label, params in (
+        ("method=plain", {**pkce, "code_challenge_method": "plain"}),
+        ("method 없음", {k: v for k, v in pkce.items() if k != "code_challenge_method"}),
+        ("challenge 42자", {**pkce, "code_challenge": PKCE_CHALLENGE[:-1]}),
+        ("challenge에 허용 안 된 문자", {**pkce, "code_challenge": PKCE_CHALLENGE[:-1] + "="}),
+    ):
+        s, _, _ = await start("google", **params)
+        check(f"PKCE 시작: {label} -> 400", s == 400, s)
+
+    # challenge 없이 시작: 개발은 경고 로그 + 통과 (옛 앱), 운영은 400
+    service_logs = ListHandler()
+    auth_service_module.logger.addHandler(service_logs)
+    try:
+        code = await pkce_login(client="mobile", redirect_uri=MOBILE_REDIRECT)
+        check("PKCE 없음(개발): 시작·콜백 통과 + 경고 로그",
+              bool(code) and any("PKCE 없음" in m for m in service_logs.messages), service_logs.messages)
+        r = await c.post("/auth/mobile/token", json={"code": code})
+        check("PKCE 없음(개발): verifier 없이 교환 200", r.status_code == 200, r.text)
+        c.cookies.clear()
+
+        app_env.IS_PRODUCTION = True
+        try:
+            s, _, _ = await start("google", client="mobile", redirect_uri=MOBILE_REDIRECT)
+            check("PKCE 없음(운영): 시작 400", s == 400, s)
+            s, _, _ = await start("google", **pkce)
+            check("PKCE 있음(운영): 시작 307", s == 307, s)
+            s, _, _ = await start("google")
+            check("웹(운영): challenge 없어도 시작 307", s == 307, s)
+        finally:
+            app_env.IS_PRODUCTION = False
+    finally:
+        auth_service_module.logger.removeHandler(service_logs)
+
+    # 웹: challenge를 보내도 받지 않고 저장하지 않음, 로그인은 그대로
+    s, _, state = await start("google", code_challenge=PKCE_CHALLENGE, code_challenge_method="S256")
+    saved = json.loads(await redis_client.get(f"{OAUTH_STATE_PREFIX}{state}"))
+    check("PKCE 웹: state에 codeChallenge 없음", s == 307 and "codeChallenge" not in saved, saved)
+    s, _, state = await start("google", code_challenge="bad", code_challenge_method="plain")
+    check("PKCE 웹: 잘못된 challenge도 무시 -> 307", s == 307, s)
 
 
 async def main() -> int:

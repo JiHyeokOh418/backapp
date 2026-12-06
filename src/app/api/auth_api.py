@@ -30,6 +30,23 @@ COOKIE_SECURE = os.getenv("COOKIE_SECURE", "false").lower() == "true" # 운영(H
 # 로그인 시작 쿼리 파라미터 설명 (Swagger)
 CLIENT_QUERY_DESCRIPTION = "web(기본, 쿠키 + FRONTEND_URL) 또는 mobile(1회용 코드 + 앱 딥링크)"
 REDIRECT_URI_QUERY_DESCRIPTION = "client=mobile일 때 필수. 로그인 후 돌아갈 앱 딥링크 (MOBILE_REDIRECT_URI_PREFIXES로 시작해야 함)"
+CODE_CHALLENGE_QUERY_DESCRIPTION = (
+    "client=mobile일 때 사용 (PKCE). base64url(sha256(code_verifier)), 패딩 없는 43자. "
+    "운영은 필수(없으면 400), 개발은 없으면 경고 로그만 남기고 허용. client=web이면 무시"
+)
+CODE_CHALLENGE_METHOD_QUERY_DESCRIPTION = "code_challenge를 보낼 때 S256만 허용 (다른 값이면 400)"
+
+# 로그인 시작 응답 설명 (Swagger)
+START_RESPONSES = {
+    307: {"description": "제공처 로그인 화면으로 이동"},
+    400: {
+        "description": (
+            "client가 web·mobile이 아님, (모바일) redirect_uri가 허용 목록에 없음, "
+            "code_challenge_method가 S256이 아님, code_challenge 형식이 틀림, (운영) code_challenge 없음"
+        ),
+        "content": {"application/json": {"example": {"detail": "validate_mobile_redirect_uri 허용되지 않은 redirect_uri입니다."}}}
+    }
+}
 
 # 소셜 로그인 실패 시 넘기는 error 코드
 # - 웹: FRONTEND_URL/login?error=...  / 모바일: redirect_uri?error=...
@@ -72,15 +89,18 @@ GOOGLE_REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI")                # 웹용 �
 GOOGLE_MOBILE_REDIRECT_URI = os.getenv("GOOGLE_MOBILE_REDIRECT_URI")  # 앱용 콜백 주소 (비어 있으면 웹용)
 
 # /auth/google
-@router.get("/google", summary="구글 로그인 리다이렉트")
+@router.get("/google", status_code=307, responses=START_RESPONSES, summary="구글 로그인 리다이렉트")
 async def google_login(
     client: str = Query(default=OAUTH_CLIENT_WEB, description=CLIENT_QUERY_DESCRIPTION),
     redirect_uri: str | None = Query(default=None, description=REDIRECT_URI_QUERY_DESCRIPTION),
+    code_challenge: str | None = Query(default=None, description=CODE_CHALLENGE_QUERY_DESCRIPTION),
+    code_challenge_method: str | None = Query(default=None, description=CODE_CHALLENGE_METHOD_QUERY_DESCRIPTION),
     auth_service: AuthService = Depends(get_auth_service)
 ):
     return await _social_login_start(
         GOOGLE_AUTH_URL, {"client_id": GOOGLE_CLIENT_ID, "scope": "openid email profile"},
-        client, redirect_uri, GOOGLE_REDIRECT_URI, GOOGLE_MOBILE_REDIRECT_URI, auth_service
+        client, redirect_uri, GOOGLE_REDIRECT_URI, GOOGLE_MOBILE_REDIRECT_URI, auth_service,
+        code_challenge, code_challenge_method
     )
 
 
@@ -124,15 +144,18 @@ KAKAO_TOKEN_URL = os.getenv("KAKAO_TOKEN_URL")
 KAKAO_USERINFO_URL = os.getenv("KAKAO_USERINFO_URL")
 
 # /auth/kakao
-@router.get("/kakao", summary="카카오 로그인 리다이렉트")
+@router.get("/kakao", status_code=307, responses=START_RESPONSES, summary="카카오 로그인 리다이렉트")
 async def kakao_login(
     client: str = Query(default=OAUTH_CLIENT_WEB, description=CLIENT_QUERY_DESCRIPTION),
     redirect_uri: str | None = Query(default=None, description=REDIRECT_URI_QUERY_DESCRIPTION),
+    code_challenge: str | None = Query(default=None, description=CODE_CHALLENGE_QUERY_DESCRIPTION),
+    code_challenge_method: str | None = Query(default=None, description=CODE_CHALLENGE_METHOD_QUERY_DESCRIPTION),
     auth_service: AuthService = Depends(get_auth_service)
 ):
     return await _social_login_start(
         KAKAO_AUTH_URL, {"client_id": KAKAO_CLIENT_ID},
-        client, redirect_uri, KAKAO_REDIRECT_URI, KAKAO_MOBILE_REDIRECT_URI, auth_service
+        client, redirect_uri, KAKAO_REDIRECT_URI, KAKAO_MOBILE_REDIRECT_URI, auth_service,
+        code_challenge, code_challenge_method
     )
 
 
@@ -178,15 +201,18 @@ NAVER_TOKEN_URL = os.getenv("NAVER_TOKEN_URL")
 NAVER_USERINFO_URL = os.getenv("NAVER_USERINFO_URL")
 
 # /auth/naver
-@router.get("/naver", summary="네이버 로그인 리다이렉트")
+@router.get("/naver", status_code=307, responses=START_RESPONSES, summary="네이버 로그인 리다이렉트")
 async def naver_login(
     client: str = Query(default=OAUTH_CLIENT_WEB, description=CLIENT_QUERY_DESCRIPTION),
     redirect_uri: str | None = Query(default=None, description=REDIRECT_URI_QUERY_DESCRIPTION),
+    code_challenge: str | None = Query(default=None, description=CODE_CHALLENGE_QUERY_DESCRIPTION),
+    code_challenge_method: str | None = Query(default=None, description=CODE_CHALLENGE_METHOD_QUERY_DESCRIPTION),
     auth_service: AuthService = Depends(get_auth_service)
 ):
     return await _social_login_start(  # 네이버는 state 필수 (공통 함수가 항상 보낸다)
         NAVER_AUTH_URL, {"client_id": NAVER_CLIENT_ID},
-        client, redirect_uri, NAVER_REDIRECT_URI, NAVER_MOBILE_REDIRECT_URI, auth_service
+        client, redirect_uri, NAVER_REDIRECT_URI, NAVER_MOBILE_REDIRECT_URI, auth_service,
+        code_challenge, code_challenge_method
     )
 
 
@@ -294,14 +320,20 @@ async def refresh(
 
 # 모바일: 1회용 코드 -> 토큰 교환
 # - 소셜 로그인 콜백이 앱 딥링크(redirect_uri?code=...)로 넘긴 코드를 1분 안에 한 번만 교환할 수 있다.
+# - PKCE: 로그인 시작 때 code_challenge를 보냈으면 body의 codeVerifier가 맞아야 한다.
+#   틀린 verifier로 시도해도 코드는 사라진다. (다시 로그인해야 한다)
 # - 이후 요청은 Authorization: Bearer {accessToken}, 재발급은 POST /auth/refresh body의 refreshToken
 @router.post(
     "/mobile/token",
-    summary="모바일 로그인 코드 -> 토큰 교환",
+    summary="모바일 로그인 코드 + PKCE verifier -> 토큰 교환",
     response_model=ApiResponseDTO[MobileTokenResponseDTO],
     responses={
         401: {
-            "description": "코드가 없거나, 만료(1분)되었거나, 이미 사용한 코드",
+            "description": (
+                "코드가 없거나, 만료(1분)되었거나, 이미 사용한 코드. "
+                "또는 code_challenge로 시작했는데 codeVerifier가 없거나 형식(43~128자, A-Z a-z 0-9 - . _ ~)이 틀리거나 맞지 않음 "
+                "(이 경우에도 코드는 사라진다)"
+            ),
             "content": {
                 "application/json": {
                     "example": {
@@ -316,7 +348,7 @@ async def exchange_mobile_token(
     token_request: MobileTokenRequestDTO,
     auth_service: AuthService = Depends(get_auth_service)
 ):
-    tokens = await auth_service.exchange_mobile_login_code(token_request.code)
+    tokens = await auth_service.exchange_mobile_login_code(token_request.code, token_request.code_verifier)
 
     return ApiResponseDTO(
         success=True,
@@ -331,6 +363,7 @@ async def exchange_mobile_token(
 
 # 소셜 로그인 시작 공통 처리: 콜백 주소 고르기 -> state 발급 -> 제공처 로그인 화면으로 리다이렉트
 # - 콜백 주소: 웹은 웹용, 모바일은 앱용(비어 있으면 웹용). 콜백의 토큰 요청에 다시 쓰도록 state와 함께 저장한다.
+# - (모바일) PKCE code_challenge도 state와 함께 저장한다. 검사는 서비스(issue_oauth_state)가 한다.
 # - params: 제공처별로 다른 값 (client_id, scope 등)
 async def _social_login_start(
     auth_url: str,
@@ -339,10 +372,14 @@ async def _social_login_start(
     redirect_uri: str | None,
     web_callback_uri: str | None,
     mobile_callback_uri: str | None,
-    auth_service: AuthService
+    auth_service: AuthService,
+    code_challenge: str | None = None,
+    code_challenge_method: str | None = None
 ) -> RedirectResponse:
     callback_uri = (mobile_callback_uri if client == OAUTH_CLIENT_MOBILE else None) or web_callback_uri
-    state = await auth_service.issue_oauth_state(client, redirect_uri, callback_uri)
+    state = await auth_service.issue_oauth_state(
+        client, redirect_uri, callback_uri, code_challenge, code_challenge_method
+    )
     query = {**params, "redirect_uri": callback_uri, "response_type": "code", "state": state}
     return RedirectResponse(f"{auth_url}?{urlencode(query)}")
 
@@ -457,7 +494,7 @@ async def _handle_social_login_or_join(user_params: dict, auth_service: AuthServ
     try:
         if is_mobile:
             tokens = await auth_service.social_login_or_join(social_user, UserSignupChannel.APP)
-            code = await auth_service.issue_mobile_login_code(tokens)
+            code = await auth_service.issue_mobile_login_code(tokens, oauth_context.get("codeChallenge"))
         else:
             tokens = await auth_service.social_login_or_join(social_user, UserSignupChannel.WEB)
     except HTTPException:

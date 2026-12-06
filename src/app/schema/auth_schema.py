@@ -21,8 +21,11 @@ class JwtTokenDTO(BaseModel):
 
 
 # 모바일 앱: 딥링크로 받은 1회용 코드 -> 토큰 교환 요청 (POST /auth/mobile/token)
+# - code_verifier(JSON 키 codeVerifier): 로그인 시작 때 보낸 code_challenge의 원본 (PKCE, RFC 7636)
+#   형식 검사는 서비스가 한다. (형식이 틀려도 422가 아니라 코드를 지운 뒤 401)
 class MobileTokenRequestDTO(BaseDTO):
     code: str
+    code_verifier: str | None = None
 
 
 # 모바일 앱: 코드 교환 응답 (앱은 쿠키를 못 쓰므로 토큰을 body로 받아 보관한다)

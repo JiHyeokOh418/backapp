@@ -2,7 +2,10 @@ import os
 import json
 import logging
 import time
+import base64
 import hashlib
+import hmac
+import re
 import secrets
 from datetime import datetime, timezone
 from dotenv import load_dotenv
@@ -16,6 +19,7 @@ from app.util.jwt_token_util import (
 from app.schema.auth_schema import JwtTokenDTO, SocialLoginRequestDTO
 from app.schema.user_schema import UserClaimDTO, UserCreateDTO
 from app.enums.user_enum import UserRole, UserSignupChannel
+from app.security import app_env
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -62,6 +66,13 @@ MOBILE_REDIRECT_URI_PREFIXES = [
 # 소셜 로그인을 시작한 클라이언트 (GET /auth/{provider}?client=...)
 OAUTH_CLIENT_WEB = "web"        # 쿠키 + FRONTEND_URL 리다이렉트 (기존)
 OAUTH_CLIENT_MOBILE = "mobile"  # 1회용 코드 + 앱 딥링크 리다이렉트
+
+# 모바일 로그인 PKCE (RFC 7636, S256만)
+# - 앱이 만든 verifier의 sha256(base64url, 패딩 없음) = challenge. 시작 때 challenge, 코드 교환 때 verifier를 보낸다.
+# - 딥링크로 넘어간 1회용 코드를 다른 앱이 가로채도 verifier가 없으면 교환할 수 없다.
+PKCE_METHOD_S256 = "S256"
+PKCE_CHALLENGE_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")      # sha256 32바이트의 base64url
+PKCE_VERIFIER_PATTERN = re.compile(r"[A-Za-z0-9._~-]{43,128}")  # RFC 7636 4.1
 
 OAUTH_STATE_EXPIRE_SECONDS = 60 * 5        # 5분
 OAUTH_MOBILE_CODE_EXPIRE_SECONDS = 60      # 1분
@@ -206,17 +217,23 @@ class AuthService:
     #            모바일 {"client": "mobile", "redirectUri": "workspace://...", "callbackUri": ...}
     # - redirectUri: 로그인 후 돌아갈 앱 딥링크
     # - callbackUri: 제공처에 넘긴 백엔드 콜백 주소 (콜백의 토큰 요청에 같은 값을 다시 보낸다)
+    # - codeChallenge: (모바일) PKCE challenge. 콜백이 1회용 코드와 함께 저장하고, 코드 교환 때 verifier와 비교한다.
+    #   웹은 받지도 저장하지도 않는다.
     async def issue_oauth_state(
         self,
         client: str = OAUTH_CLIENT_WEB,
         redirect_uri: str | None = None,
-        callback_uri: str | None = None
+        callback_uri: str | None = None,
+        code_challenge: str | None = None,
+        code_challenge_method: str | None = None
     ) -> str:
         oauth_context: dict = {"client": client}
 
         if client == OAUTH_CLIENT_MOBILE:
             self.validate_mobile_redirect_uri(redirect_uri)
             oauth_context["redirectUri"] = redirect_uri
+            if self.validate_code_challenge(code_challenge, code_challenge_method):
+                oauth_context["codeChallenge"] = code_challenge
 
         elif client != OAUTH_CLIENT_WEB:
             raise HTTPException(
@@ -243,6 +260,28 @@ class AuthService:
             )
 
 
+    # 모바일 PKCE challenge 검사 -> 저장할 challenge가 있으면 True
+    # - method는 S256만, challenge는 base64url 43자. 아니면 400
+    # - challenge 없음: 운영은 400, 개발은 옛 앱을 위해 경고만 남기고 PKCE 없이 진행 (이때 교환은 verifier 없이 된다)
+    @staticmethod
+    def validate_code_challenge(code_challenge: str | None, code_challenge_method: str | None) -> bool:
+        if not code_challenge:
+            if app_env.IS_PRODUCTION:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="validate_code_challenge code_challenge가 필요합니다."
+                )
+            logger.warning("모바일 로그인 PKCE 없음 (개발 환경이라 허용)")
+            return False
+
+        if code_challenge_method != PKCE_METHOD_S256 or not PKCE_CHALLENGE_PATTERN.fullmatch(code_challenge):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="validate_code_challenge code_challenge_method는 S256, code_challenge는 base64url 43자여야 합니다."
+            )
+        return True
+
+
     # 콜백으로 돌아온 state 검증 (1회용) -> 발급할 때 저장한 oauth_context 반환
     # - state가 없거나 만료·재사용이면 None (라우터가 로그인 화면으로 돌려보낸다)
     async def validate_oauth_state(self, state: str | None) -> dict | None:
@@ -262,23 +301,51 @@ class AuthService:
 
 
     # 모바일 로그인 1회용 코드 발급: 토큰은 딥링크 URL에 싣지 않고 redis에 1분 보관한다.
-    async def issue_mobile_login_code(self, tokens: JwtTokenDTO) -> str:
+    # - redis 값: {"tokens": 토큰 묶음, "codeChallenge": 로그인 시작 때 받은 challenge 또는 null}
+    async def issue_mobile_login_code(self, tokens: JwtTokenDTO, code_challenge: str | None = None) -> str:
         code = secrets.token_urlsafe(32)
         key = f"{OAUTH_MOBILE_CODE_PREFIX}{code}"
-        await self.redis_repo.set(key, tokens.model_dump_json(), ex=OAUTH_MOBILE_CODE_EXPIRE_SECONDS)
+        value = json.dumps({"tokens": tokens.model_dump(mode="json"), "codeChallenge": code_challenge})
+        await self.redis_repo.set(key, value, ex=OAUTH_MOBILE_CODE_EXPIRE_SECONDS)
         return code
 
 
     # 모바일 로그인 코드 -> 토큰 교환 (1회용: 꺼내면서 바로 삭제)
-    async def exchange_mobile_login_code(self, code: str) -> JwtTokenDTO:
+    # - 코드를 먼저 꺼내 지운 뒤 verifier를 비교한다. 틀린 verifier로 시도해도 코드가 사라져 반복 추측을 막는다.
+    # - 어느 단계에서 실패해도 같은 401이다. (코드·verifier·challenge는 로그에 남기지 않는다)
+    async def exchange_mobile_login_code(self, code: str, code_verifier: str | None = None) -> JwtTokenDTO:
         saved = await self.redis_repo.pop(f"{OAUTH_MOBILE_CODE_PREFIX}{code}") if code else None
-        if saved is None:
+        tokens = self._verify_mobile_login_code(saved, code_verifier) if saved is not None else None
+        if tokens is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="exchange_mobile_login_code 유효하지 않은 코드"
             )
 
-        return JwtTokenDTO.model_validate_json(saved)
+        return tokens
+
+
+    # 꺼낸 코드 값 + verifier -> 토큰 묶음 (실패하면 None)
+    # - challenge가 있으면: verifier가 형식에 맞고 base64url(sha256(verifier)) == challenge여야 한다. (환경과 관계없음)
+    # - challenge가 없으면(개발 환경의 옛 앱): verifier 없이 교환. 운영은 시작 단계에서 막지만 여기서도 거부한다.
+    # - 이 배포 전 형식(토큰 JSON만)은 1분이면 만료되므로 그냥 거부한다.
+    @staticmethod
+    def _verify_mobile_login_code(saved: str, code_verifier: str | None) -> JwtTokenDTO | None:
+        try:
+            value = json.loads(saved)
+            tokens = JwtTokenDTO.model_validate(value["tokens"])
+        except (ValueError, TypeError, KeyError):
+            return None
+
+        code_challenge = value.get("codeChallenge")
+        if not code_challenge:
+            return None if app_env.IS_PRODUCTION else tokens
+
+        if not code_verifier or not PKCE_VERIFIER_PATTERN.fullmatch(code_verifier):
+            return None
+        digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
+        expected = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+        return tokens if hmac.compare_digest(expected, code_challenge) else None
 
 
     # 이 계정이 로그인한 곳(웹/앱)에서 쓸 수 있는지 (가입 전이면 True -> 그곳 계정으로 가입된다)
