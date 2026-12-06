@@ -372,6 +372,7 @@ class CareRequestRepository:
     async def find_messages(self, request_id: int, after_id: int | None) -> list[RequestMessage]:
         stmt = (
             select(RequestMessage)
+            .options(selectinload(RequestMessage.sender))
             .where(RequestMessage.request_id == request_id)
             .order_by(RequestMessage.message_id.asc())
             .execution_options(populate_existing=True)
@@ -388,6 +389,7 @@ class CareRequestRepository:
         if notification_rows:
             await self.db.execute(insert(Notification), notification_rows)
         await self.db.commit()
+        await self.db.refresh(message, ["sender"])  # 응답의 sender_name용
         return message
 
     # ------------------------------------------------------------

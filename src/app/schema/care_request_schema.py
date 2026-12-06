@@ -122,6 +122,7 @@ class RequestMessageDTO(BaseDTO):
     message_id: int
     sender_id: int
     sender_role: UserRole       # patient / doctor
+    sender_name: str | None = None  # 보낸 회원 이름 (users.name)
     content: str
     created_at: KstDateTime
     read_at: KstDateTime | None

@@ -353,6 +353,7 @@ async def run_stage3(send, u: dict, req3: int, winner: str, loser: str) -> None:
     s, d = await send("POST", path, {"content": "  내일 오후 괜찮을까요?  "}, who="p2")
     check("채팅 전송: 환자 201, senderRole patient, 앞뒤 공백 제거",
           s == 201 and d["senderRole"] == "patient" and d["content"] == "내일 오후 괜찮을까요?" and d["readAt"] is None, d)
+    check("채팅 전송(2-5): senderName = 환자 이름", d and d["senderName"] == u["p2"].name, d)
     m1 = d["messageId"]
     n = await chat_notifications(winner)
     check("DB: 연결을 수락한 의사에게 chat 알림 1건", n == 1, n)
@@ -375,6 +376,8 @@ async def run_stage3(send, u: dict, req3: int, winner: str, loser: str) -> None:
 
     s, d = await send("GET", path, who="p2")
     check("채팅 목록: 오래된 순", s == 200 and [m["messageId"] for m in d] == [m1, m2], d)
+    check("채팅 목록(2-5): senderName 환자·의사 이름",
+          d and [m["senderName"] for m in d] == [u["p2"].name, u[winner].name], d)
 
     # ===== 3단계: 연결 안 된 요청 =====
     req_expired = await scalar(

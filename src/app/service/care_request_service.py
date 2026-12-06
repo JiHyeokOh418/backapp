@@ -453,6 +453,7 @@ class CareRequestService:
             message_id=message.message_id,
             sender_id=message.sender_id,
             sender_role=UserRole.PATIENT if message.sender_id == patient_id else UserRole.DOCTOR,
+            sender_name=message.sender.name if message.sender else None,
             content=message.content,
             created_at=message.created_at,
             read_at=message.read_at,
