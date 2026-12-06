@@ -6,6 +6,7 @@ from fastapi import FastAPI, Depends
 from app.security.cors import setup_cors
 from app.security.security_headers import set_up_security
 from app.security.settings_check import check_production_settings
+from app.security.app_env import IS_PRODUCTION
 from contextlib import asynccontextmanager
 from app.infrastructure.postgresql import engine, Base, AsyncSessionLocal
 from app.infrastructure.redis import start_redis_client
@@ -95,13 +96,15 @@ async def lifespan(app: FastAPI):
                         task.cancel()
                     await asyncio.gather(*background_tasks, return_exceptions=True)
 
+# 운영(APP_ENV=production)에서는 API 문서(/docs, /redoc, /openapi.json)를 끈다. 개발은 그대로 둔다.
 app = FastAPI(
     lifespan=lifespan,
     title="Fast API Service",
     description="파이썬 백엔드 구축!😎",
     version="1.0.0",
-    docs_url="/docs", # Swagger
-    redoc_url="/redoc"
+    docs_url=None if IS_PRODUCTION else "/docs", # Swagger
+    redoc_url=None if IS_PRODUCTION else "/redoc",
+    openapi_url=None if IS_PRODUCTION else "/openapi.json"
 )
 
 setup_cors(app) 
