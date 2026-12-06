@@ -36,6 +36,8 @@ KST = timezone(timedelta(hours=9)) # UTC+9
 # 일일 세션 스케줄러 중복 실행 방지용 advisory lock 번호
 # (일정 알림 20261125, 진료 요청 20261126·20261127과 겹치지 않게)
 DAILY_SESSION_LOCK_KEY = 20261129
+# 위험분석 저장: 같은 환자의 위험 저장·알림을 줄 세운다 (동시 high 알림 중복 방지)
+RISK_EVENT_LOCK_KEY = 20261206
 
 
 # AI 상담(세션, 메시지, 체크리스트, LLM 호출) DB 접근
@@ -760,6 +762,13 @@ class LlmRepository:
             CareRelation.ended_at.is_(None),
         )
         return list((await self.db.execute(query)).scalars().all())
+
+
+    # 33-1. 같은 환자의 위험 저장을 줄 세운다 (트랜잭션이 끝나면 자동으로 풀림)
+    # - "60분 묶기 확인 -> 알림 저장" 사이에 같은 환자의 다른 발화 저장이 끼어들지 못하게 한다.
+    # - care_request_repository.lock_patient와 같은 두 정수 키 버전(int4, int4). 스케줄러의 단일 키 잠금과 겹치지 않는다.
+    async def lock_user_risk(self, user_id: int) -> None:
+        await self.db.execute(select(func.pg_advisory_xact_lock(RISK_EVENT_LOCK_KEY, user_id % 2_147_483_647)))
 
 
     # 34. 저장 (flush까지만, commit은 service)

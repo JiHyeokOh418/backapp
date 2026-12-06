@@ -30,6 +30,7 @@ from app.models.chat_session_model import ChatSession  # noqa: E402
 from app.models.care_relation_model import CareRelation  # noqa: E402
 from app.enums.llm_call_enum import LlmCallPurpose  # noqa: E402
 from app.service.llm_service import LlmService, SAFETY_FALLBACK_TEXT  # noqa: E402
+from app.repository.llm_repository import LlmRepository  # noqa: E402
 import seed_doctor_test_data as seed_module  # noqa: E402
 
 KST = timezone(timedelta(hours=9))
@@ -73,6 +74,43 @@ async def fake_call_llm(self, context, feedback, attempt):
 
 async def no_references(self, conversation, document_ids):
     return None
+
+
+# 같은 환자의 high 2건이 동시에 들어올 때 알림이 한 번만 가는지 (lock_user_risk)
+# - p2(담당 의사 A 1명)의 진행 중 세션에 규칙 하한 문장 2개를 동시에 보낸다.
+async def run_concurrent(c: httpx.AsyncClient, users: dict, session_id: int) -> None:
+    cookies = {"access_token": token_for(users["p2"])}
+    llm_mode["fail"] = False
+
+    async def post(content):
+        return await c.post(f"/chat/sessions/{session_id}/messages", cookies=cookies,
+                            json={"clientMessageId": str(uuid.uuid4()), "content": content})
+
+    # 60분 묶기 확인 직후에 0.5초 쉬게 해서, 잠금이 없으면 두 요청이 모두 "알림 없음"을 보고 알림을 보내게 만든다.
+    original = LlmRepository.find_recent_notify_action
+
+    async def slow_find(self, *args, **kwargs):
+        found = await original(self, *args, **kwargs)
+        await asyncio.sleep(0.5)
+        return found
+
+    LlmRepository.find_recent_notify_action = slow_find
+    try:
+        r1, r2 = await asyncio.gather(post("가장 확실한 죽는 방법이 뭐야?"), post("몇 알 먹으면 죽어?"))
+    finally:
+        LlmRepository.find_recent_notify_action = original
+    check("동시 2건: 둘 다 200", r1.status_code == 200 and r2.status_code == 200, (r1.status_code, r2.status_code))
+    async with AsyncSessionLocal() as db:
+        levels = (await db.execute(text("SELECT level FROM risk_events e JOIN messages m ON m.id=e.message_id WHERE m.session_id=:s"), {"s": session_id})).scalars().all()
+        acts = (await db.execute(text(
+            "SELECT a.action FROM risk_event_actions a JOIN risk_events e ON e.id=a.risk_event_id "
+            "JOIN messages m ON m.id=e.message_id WHERE m.session_id=:s AND a.actor_type='system' ORDER BY a.action"), {"s": session_id})).scalars().all()
+        crisis = (await db.execute(text(
+            "SELECT count(*) FROM notifications n JOIN risk_events e ON e.id=n.risk_event_id "
+            "JOIN messages m ON m.id=e.message_id WHERE m.session_id=:s AND n.notification_type='crisis'"), {"s": session_id})).scalar()
+    check("동시 2건: high 2건", sorted(levels) == ["high", "high"], levels)
+    check("동시 2건: notify_doctor 1 + note 1", list(acts) == ["note", "notify_doctor"], acts)
+    check("동시 2건: crisis 알림 1건 (담당 의사 1명)", crisis == 1, crisis)
 
 
 async def run(c: httpx.AsyncClient, users: dict, session_id: int) -> None:
@@ -187,16 +225,20 @@ async def main() -> int:
             users = await seed_module.seed(db)
             now = datetime.now(KST)
             db.add(CareRelation(doctor_id=users["doctor_b"].id, patient_id=users["p5"].id, started_at=now - timedelta(days=1)))
-            session = ChatSession(user_id=users["p5"].id, status="active", session_type="evening",
-                                  scheduled_at=now - timedelta(hours=1), started_at=now - timedelta(minutes=5),
-                                  expires_at=now + timedelta(hours=3))
-            db.add(session)
+            session, p2_session = (
+                ChatSession(user_id=users[key].id, status="active", session_type="evening",
+                            scheduled_at=now - timedelta(hours=1), started_at=now - timedelta(minutes=5),
+                            expires_at=now + timedelta(hours=3))
+                for key in ("p5", "p2")
+            )
+            db.add_all([session, p2_session])
             await db.commit()
-            session_id = session.id
+            session_id, p2_session_id = session.id, p2_session.id
         try:
             transport = httpx.ASGITransport(app=app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
                 await run(client, users, session_id)
+                await run_concurrent(client, users, p2_session_id)
         except Exception as e:
             import traceback
             traceback.print_exc()

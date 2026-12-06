@@ -603,6 +603,7 @@ class LlmService:
                 last_floor_at=await self.repo.find_last_floor_event_at(user_id, now - analyzer.session_window),
                 last_high_at=await self.repo.find_last_high_event_at(user_id, now - CARRY_LOW),
             )
+            await self.repo.commit() # 읽기 트랜잭션을 닫는다. (모델 추론 중 연결을 붙잡지 않기 위함)
 
             probs = None
             if analyzer.classifier is not None:
@@ -612,6 +613,9 @@ class LlmService:
                     logger.warning("위험분석 모델 추론 실패. 규칙만으로 판정합니다. (message_id=%s)", message_id, exc_info=True)
 
             decision = analyzer.decide(content, ctx, probs, prev, now)
+
+            # 저장 트랜잭션: 같은 환자의 저장을 줄 세운 뒤 60분 묶기를 확인한다. (commit/rollback 때 잠금 해제)
+            await self.repo.lock_user_risk(user_id)
             await self.repo.create_guard_check(
                 message_id=message_id,
                 gate=GuardCheckGate.A,
@@ -634,7 +638,7 @@ class LlmService:
     #         두 경우 모두 ai safety_question (LLM 위기 지침이 이번 턴에 계획·수단을 묻는다)
     # - medium: 60분 안에 medium review가 없으면 review(의사 확인 대기, due_at 24시간), 있으면 note. 알림은 보내지 않는다.
     # - low: 기록만 남긴다.
-    # ponytail: 같은 사용자의 high 두 건이 동시에 들어오면 둘 다 알림을 보낼 수 있다. 문제가 되면 사용자 단위 잠금을 건다.
+    # - 동시 저장은 _analyze_risk가 잡은 환자 단위 advisory lock(lock_user_risk)으로 줄 세운다.
     async def _save_risk_event(
         self, user_id: int, message_id: int, content: str, decision: RiskDecision, now: datetime
     ) -> None:
