@@ -29,6 +29,15 @@ from app.schema.user_schema import UserClaimDTO  # noqa: E402
 from app.service.consent_service import CONSENT_POLICIES, REQUIRED_FOR_PATIENT  # noqa: E402
 from app.util import jwt_token_util  # noqa: E402
 import app.service.kakao_map_service as kakao_map_service_module  # noqa: E402
+from app.dependencie import rate_limit_dependency  # noqa: E402
+
+
+# 레이트 리밋은 끈다. (같은 회원·IP로 1분에 여러 번 부른다. 레이트 리밋 확인은 security_settings_test.py)
+async def _no_rate_limit(*args, **kwargs) -> bool:
+    return False
+
+
+rate_limit_dependency.is_limited = _no_rate_limit
 
 KST = timezone(timedelta(hours=9))
 EMAIL_DOMAIN = "@test-map.mindbridge"

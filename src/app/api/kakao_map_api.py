@@ -9,6 +9,7 @@ from app.schema.kakao_map_schema import (
     PlaceSearchResponseDTO,
 )
 from app.dependencie.auth_dependency import get_current_user
+from app.dependencie.rate_limit_dependency import rate_limit, RATE_LIMITED_RESPONSE
 from app.dependencie.consent_dependency import require_consents
 from app.enums.consent_enum import ConsentType
 
@@ -17,7 +18,11 @@ from app.enums.consent_enum import ConsentType
 # - main.py에서 prefix="/maps"로 등록한다. (가입 필수 동의 적용)
 # - REST API 키를 프론트에 노출하지 않고 서버에서 카카오를 호출한다. (지도 화면 표시는 프론트의 JavaScript 키로 한다)
 # - 로그인 사용자만 쓸 수 있다. (외부 호출 한도 보호)
-router = APIRouter()
+# - 레이트 리밋: 모든 /maps API가 회원별 한 카운터를 나눠 쓴다. (카카오 일일 호출 한도 보호)
+router = APIRouter(
+    dependencies=[Depends(rate_limit("maps", 60, 60))],
+    responses={429: RATE_LIMITED_RESPONSE}
+)
 
 
 # Swagger 문서용 공통 에러 응답

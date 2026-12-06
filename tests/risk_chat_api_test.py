@@ -32,6 +32,15 @@ from app.enums.llm_call_enum import LlmCallPurpose  # noqa: E402
 from app.service.llm_service import LlmService, SAFETY_FALLBACK_TEXT  # noqa: E402
 from app.repository.llm_repository import LlmRepository  # noqa: E402
 import seed_doctor_test_data as seed_module  # noqa: E402
+from app.dependencie import rate_limit_dependency  # noqa: E402
+
+
+# 레이트 리밋은 끈다. (같은 회원·IP로 1분에 여러 번 부른다. 레이트 리밋 확인은 security_settings_test.py)
+async def _no_rate_limit(*args, **kwargs) -> bool:
+    return False
+
+
+rate_limit_dependency.is_limited = _no_rate_limit
 
 KST = timezone(timedelta(hours=9))
 engine.echo = False
