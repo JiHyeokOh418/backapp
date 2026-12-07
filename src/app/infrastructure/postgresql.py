@@ -6,10 +6,12 @@ from sqlalchemy.orm import DeclarativeBase
 load_dotenv()
 
 POSTGRESQL_DATABASE_URL = os.getenv("POSTGRESQL_DATABASE_URL")
+# SQL 로그 (쿼리 파라미터에 상담 내용 등 건강정보가 담기므로 기본은 끈다. 디버깅할 때만 DB_ECHO=true)
+DB_ECHO = os.getenv("DB_ECHO", "false").lower() == "true"
 
 # 1. 비동기 전영 DB 엔진 생성
 engine = create_async_engine(
-    POSTGRESQL_DATABASE_URL, echo=True
+    POSTGRESQL_DATABASE_URL, echo=DB_ECHO
 )
 
 # 2. 비동기 세션 생성기 

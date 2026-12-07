@@ -28,12 +28,10 @@ dependencies:
 
     - pip
     - pip:
-        - asyncio
         - aioboto3
         - fastapi==0.136.1
         - uvicorn==0.30.1
         - httpx
-        - pyjwt
         - pillow
         - python-multipart
         - passlib[bcrypt]
@@ -47,3 +45,4 @@ dependencies:
         - llama_index
         - anthropic
         - transformers
+        - pyyaml

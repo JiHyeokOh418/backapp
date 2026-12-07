@@ -24,6 +24,7 @@ from sqlalchemy import text  # noqa: E402
 from doctor_api_test import app, AsyncSessionLocal, KST, results, check, token_for, scalar  # noqa: E402
 from app.infrastructure.redis import redis_client  # noqa: E402
 from app.api import auth_api  # noqa: E402
+from app.security.cors import CORS_ORIGINS  # noqa: E402
 from app.service.auth_service import AuthService, TOKEN_BLACKLIST_PREFIX, REFRESH_SESSION_PREFIX, OAUTH_STATE_PREFIX  # noqa: E402
 from app.repository.redis_repository import RedisRepository  # noqa: E402
 from app.schema.user_schema import UserClaimDTO  # noqa: E402
@@ -63,9 +64,13 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     r = await c.options("/users/me", headers={
         "Origin": "https://evil.example", "Access-Control-Request-Method": "GET"})
     acao = r.headers.get("access-control-allow-origin")
-    check("[관찰] CORS: 임의 origin(evil.example)에 자격증명 허용 응답",
-          acao == "https://evil.example" and r.headers.get("access-control-allow-credentials") == "true",
-          f"ACAO={acao}, ACAC={r.headers.get('access-control-allow-credentials')}")
+    check("CORS: 허용 목록에 없는 origin(evil.example) -> 400, Access-Control-Allow-Origin 없음",
+          r.status_code == 400 and acao is None, f"status={r.status_code}, ACAO={acao}")
+    allowed = CORS_ORIGINS[0]
+    r = await c.options("/users/me", headers={"Origin": allowed, "Access-Control-Request-Method": "GET"})
+    check(f"CORS: 허용 origin({allowed}) -> 그 origin + 자격증명 허용",
+          r.headers.get("access-control-allow-origin") == allowed
+          and r.headers.get("access-control-allow-credentials") == "true", dict(r.headers))
     r = await c.get("/docs")
     check("Swagger: /docs -> 200", r.status_code == 200, r.status_code)
     r = await c.get("/openapi.json")

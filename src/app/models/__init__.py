@@ -1,4 +1,4 @@
-# 서버 시작 시 Base.metadata가 모든 테이블을 알도록 57개 모델을 모두 import 한다.
+# 서버 시작 시 Base.metadata가 모든 테이블을 알도록 58개 모델을 모두 import 한다.
 
 # 배치 1 — 회원·병원·권한
 from app.models.user_model import User
@@ -41,6 +41,7 @@ from app.models.appointment_change_model import AppointmentChange
 from app.models.schedule_model import Schedule
 from app.models.notification_model import Notification
 from app.models.doctor_memo_model import DoctorMemo
+from app.models.appointment_followup_model import AppointmentFollowup
 
 # 배치 5 — 환자 기록
 from app.models.diary_model import Diary
@@ -79,7 +80,7 @@ __all__ = [
     "LlmCall", "GuardCheck", "EmotionAnalysis", "AssessmentResult",
     "RiskEvent", "RiskEventAction", "DailyRiskScore",
     "CareRequest", "RequestContact", "RequestMessage", "Appointment",
-    "AppointmentChange", "Schedule", "Notification", "DoctorMemo",
+    "AppointmentChange", "Schedule", "Notification", "DoctorMemo", "AppointmentFollowup",
     "Diary", "DiaryAnalysis", "EmotionRecord", "SleepRecord", "ExerciseRecord", "Attendance",
     "Flower", "Expression", "Item", "Character", "CharacterPosition", "MyroomEntity", "UserFlower", "UserExpression",
     "UserItem", "CareActionLog", "Mission", "PointHistory", "UserMissionLog",

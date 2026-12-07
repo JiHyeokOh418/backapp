@@ -13,6 +13,7 @@ from app.schema.llm_schema import (
 )
 from app.schema.common_schema import ApiResponseDTO
 from app.dependencie.auth_dependency import get_current_user, get_current_doctor
+from app.dependencie.rate_limit_dependency import rate_limit, RATE_LIMITED_RESPONSE
 from app.dependencie.consent_dependency import require_consents
 from app.enums.consent_enum import ConsentType
 
@@ -49,6 +50,12 @@ AI_CONSENT_REQUIRED = error_example(
 # AI 분석 + 국외 이전 동의가 있어야 세션을 시작하고 메시지를 보낼 수 있다.
 # (조회·이탈 종료는 동의를 철회한 뒤에도 할 수 있도록 막지 않는다)
 CHAT_CONSENTS = require_consents(ConsentType.AI_ANALYSIS, ConsentType.OVERSEAS_TRANSFER)
+
+# 레이트 리밋 (회원별). 메시지 1건마다 해외 AI API를 부르므로 비용·남용을 막는다.
+# - 메시지: 답변을 기다린 뒤 다음 메시지를 보내므로 정상 사용은 1분에 몇 건이다.
+# - 시작·종료: 한 카운터를 나눠 쓴다. 화면에 들어오고 나갈 때 한 번씩이다.
+CHAT_MESSAGE_LIMIT = rate_limit("chat_message", 20, 60)
+CHAT_SESSION_LIMIT = rate_limit("chat_session", 10, 60)
 
 
 # ============================================================
@@ -100,8 +107,8 @@ async def get_past_sessions(
     "/sessions/{session_id}/start",
     summary="상담 세션 시작",
     response_model=ApiResponseDTO[ChatSessionResponseDTO],
-    responses={400: NOT_ACCESS_TIME, 403: AI_CONSENT_REQUIRED, 404: SESSION_NOT_FOUND, 409: NOT_STARTABLE},
-    dependencies=[Depends(CHAT_CONSENTS)]
+    responses={400: NOT_ACCESS_TIME, 403: AI_CONSENT_REQUIRED, 404: SESSION_NOT_FOUND, 409: NOT_STARTABLE, 429: RATE_LIMITED_RESPONSE},
+    dependencies=[Depends(CHAT_CONSENTS), Depends(CHAT_SESSION_LIMIT)]
 )
 async def start_session(
     session_id: int,
@@ -129,7 +136,8 @@ async def start_session(
     "/sessions/{session_id}/end",
     summary="상담 세션 이탈 종료",
     response_model=ApiResponseDTO[ChatSessionResponseDTO],
-    responses={404: SESSION_NOT_FOUND, 409: NOT_ACTIVE}
+    responses={404: SESSION_NOT_FOUND, 409: NOT_ACTIVE, 429: RATE_LIMITED_RESPONSE},
+    dependencies=[Depends(CHAT_SESSION_LIMIT)]
 )
 async def end_session(
     session_id: int,
@@ -183,8 +191,8 @@ async def get_messages(
     summary="상담 메시지 전송",
     status_code=status.HTTP_200_OK,
     response_model=ApiResponseDTO[SendMessageResponseDTO],
-    responses={403: AI_CONSENT_REQUIRED, 404: SESSION_NOT_FOUND, 409: NOT_ACTIVE, 502: LLM_FAILED},
-    dependencies=[Depends(CHAT_CONSENTS)]
+    responses={403: AI_CONSENT_REQUIRED, 404: SESSION_NOT_FOUND, 409: NOT_ACTIVE, 429: RATE_LIMITED_RESPONSE, 502: LLM_FAILED},
+    dependencies=[Depends(CHAT_CONSENTS), Depends(CHAT_MESSAGE_LIMIT)]
 )
 async def send_message(
     session_id: int,

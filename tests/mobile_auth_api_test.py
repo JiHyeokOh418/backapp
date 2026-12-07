@@ -23,8 +23,18 @@
      -> login_failed, 회원 안 만듦, 로그에 제공처·단계·상태만 (코드·토큰·이메일 없음), 제한 시간 10초
   10) 콜백 주소 웹·앱 분리: 웹은 {PROVIDER}_REDIRECT_URI, 모바일은 {PROVIDER}_MOBILE_REDIRECT_URI(테스트용 값으로 바꿈)
      -> 제공처 로그인 주소·state의 callbackUri·토큰 요청 redirect_uri가 같은 값. 앱용이 비었거나 옛 state면 웹용
+  11) PKCE (S256): 올바른 verifier -> 교환 성공, 틀린 verifier -> 401 + 코드 삭제(맞는 verifier로 다시 해도 401),
+     challenge 있는데 verifier 없음 -> 401, method plain·형식 틀린 challenge -> 시작 400,
+     challenge 없이 시작: 개발은 통과(경고 로그), 운영은 400 (app_env.IS_PRODUCTION을 바꿔서 확인), 웹은 challenge를 저장하지 않음
+  12) 레이트 리밋 초과 (rate_limit_dependency.is_limited를 이름별로 True로 바꿔 강제한다. 실제 카운팅은 security_settings_test.py)
+     시작: 웹·허용 안 된 redirect_uri·redirect_uri 없음 -> FRONTEND_URL/login?error=rate_limited, 허용된 앱 딥링크 -> redirect_uri?error=rate_limited,
+           어느 경우든 state를 만들지 않음
+     콜백: 모바일 state -> 딥링크 ?error=rate_limited + state 남김(풀린 뒤 같은 state로 로그인 이어짐), state 없음·모름 -> 웹 로그인 화면
+     코드 교환·재발급: 그대로 JSON 429 + Retry-After
+- 레이트 리밋은 doctor_api_test를 import할 때 꺼진다. (로그인 시작을 1분에 30번 넘게 부른다)
 """
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -43,6 +53,7 @@ from sqlalchemy import text  # noqa: E402
 from doctor_api_test import app, AsyncSessionLocal, results, check, scalar  # noqa: E402
 from app.infrastructure.redis import redis_client  # noqa: E402
 from app.api import auth_api  # noqa: E402
+from app.security import app_env  # noqa: E402
 from app.service import auth_service as auth_service_module  # noqa: E402
 from app.service.auth_service import (  # noqa: E402
     AuthService, OAUTH_STATE_PREFIX, OAUTH_MOBILE_CODE_PREFIX, REFRESH_SESSION_PREFIX, TOKEN_BLACKLIST_PREFIX
@@ -50,6 +61,8 @@ from app.service.auth_service import (  # noqa: E402
 from app.repository.redis_repository import RedisRepository  # noqa: E402
 from app.dependencie.auth_dependency import get_access_token_from_request  # noqa: E402
 from app.dependencie.consent_dependency import get_optional_user  # noqa: E402
+from app.dependencie import rate_limit_dependency  # noqa: E402
+from app.dependencie.rate_limit_dependency import RATE_LIMITED_DETAIL  # noqa: E402
 from app.util.jwt_token_util import ACCESS_TOKEN_EXPIRE_SECONDS, REFRESH_TOKEN_EXPIRE_SECONDS  # noqa: E402
 import seed_doctor_test_data as seed_module  # noqa: E402
 
@@ -84,6 +97,15 @@ async def sessions_of(user_id) -> dict[str, dict]:
 
 def sha256(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
+
+
+# PKCE challenge = base64url(sha256(verifier)), 패딩 없음 (RFC 7636 부록 B 값으로 확인한다)
+def pkce_challenge(verifier: str) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+
+
+PKCE_VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+PKCE_CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
 
 
 # auth_api의 httpx.AsyncClient 대신 쓰는 가짜 클라이언트 (토큰 요청 -> 가짜 토큰, 사용자 정보 -> fake_userinfo)
@@ -611,6 +633,190 @@ async def run(c: httpx.AsyncClient) -> None:
     check("Bearer 로그아웃: 같은 토큰 -> 401 (블랙리스트)", r.status_code == 401, r.status_code)
     r = await c.post("/auth/refresh", json={"refreshToken": refresh_token})
     check("Bearer 로그아웃: refresh도 401", r.status_code == 401, r.status_code)
+
+    # ===== 11) PKCE =====
+    c.cookies.clear()
+    check("PKCE: RFC 7636 부록 B 값", pkce_challenge(PKCE_VERIFIER) == PKCE_CHALLENGE)
+    fake_userinfo = google_user("pkce")
+    pkce = {"client": "mobile", "redirect_uri": MOBILE_REDIRECT,
+            "code_challenge": PKCE_CHALLENGE, "code_challenge_method": "S256"}
+
+    # PKCE로 로그인 -> 1회용 코드
+    async def pkce_login(**params) -> str | None:
+        _, _, state = await start("google", **params)
+        r = await callback("google", code="provider-code", state=state)
+        code = query_of(r.headers.get("location", "")).get("code")
+        if code:
+            created_keys.add(f"{OAUTH_MOBILE_CODE_PREFIX}{code}")
+        return code
+
+    s, _, state = await start("google", **pkce)
+    saved = json.loads(await redis_client.get(f"{OAUTH_STATE_PREFIX}{state}"))
+    check("PKCE 시작: state에 codeChallenge 저장", s == 307 and saved.get("codeChallenge") == PKCE_CHALLENGE, saved)
+    r = await callback("google", code="provider-code", state=state)
+    code = query_of(r.headers.get("location", "")).get("code")
+    created_keys.add(f"{OAUTH_MOBILE_CODE_PREFIX}{code}")
+    saved = json.loads(await redis_client.get(f"{OAUTH_MOBILE_CODE_PREFIX}{code}") or "{}")
+    check("PKCE 콜백: 코드 값 = {tokens, codeChallenge}",
+          set(saved) == {"tokens", "codeChallenge"} and saved["codeChallenge"] == PKCE_CHALLENGE
+          and bool(saved["tokens"].get("access_token")), list(saved))
+    pkce_user_id = await scalar("SELECT id FROM users WHERE social_id = 'mobileauth-pkce'")
+    if pkce_user_id:
+        created_user_ids.add(pkce_user_id)
+
+    log_handler.messages.clear()
+    r = await c.post("/auth/mobile/token", json={"code": code, "codeVerifier": PKCE_VERIFIER})
+    data = r.json().get("data") or {}
+    check("PKCE 교환: 올바른 verifier -> 200 + 토큰",
+          r.status_code == 200 and bool(data.get("accessToken")) and bool(data.get("refreshToken")), r.text)
+
+    code = await pkce_login(**pkce)
+    wrong = "x" * 43
+    r = await c.post("/auth/mobile/token", json={"code": code, "codeVerifier": wrong})
+    check("PKCE 교환: 틀린 verifier -> 401 (같은 문구)",
+          r.status_code == 401 and r.json().get("detail") == "exchange_mobile_login_code 유효하지 않은 코드", r.text)
+    check("PKCE 교환: 틀린 verifier여도 코드 삭제", not await redis_client.exists(f"{OAUTH_MOBILE_CODE_PREFIX}{code}"))
+    r = await c.post("/auth/mobile/token", json={"code": code, "codeVerifier": PKCE_VERIFIER})
+    check("PKCE 교환: 그 뒤 맞는 verifier -> 401 (코드가 이미 사라짐)", r.status_code == 401, r.status_code)
+
+    code = await pkce_login(**pkce)
+    r = await c.post("/auth/mobile/token", json={"code": code})
+    check("PKCE 교환: challenge 있는데 verifier 없음 -> 401", r.status_code == 401, r.status_code)
+
+    code = await pkce_login(**pkce)
+    r = await c.post("/auth/mobile/token", json={"code": code, "codeVerifier": "short"})
+    check("PKCE 교환: verifier 형식 틀림(43자 미만) -> 401 (422 아님)", r.status_code == 401, r.status_code)
+    for verifier in ("a" * 129, "a" * 42 + "!"):
+        code = await pkce_login(**pkce)
+        r = await c.post("/auth/mobile/token", json={"code": code, "codeVerifier": verifier})
+        check(f"PKCE 교환: verifier 형식 틀림({len(verifier)}자) -> 401", r.status_code == 401, r.status_code)
+
+    app_env.IS_PRODUCTION = True
+    try:
+        code = await pkce_login(**pkce)
+        r = await c.post("/auth/mobile/token", json={"code": code})
+        check("PKCE 교환(운영): challenge 있는데 verifier 없음 -> 401", r.status_code == 401, r.status_code)
+    finally:
+        app_env.IS_PRODUCTION = False
+    c.cookies.clear()
+
+    log = " | ".join(log_handler.messages)
+    check("PKCE: 로그에 코드·verifier·challenge 값 없음",
+          all(v not in log for v in (PKCE_VERIFIER, PKCE_CHALLENGE, wrong)), log)
+
+    for label, params in (
+        ("method=plain", {**pkce, "code_challenge_method": "plain"}),
+        ("method 없음", {k: v for k, v in pkce.items() if k != "code_challenge_method"}),
+        ("challenge 42자", {**pkce, "code_challenge": PKCE_CHALLENGE[:-1]}),
+        ("challenge에 허용 안 된 문자", {**pkce, "code_challenge": PKCE_CHALLENGE[:-1] + "="}),
+    ):
+        s, _, _ = await start("google", **params)
+        check(f"PKCE 시작: {label} -> 400", s == 400, s)
+
+    # challenge 없이 시작: 개발은 경고 로그 + 통과 (옛 앱), 운영은 400
+    service_logs = ListHandler()
+    auth_service_module.logger.addHandler(service_logs)
+    try:
+        code = await pkce_login(client="mobile", redirect_uri=MOBILE_REDIRECT)
+        check("PKCE 없음(개발): 시작·콜백 통과 + 경고 로그",
+              bool(code) and any("PKCE 없음" in m for m in service_logs.messages), service_logs.messages)
+        r = await c.post("/auth/mobile/token", json={"code": code})
+        check("PKCE 없음(개발): verifier 없이 교환 200", r.status_code == 200, r.text)
+        c.cookies.clear()
+
+        app_env.IS_PRODUCTION = True
+        try:
+            s, _, _ = await start("google", client="mobile", redirect_uri=MOBILE_REDIRECT)
+            check("PKCE 없음(운영): 시작 400", s == 400, s)
+            s, _, _ = await start("google", **pkce)
+            check("PKCE 있음(운영): 시작 307", s == 307, s)
+            s, _, _ = await start("google")
+            check("웹(운영): challenge 없어도 시작 307", s == 307, s)
+        finally:
+            app_env.IS_PRODUCTION = False
+    finally:
+        auth_service_module.logger.removeHandler(service_logs)
+
+    # 웹: challenge를 보내도 받지 않고 저장하지 않음, 로그인은 그대로
+    s, _, state = await start("google", code_challenge=PKCE_CHALLENGE, code_challenge_method="S256")
+    saved = json.loads(await redis_client.get(f"{OAUTH_STATE_PREFIX}{state}"))
+    check("PKCE 웹: state에 codeChallenge 없음", s == 307 and "codeChallenge" not in saved, saved)
+    s, _, state = await start("google", code_challenge="bad", code_challenge_method="plain")
+    check("PKCE 웹: 잘못된 challenge도 무시 -> 307", s == 307, s)
+
+    # ===== 12) 레이트 리밋 초과 =====
+    c.cookies.clear()
+    original_is_limited = rate_limit_dependency.is_limited
+
+    # 이름이 names에 있는 레이트 리밋만 초과로 만든다
+    def force_limit(*names: str) -> None:
+        async def fake(redis_repo, name, *args, **kwargs) -> bool:
+            return name in names
+        rate_limit_dependency.is_limited = fake
+
+    async def state_keys() -> set[str]:
+        return {k async for k in redis_client.scan_iter(f"{OAUTH_STATE_PREFIX}*")}
+
+    try:
+        force_limit("auth_start")
+        before = await state_keys()
+        for label, params, expected in (
+            ("웹", {}, web_login_error("rate_limited")),
+            ("모바일 허용된 redirect_uri", {"client": "mobile", "redirect_uri": MOBILE_REDIRECT, **pkce},
+             f"{MOBILE_REDIRECT}?error=rate_limited"),
+            ("모바일 허용 안 된 redirect_uri", {"client": "mobile", "redirect_uri": "https://evil.example/cb"},
+             web_login_error("rate_limited")),
+            ("모바일 redirect_uri 없음", {"client": "mobile"}, web_login_error("rate_limited")),
+        ):
+            r = await c.get("/auth/kakao", params=params)
+            check(f"시작 레이트 리밋({label}) -> {expected}", is_redirect(r, expected),
+                  (r.status_code, r.headers.get("location")))
+        check("시작 레이트 리밋: state를 만들지 않음", await state_keys() == before)
+
+        # 콜백: 모바일 state는 남기고 딥링크로
+        rate_limit_dependency.is_limited = original_is_limited
+        fake_userinfo = google_user("ratelimit")
+        _, _, state = await start("google", **pkce)
+        force_limit("auth_callback")
+        r = await callback("google", code="provider-code", state=state)
+        check("콜백 레이트 리밋(모바일 state) -> redirect_uri?error=rate_limited",
+              is_redirect(r, f"{MOBILE_REDIRECT}?error=rate_limited"), (r.status_code, r.headers.get("location")))
+        check("콜백 레이트 리밋: state를 지우지 않음", await redis_client.exists(f"{OAUTH_STATE_PREFIX}{state}") == 1)
+        check("콜백 레이트 리밋: 회원을 만들지 않음",
+              not await scalar("SELECT count(*) FROM users WHERE social_id = 'mobileauth-ratelimit'"))
+
+        rate_limit_dependency.is_limited = original_is_limited
+        r = await callback("google", code="provider-code", state=state)
+        code = query_of(r.headers.get("location", "")).get("code")
+        if code:
+            created_keys.add(f"{OAUTH_MOBILE_CODE_PREFIX}{code}")
+        check("콜백 레이트 리밋이 풀린 뒤: 같은 state로 로그인 이어짐 -> redirect_uri?code=...", bool(code), r.headers.get("location"))
+        check("콜백 레이트 리밋이 풀린 뒤: state는 한 번 쓰고 삭제", not await redis_client.exists(f"{OAUTH_STATE_PREFIX}{state}"))
+        user_id = await scalar("SELECT id FROM users WHERE social_id = 'mobileauth-ratelimit'")
+        if user_id:
+            created_user_ids.add(user_id)
+
+        force_limit("auth_callback")
+        for label, params in (("state 없음", {"code": "x"}), ("모르는 state", {"code": "x", "state": "no-such-state"})):
+            r = await callback("naver", **params)
+            check(f"콜백 레이트 리밋({label}) -> 웹 /login?error=rate_limited",
+                  is_redirect(r, web_login_error("rate_limited")), (r.status_code, r.headers.get("location")))
+        _, _, web_state = await start("google")
+        r = await callback("google", code="x", state=web_state)
+        check("콜백 레이트 리밋(웹 state) -> 웹 /login?error=rate_limited",
+              is_redirect(r, web_login_error("rate_limited")), (r.status_code, r.headers.get("location")))
+
+        # 앱·웹 코드가 직접 부르는 API는 그대로 JSON 429
+        force_limit("auth_mobile_token", "auth_refresh")
+        for path, body in (("/auth/mobile/token", {"code": "x", "codeVerifier": PKCE_VERIFIER}),
+                           ("/auth/refresh", {"refreshToken": "x"})):
+            r = await c.post(path, json=body)
+            check(f"{path} 레이트 리밋 -> JSON 429 + Retry-After",
+                  r.status_code == 429 and r.json().get("detail") == RATE_LIMITED_DETAIL
+                  and int(r.headers.get("retry-after", "0")) >= 1, (r.status_code, r.text, r.headers.get("retry-after")))
+    finally:
+        rate_limit_dependency.is_limited = original_is_limited
+        c.cookies.clear()
 
 
 async def main() -> int:
