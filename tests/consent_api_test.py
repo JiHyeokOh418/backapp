@@ -214,7 +214,12 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
 
     # ===== [의사] 의사 승인 신청 =====
     h1 = await scalar("select hospital_id from doctor_profiles where user_id = :i", i=a.id)
-    apply_body = {"hospitalId": h1, "licenseNumber": "TEST-CONSENT-1", "specialty": "정신건강의학과"}
+    # 서류 키는 신청자 본인의 업로드 키 형식이어야 한다 (licenseFileUrl 필수). S3에는 올리지 않는다.
+    def license_key(user) -> str:
+        return f"verifications/{user.id}/license/00000000-0000-0000-0000-000000000000.pdf"
+
+    apply_body = {"hospitalId": h1, "licenseNumber": "TEST-CONSENT-1", "specialty": "정신건강의학과",
+                  "licenseFileUrl": license_key(x)}
     s, body = await call("POST", "/doctor/verifications", x, {**apply_body, "licenseConsent": False})
     check("[의사] licenseConsent=false -> 400", s == 400 and "의사 면허 정보" in body.get("detail", ""), (s, body))
     s, _ = await call("POST", "/doctor/verifications", x, apply_body)
@@ -226,7 +231,8 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     after = await scalar("select count(*) from user_consents where user_id = :u and consent_type = 'doctor_license'", u=x.id)
     check("[의사] licenseConsent=true -> 201, doctor_license 행 생성",
           s == 201 and after == before + 1 and await latest(x.id, "doctor_license") is True, (s, before, after))
-    s, _ = await call("POST", "/doctor/verifications", first, {**apply_body, "licenseConsent": True})
+    s, _ = await call("POST", "/doctor/verifications", first,
+                      {**apply_body, "licenseFileUrl": license_key(first), "licenseConsent": True})
     check("[의사] 가입 필수 동의 없는 회원 신청 -> 403", s == 403, s)
 
     # ===== [탈퇴] 모든 동의 철회 행 =====
