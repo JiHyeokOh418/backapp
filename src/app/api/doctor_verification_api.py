@@ -1,8 +1,8 @@
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, status
 from app.service.doctor_verification_service import (
     get_doctor_verification_service, DoctorVerificationService
 )
-from app.enums.doctor_verification_enum import DoctorVerificationStatus
+from app.enums.doctor_verification_enum import DoctorVerificationStatus, VerificationFileKind
 from app.enums.admin_enum import VerificationRequestType
 from app.schema.user_schema import UserClaimDTO
 from app.schema.doctor_verification_schema import (
@@ -13,6 +13,7 @@ from app.schema.doctor_verification_schema import (
     MyVerificationResponseDTO,
     VerificationDetailResponseDTO,
 )
+from app.schema.s3_schema import FileUploadResponseDTO
 from app.schema.common_schema import ApiResponseDTO
 from app.dependencie.auth_dependency import get_current_user
 from app.dependencie.consent_dependency import require_signup_consents
@@ -86,6 +87,37 @@ async def apply(
         success=True,
         message="의사 승인 신청 완료",
         data=created
+    )
+
+
+# 서류 업로드 (D-03) -> 받은 fileKey를 승인 신청의 licenseFileUrl·employmentFileUrl로 보낸다.
+# - multipart/form-data: file(파일 1개), kind(license | employment)
+# - JPG·PNG·PDF, 10MB 이하. 승인 신청과 같게 가입 필수 동의를 마친 회원만 (신청 전이라 role은 patient)
+@router.post(
+    "/verifications/files",
+    summary="의사 승인 서류 업로드",
+    status_code=status.HTTP_201_CREATED,
+    response_model=ApiResponseDTO[FileUploadResponseDTO],
+    responses={
+        400: error_example("빈 파일", "빈 파일은 올릴 수 없습니다."),
+        403: error_example("가입 필수 동의 없음", "CONSENT_REQUIRED 필수 동의가 필요합니다."),
+        413: error_example("10MB 초과", "파일은 10MB 이하만 올릴 수 있습니다."),
+        415: error_example("JPG·PNG·PDF가 아님", "JPG, PNG, PDF 파일만 올릴 수 있습니다."),
+        502: error_example("S3 저장 실패", "파일을 저장하지 못했습니다.")
+    }
+)
+async def upload_file(
+    file: UploadFile = File(description="면허증·재직증명서 (JPG·PNG·PDF, 10MB 이하)"),
+    kind: VerificationFileKind = Form(description="license(면허증) | employment(재직증명서)"),
+    current_user: UserClaimDTO = Depends(require_signup_consents),
+    service: DoctorVerificationService = Depends(get_doctor_verification_service)
+):
+    uploaded = await service.upload_file(current_user.id, kind, file)
+
+    return ApiResponseDTO(
+        success=True,
+        message="서류 업로드 완료",
+        data=uploaded
     )
 
 

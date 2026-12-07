@@ -1,6 +1,7 @@
 import logging
+from uuid import uuid4
 from datetime import datetime, timedelta, timezone
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, UploadFile, status
 from sqlalchemy.exc import IntegrityError
 from app.repository.doctor_verification_repository import (
     DoctorVerificationRepository, get_doctor_verification_repository, VerificationRow
@@ -8,7 +9,10 @@ from app.repository.doctor_verification_repository import (
 from app.enums.admin_enum import VerificationRequestType, MemberActorType
 from app.enums.notification_enum import NotificationType
 from app.enums.user_enum import UserRole
-from app.enums.doctor_verification_enum import DoctorVerificationStatus
+from app.enums.doctor_verification_enum import DoctorVerificationStatus, VerificationFileKind
+from app.infrastructure import s3 as s3_infra
+from app.infrastructure.s3 import get_s3_client
+from app.schema.s3_schema import FileUploadResponseDTO
 from app.enums.consent_enum import ConsentType
 from app.service.consent_service import CONSENT_POLICIES
 from app.schema.user_schema import UserClaimDTO
@@ -25,13 +29,25 @@ KST = timezone(timedelta(hours=9)) # UTC+9
 
 logger = logging.getLogger(__name__)
 
+# 승인 신청 서류 업로드 (면허증·재직증명서)
+UPLOAD_MAX_BYTES = 10 * 1024 * 1024  # 10MB (프론트와 같은 기준)
+# 파일 앞부분(매직 바이트) -> (확장자, content-type). content-type 헤더만 믿지 않는다.
+FILE_SIGNATURES = (
+    (b"\xff\xd8\xff", "jpg", "image/jpeg"),
+    (b"\x89PNG\r\n\x1a\n", "png", "image/png"),
+    (b"%PDF", "pdf", "application/pdf"),
+)
+
 
 # 의사 승인 흐름 (결정: 관리자가 면허 확인 후 승인 -> role=doctor, 승인 후 재로그인)
 # 예외처리, 트랜잭션 관리
 class DoctorVerificationService:
 
-    def __init__(self, repo: DoctorVerificationRepository):
+    # - s3: app.state.s3 클라이언트, bucket: S3_BUCKET_NAME (없으면 업로드 502, 보기 주소 null)
+    def __init__(self, repo: DoctorVerificationRepository, s3=None, bucket: str | None = None):
         self.repo = repo
+        self.s3 = s3
+        self.bucket = bucket
 
 
     # ORM -> 응답 DTO (신청자·병원 이름을 채운다)
@@ -150,6 +166,57 @@ class DoctorVerificationService:
 
         created = await self.repo.find_verification_by_id(verification_id)
         return self._to_response(created)
+
+
+    # 2-1. 서류 업로드 -> S3 키 (승인 신청 때 licenseFileUrl·employmentFileUrl로 보낸다)
+    # - JPG·PNG·PDF만 (매직 바이트와 content-type이 모두 맞아야 함, 아니면 415), 10MB 이하(413), 빈 파일 400
+    # - 키: verifications/{user_id}/{kind}/{uuid4}.{확장자}. 원래 파일 이름은 키에 넣지 않는다 (한글·특수문자).
+    # - 버킷은 공개하지 않으므로 file_url은 null. 보기는 상세 조회의 서명 URL로 한다.
+    # TODO: 업로드만 하고 신청하지 않은 파일(고아 파일)은 지우지 않는다.
+    #       나중에 배치로 7일 넘게 doctor_verifications·owner_applications에서 참조되지 않는
+    #       verifications/ 객체를 지운다. (S3 수명 주기 규칙은 정상 파일까지 지우므로 쓰지 않는다)
+    async def upload_file(self, user_id: int, kind: VerificationFileKind, file: UploadFile) -> FileUploadResponseDTO:
+        # 끝까지 읽지 않고 한도+1바이트까지만 읽어 크기를 판단한다.
+        data = await file.read(UPLOAD_MAX_BYTES + 1)
+
+        if not data:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="빈 파일은 올릴 수 없습니다."
+            )
+
+        if len(data) > UPLOAD_MAX_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="파일은 10MB 이하만 올릴 수 있습니다."
+            )
+
+        matched = next(((ext, ctype) for sig, ext, ctype in FILE_SIGNATURES if data.startswith(sig)), None)
+        if matched is None or file.content_type != matched[1]:
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail="JPG, PNG, PDF 파일만 올릴 수 있습니다."
+            )
+        ext, content_type = matched
+
+        key = f"verifications/{user_id}/{kind.value}/{uuid4()}.{ext}"
+        save_failed = HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="파일을 저장하지 못했습니다."
+        )
+
+        if not self.bucket:
+            logger.error("S3_BUCKET_NAME이 없어 서류를 저장하지 못함 (key=%s)", key)
+            raise save_failed
+
+        try:
+            await self.s3.put_object(Bucket=self.bucket, Key=key, Body=data, ContentType=content_type)
+        except Exception as e:
+            # 파일 내용은 로그에 남기지 않는다 (키·오류만)
+            logger.error("서류 S3 저장 실패 (key=%s, error=%r)", key, e)
+            raise save_failed
+
+        return FileUploadResponseDTO(file_key=key, original_filename=file.filename)
 
 
     # 3. 내 신청 상태 (D-04)
@@ -300,6 +367,7 @@ class DoctorVerificationService:
 
 # 레포지토리 주입 팩토리 함수
 def get_doctor_verification_service(
-    repo: DoctorVerificationRepository = Depends(get_doctor_verification_repository)
+    repo: DoctorVerificationRepository = Depends(get_doctor_verification_repository),
+    s3=Depends(get_s3_client)
 ):
-    return DoctorVerificationService(repo)
+    return DoctorVerificationService(repo, s3, s3_infra.S3_BUCKET_NAME)
