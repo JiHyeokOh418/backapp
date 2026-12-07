@@ -805,6 +805,22 @@ class DoctorRepository:
         return result.scalar_one_or_none() is not None
 
 
+    # 33-1. 이 병원에서 진료를 마친 횟수와 첫 진료 시각 (환자 상세 헤더) -> (횟수, 첫 예약 시각 또는 None)
+    async def find_completed_visit_summary(self, patient_id: int, hospital_id: int) -> tuple[int, datetime | None]:
+        query = (
+            select(func.count(), func.min(Appointment.scheduled_at))
+            .where(
+                Appointment.patient_id == patient_id,
+                Appointment.hospital_id == hospital_id,
+                Appointment.status == AppointmentStatus.COMPLETED
+            )
+        )
+
+        result = await self.db.execute(query)
+        count, first_at = result.one()
+        return count, first_at
+
+
     # 34. 예약 추가 + 환자·의사 캘린더 일정 2건 (한 트랜잭션, 연결-07) -> 새 예약 id
     # - 진료 연결에서 부를 때(연결-06): request_id를 주면 같은 트랜잭션에서 요청을 booked로 바꾼다.
     #   요청이 그 사이 connected가 아니게 됐으면(취소·다른 의사가 먼저 확정) rollback 후 None

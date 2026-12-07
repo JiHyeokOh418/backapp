@@ -59,6 +59,20 @@ class DoctorPatientResponseDTO(BaseDTO):
     appointment: PatientAppointmentDTO | None = None  # 그날 예약 (없으면 null)
 
 
+# 3-1. 환자 1명 조회 (상세 헤더)
+# - chart_no·visit_count·first_visit_at은 내 병원(doctor_profiles.hospital_id) 기준. 의사 프로필이 없으면 null·0·null
+# - visit_count: 내 병원에서 진료 완료(completed)된 예약 수. 화면 "재진 N회차"의 N (0이면 초진, 임의 결정 D-26과 같은 기준)
+class DoctorPatientProfileResponseDTO(BaseDTO):
+    id: int
+    name: str | None = None
+    gender: UserGender | None = None
+    birth_date: date | None = None
+    chart_no: str | None = None                 # 내 병원 차트번호 (없으면 null)
+    risk_level: RiskEventLevel | None = None    # 확인 안 한 알림 중 가장 높은 등급 (없으면 null)
+    visit_count: int = 0
+    first_visit_at: KstDateTime | None = None   # 내 병원 첫 진료 완료 예약의 예약 시각 (없으면 null)
+
+
 # 4. 오늘 예약 일정
 class DoctorAppointmentResponseDTO(BaseDTO):
     appointment_id: int

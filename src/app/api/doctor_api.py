@@ -7,6 +7,7 @@ from app.schema.doctor_schema import (
     DashboardSummaryResponseDTO,
     RoomResponseDTO,
     DoctorPatientResponseDTO,
+    DoctorPatientProfileResponseDTO,
     DoctorAppointmentResponseDTO,
     RiskEventResponseDTO,
     CalendarResponseDTO,
@@ -117,6 +118,32 @@ async def get_patients(
         success=True,
         message="담당 환자 목록 조회 완료",
         data=patients
+    )
+
+
+# 3-1. 환자 1명 조회 (상세 헤더)
+# - 이름·성별·생년월일, 내 병원 차트번호·진료 완료 횟수(재진 N회차)·첫 진료일, 확인 안 한 알림 중 최고 위험도
+# - 담당이 아니면(없는 환자 id 포함) 403, 담당 관계는 남았는데 탈퇴한 환자면 404
+@router.get(
+    "/patients/{patient_id}",
+    summary="환자 1명 조회 (상세 헤더)",
+    response_model=ApiResponseDTO[DoctorPatientProfileResponseDTO],
+    responses={
+        403: NOT_IN_CHARGE,
+        404: error_example("환자 없음 (탈퇴)", "환자가 존재하지 않습니다.")
+    }
+)
+async def get_patient_profile(
+    patient_id: int,
+    current_doctor: UserClaimDTO = Depends(get_current_doctor),
+    doctor_service: DoctorService = Depends(get_doctor_service)
+):
+    profile = await doctor_service.get_patient_profile(current_doctor.id, patient_id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="환자 조회 완료",
+        data=profile
     )
 
 
