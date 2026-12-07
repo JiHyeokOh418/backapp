@@ -16,6 +16,7 @@ from app.schema.doctor_schema import (
     DashboardSummaryResponseDTO,
     RoomResponseDTO,
     DoctorPatientResponseDTO,
+    DoctorPatientProfileResponseDTO,
     PatientAppointmentDTO,
     DoctorAppointmentResponseDTO,
     DoctorPatientBriefDTO,
@@ -291,6 +292,41 @@ class DoctorService:
 
         rooms = await self.repo.find_active_rooms(profile.hospital_id)
         return [RoomResponseDTO.model_validate(room) for room in rooms]
+
+
+    # 3-1. 환자 1명 조회 (상세 헤더)
+    # - 담당이 아니면 403 (없는 환자 id도 403: 회원 존재 여부를 드러내지 않는다, 보안-02)
+    # - 담당 관계는 남았는데 탈퇴한 환자면 404
+    # - 차트번호·진료 이력은 내 병원 기준. 의사 프로필이 없으면 실패시키지 않고 null·0 (16. 사전 문진 결과와 같게)
+    # - 위험도: 환자 목록과 같은 규칙 (확인 안 한 알림 중 등급 높은 순 -> 최신순의 첫 번째)
+    async def get_patient_profile(self, doctor_id: int, patient_id: int) -> DoctorPatientProfileResponseDTO:
+        await self._ensure_in_charge(doctor_id, patient_id)
+
+        user = await self.repo.find_patient_info(patient_id)
+        if not user or user.deleted_at is not None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="환자가 존재하지 않습니다."
+            )
+
+        chart_no, visit_count, first_visit_at = None, 0, None
+        profile = await self.repo.find_doctor_profile(doctor_id)
+        if profile:
+            chart_no = await self.repo.find_chart_no(patient_id, profile.hospital_id)
+            visit_count, first_visit_at = await self.repo.find_completed_visit_summary(patient_id, profile.hospital_id)
+
+        risks = await self.repo.find_risk_events(doctor_id, RiskEventStatus.OPEN, [patient_id])
+
+        return DoctorPatientProfileResponseDTO(
+            id=user.id,
+            name=user.name,
+            gender=user.gender,
+            birth_date=user.birth_date,
+            chart_no=chart_no,
+            risk_level=risks[0].level if risks else None,
+            visit_count=visit_count,
+            first_visit_at=first_visit_at
+        )
 
 
     # 3. 환자 목록·검색 (의사-01)
