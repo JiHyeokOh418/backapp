@@ -28,7 +28,7 @@ from app.enums.chat_session_enum import ChatSessionStatus, ChatSessionSummarySta
 from app.enums.message_enum import MessageRole
 from app.enums.common_enum import ChecklistStatus
 from app.enums.session_checklist_enum import SessionChecklistSkipReason
-from app.enums.user_enum import UserRole
+from app.enums.user_enum import UserRole, UserSignupChannel
 from sqlalchemy import select, update, insert, func, exists, or_, and_
 
 KST = timezone(timedelta(hours=9)) # UTC+9
@@ -235,6 +235,7 @@ class LlmRepository:
             select(User.id)
             .where(
                 User.role == UserRole.PATIENT,
+                User.signup_channel == UserSignupChannel.APP,
                 User.deleted_at.is_(None),
                 ~has_session
             )

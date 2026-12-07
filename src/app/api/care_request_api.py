@@ -22,6 +22,7 @@ from app.enums.care_request_enum import CareRequestStatus
 from app.dependencie.auth_dependency import get_current_user, get_current_doctor
 from app.dependencie.rate_limit_dependency import rate_limit, RATE_LIMITED_RESPONSE
 from app.dependencie.consent_dependency import require_consents
+from app.dependencie.patient_dependency import require_app_patient
 from app.enums.consent_enum import ConsentType
 
 
@@ -84,7 +85,7 @@ CREATE_MESSAGES = {
         409: error_example("진행 중인 요청이 있음", "진행 중인 진료 요청이 있습니다."),
         429: RATE_LIMITED_RESPONSE,
     },
-    dependencies=[Depends(NEARBY_REQUEST_CONSENTS), Depends(CARE_REQUEST_CREATE_LIMIT)]
+    dependencies=[Depends(require_app_patient), Depends(NEARBY_REQUEST_CONSENTS), Depends(CARE_REQUEST_CREATE_LIMIT)]
 )
 async def create_care_request(
     dto: CareRequestCreateDTO,
@@ -104,6 +105,7 @@ async def create_care_request(
 @router.get(
     "/me",
     summary="내 진행 중 진료 요청 조회",
+    dependencies=[Depends(require_app_patient)],
     response_model=ApiResponseDTO[CareRequestResponseDTO | None],
     responses={403: NOT_PATIENT}
 )
@@ -125,6 +127,7 @@ async def get_my_care_request(
 @router.get(
     "/me/latest",
     summary="내 최근 진료 요청 결과 조회",
+    dependencies=[Depends(require_app_patient)],
     response_model=ApiResponseDTO[CareRequestLatestResponseDTO | None],
     responses={403: NOT_PATIENT}
 )
@@ -145,6 +148,7 @@ async def get_my_latest_care_request(
 @router.post(
     "/{request_id}/cancel",
     summary="진료 요청 취소",
+    dependencies=[Depends(require_app_patient)],
     response_model=ApiResponseDTO[CareRequestResponseDTO],
     responses={
         403: NOT_PATIENT,
@@ -178,7 +182,7 @@ async def cancel_care_request(
         409: error_example("진행 중인 요청이 있음 / 담당 의사 없음", "담당 의사가 없습니다."),
         429: RATE_LIMITED_RESPONSE,
     },
-    dependencies=[Depends(MEDICAL_STAFF_CONSENTS), Depends(CARE_REQUEST_CREATE_LIMIT)]
+    dependencies=[Depends(require_app_patient), Depends(MEDICAL_STAFF_CONSENTS), Depends(CARE_REQUEST_CREATE_LIMIT)]
 )
 async def create_direct_care_request(
     dto: CareRequestDirectCreateDTO,
@@ -201,6 +205,7 @@ async def create_direct_care_request(
 @router.get(
     "/appointments/pending-followup",
     summary="진료 후 선택 대기 예약 조회",
+    dependencies=[Depends(require_app_patient)],
     response_model=ApiResponseDTO[PatientAppointmentDetailDTO | None],
     responses={403: NOT_PATIENT}
 )
@@ -221,6 +226,7 @@ async def get_pending_followup_appointment(
 @router.get(
     "/appointments/{appointment_id}",
     summary="내 예약 상세 조회",
+    dependencies=[Depends(require_app_patient)],
     response_model=ApiResponseDTO[PatientAppointmentDetailDTO],
     responses={
         403: NOT_PATIENT,
@@ -252,7 +258,7 @@ async def get_my_appointment(
         404: error_example("예약이 없거나 내 예약이 아님", "예약이 존재하지 않습니다."),
         409: error_example("진료를 마치지 않은 예약 / 이미 선택한 예약", "이미 선택한 예약입니다."),
     },
-    dependencies=[Depends(MEDICAL_STAFF_CONSENTS)]
+    dependencies=[Depends(require_app_patient), Depends(MEDICAL_STAFF_CONSENTS)]
 )
 async def register_after_visit(
     appointment_id: int,

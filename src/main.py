@@ -19,6 +19,7 @@ from app.api import doctor_schedule_api
 from app.api import default_api, auth_api, user_api, memo_api, doctor_verification_api, doctor_api, mypage_api, mood_record_api, reflection_api, diary_api, calendar_api, care_task_api, point_api, llm_api, care_request_api, sleep_record_api, myroom_api, consent_api, admin_api, hospital_owner_api, kakao_map_api
 from app.api import notification_api
 from app.dependencie.consent_dependency import require_signup_consents
+from app.dependencie.patient_dependency import require_app_patient
 from app.service.schedule_reminder_service import run_schedule_reminder_loop
 from app.service.care_request_service import run_care_request_expire_loop
 from app.service.llm_service import run_daily_session_loop
@@ -126,6 +127,7 @@ def health_check():
 # 가입 필수 동의(약관·개인정보·건강정보 등)를 마치지 않은 회원은 회원 기능 API를 쓸 수 없다. (403 CONSENT_REQUIRED)
 # - 적용하지 않음: auth, users(내 정보 조회·수정·탈퇴는 동의 전에도 가능), consents, defaults,
 #   admin, doctor_verification_api.router(의사 승인 신청은 엔드포인트에서 따로 검사)
+APP_PATIENT_ONLY = [Depends(require_app_patient)]
 SIGNUP_CONSENTS = [Depends(require_signup_consents)]
 
 app.include_router(default_api.router, prefix="/defaults", tags=["defaults"])
@@ -134,23 +136,23 @@ app.include_router(user_api.router, prefix="/users", tags=["users"])
 app.include_router(consent_api.router, prefix="/consents", tags=["consents"])
 app.include_router(doctor_api.router, prefix="/doctor", tags=["doctor"], dependencies=SIGNUP_CONSENTS)
 app.include_router(doctor_schedule_api.router, prefix="/doctor", tags=["doctor-schedule"], dependencies=SIGNUP_CONSENTS)
-app.include_router(calendar_api.router, prefix="/calendar", tags=["calendar"], dependencies=SIGNUP_CONSENTS)
+app.include_router(calendar_api.router, prefix="/calendar", tags=["calendar"],dependencies=APP_PATIENT_ONLY)
 app.include_router(memo_api.router, prefix="/doctor", tags=["memo"], dependencies=SIGNUP_CONSENTS)
-app.include_router(mypage_api.router, prefix="/mypage", tags=["mypage"], dependencies=SIGNUP_CONSENTS)
-app.include_router(mood_record_api.router, prefix="/mood-records", tags=["mood-records"], dependencies=SIGNUP_CONSENTS)
-app.include_router(reflection_api.router, prefix="/reflections", tags=["reflections"], dependencies=SIGNUP_CONSENTS)
-app.include_router(diary_api.router, prefix="/diaries", tags=["diaries"], dependencies=SIGNUP_CONSENTS)
-app.include_router(sleep_record_api.router, prefix="/sleep-records", tags=["sleep-records"], dependencies=SIGNUP_CONSENTS)
-app.include_router(care_task_api.router, prefix="/care-tasks", tags=["care-tasks"], dependencies=SIGNUP_CONSENTS)
+app.include_router(mypage_api.router, prefix="/mypage", tags=["mypage"], dependencies=APP_PATIENT_ONLY)
+app.include_router(mood_record_api.router, prefix="/mood-records", tags=["mood-records"], dependencies=APP_PATIENT_ONLY)
+app.include_router(reflection_api.router, prefix="/reflections", tags=["reflections"], dependencies=APP_PATIENT_ONLY)
+app.include_router(diary_api.router, prefix="/diaries", tags=["diaries"], dependencies=APP_PATIENT_ONLY)
+app.include_router(sleep_record_api.router, prefix="/sleep-records", tags=["sleep-records"], dependencies=APP_PATIENT_ONLY)
+app.include_router(care_task_api.router, prefix="/care-tasks", tags=["care-tasks"], dependencies=APP_PATIENT_ONLY)
 app.include_router(doctor_verification_api.router, prefix="/doctor", tags=["doctor-verification"])
 app.include_router(doctor_verification_api.admin_router, prefix="/admin", tags=["admin"])
 app.include_router(admin_api.router, prefix="/admin", tags=["admin"])
 app.include_router(hospital_owner_api.router, prefix="/doctor", tags=["doctor-hospital-owner"], dependencies=SIGNUP_CONSENTS)
-app.include_router(llm_api.router, prefix="/chat", tags=["chat"], dependencies=SIGNUP_CONSENTS)
+app.include_router(llm_api.router, prefix="/chat", tags=["chat"], dependencies=APP_PATIENT_ONLY)
 app.include_router(llm_api.doctor_router, prefix="/doctor", tags=["doctor-chat"], dependencies=SIGNUP_CONSENTS)
-app.include_router(point_api.router, prefix="/points", tags=["points"], dependencies=SIGNUP_CONSENTS)
+app.include_router(point_api.router, prefix="/points", tags=["points"], dependencies=APP_PATIENT_ONLY)
 app.include_router(care_request_api.router, prefix="/care-requests", tags=["care-requests"], dependencies=SIGNUP_CONSENTS)
 app.include_router(care_request_api.doctor_router, prefix="/doctor", tags=["doctor-care-requests"], dependencies=SIGNUP_CONSENTS)
-app.include_router(kakao_map_api.router, prefix="/maps", tags=["maps"], dependencies=SIGNUP_CONSENTS)
-app.include_router(myroom_api.router, prefix="/myroom", tags=["myroom"], dependencies=SIGNUP_CONSENTS)
+app.include_router(kakao_map_api.router, prefix="/maps", tags=["maps"], dependencies=APP_PATIENT_ONLY)
+app.include_router(myroom_api.router, prefix="/myroom", tags=["myroom"], dependencies=APP_PATIENT_ONLY)
 app.include_router(notification_api.router, prefix="/notifications", tags=["notification"], dependencies=SIGNUP_CONSENTS)
