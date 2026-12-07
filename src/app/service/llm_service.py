@@ -153,6 +153,10 @@ PHQ_SLOT = ChatSessionType.EVENING
 # TODO: checklist_items에 아래 id로 항목이 들어간다는 가정. 시드 확정 후 id 확인 필요
 BASIC_CHECKLIST_ITEM_IDS = [1, 2, 3, 4, 5]                 # 기본 상담 (안부, 수면시간, 기분 등)
 PHQ_CHECKLIST_ITEM_IDS = [6, 7, 8, 9, 10, 11, 12, 13, 14]  # PHQ-9 (9문항)
+# 일일 세션에서 필수가 아닌(required=False) 항목. 나머지 템플릿 항목은 모두 필수다.
+# - 5번 "하고 싶은 말"(의료진에게 전할 말): 없을 수도 있는 항목이라 상담 종료 조건에서 뺀다.
+#   (필수였을 때 답이 unclear로 남으면 종료가 막혀 같은 질문을 반복했다. 세션 88 테스트)
+OPTIONAL_CHECKLIST_ITEM_IDS = frozenset({5})
 CHECKLIST_TEMPLATES: dict[ChatSessionType, list[int]] = {
     ChatSessionType.MORNING: BASIC_CHECKLIST_ITEM_IDS,
     ChatSessionType.LUNCH: BASIC_CHECKLIST_ITEM_IDS,
@@ -1818,7 +1822,7 @@ class LlmService:
 
 
     # 8-3. 일일 세션 내부: 환자들에게 세션 + 체크리스트 생성 (flush까지, commit은 8번에서)
-    # - item_ids: 템플릿 체크리스트 id. 배열 순서가 sort_order, 모두 필수
+    # - item_ids: 템플릿 체크리스트 id. 배열 순서가 sort_order, OPTIONAL_CHECKLIST_ITEM_IDS만 선택이고 나머지는 필수
     # - prev_session_id는 넣지 않는다. (null, create_scheduled_session과 같음) 이전 맥락은 상담 턴마다 요약 top-k로 조회한다.
     async def _create_sessions_for(
         self,
@@ -1840,7 +1844,12 @@ class LlmService:
         ]
         await self.repo.create_sessions(sessions) # flush로 id가 채워진다.
         await self.repo.bulk_create_session_checklist([
-            {"session_id": session.id, "item_id": item_id, "required": True, "sort_order": index}
+            {
+                "session_id": session.id,
+                "item_id": item_id,
+                "required": item_id not in OPTIONAL_CHECKLIST_ITEM_IDS,
+                "sort_order": index,
+            }
             for session in sessions
             for index, item_id in enumerate(item_ids, start=1)
         ])
