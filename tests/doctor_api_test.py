@@ -445,6 +445,89 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
         await db.execute(text("update session_checklist set status = 'skipped', skip_reason = 'user_declined' where session_id = :s and value is null and required"), {"s": intake_id})
         await db.commit()
 
+    # ===== 3-1. 환자 1명 조회 (상세 헤더) =====
+    def kst(value: str | None) -> datetime | None:
+        return datetime.fromisoformat(value) if value else None
+
+    # 위험도: 목록과 같은 규칙인지 (지금 p1의 open 알림 상태 그대로 비교)
+    _, plist = await get("/doctor/patients")
+    list_risk = next(x["riskLevel"] for x in plist if x["id"] == p1.id)
+    s, d = await get(f"/doctor/patients/{p1.id}")
+    first_visit = seed_module.at(today - timedelta(days=30), 10)
+    check("환자 조회: 200, 이름·성별·생년월일·내 병원 차트번호, 위험도 = 목록 위험도",
+          s == 200 and (d["id"], d["name"], d["gender"], d["birthDate"], d["chartNo"]) == (p1.id, "김민준", "male", "1998-05-14", "113912")
+          and d["riskLevel"] == list_risk, (s, d, list_risk))
+    check("환자 조회: 내 병원 completed 1건 -> visitCount 1, firstVisitAt = 그 예약 시각(KST)",
+          d["visitCount"] == 1 and kst(d["firstVisitAt"]) == first_visit and d["firstVisitAt"].endswith("+09:00"), d)
+
+    # 다른 병원 completed는 세지 않고, 내 병원의 더 이른 completed는 첫 진료일이 된다. 노쇼·취소도 세지 않는다.
+    earlier = seed_module.at(today - timedelta(days=90), 9)
+    extra = lambda at, hospital, doctor, status: Appointment(  # noqa: E731
+        patient_id=p1.id, doctor_id=doctor.id, hospital_id=hospital, contact_method="phone", scheduled_at=at,
+        end_at=at + timedelta(minutes=30), status=status, kind="treatment", booking_source="doctor", created_by=doctor.id,
+        completed_at=at + timedelta(minutes=30) if status == "completed" else None
+    )
+    async with AsyncSessionLocal() as db:
+        added = [
+            extra(seed_module.at(today - timedelta(days=120), 9), other_hospital_id, b, "completed"),  # 다른 병원
+            extra(seed_module.at(today - timedelta(days=100), 9), hospital_id, a, "cancelled"),
+        ]
+        db.add_all(added)
+        await db.commit()
+        added_ids = [x.appointment_id for x in added]
+    s, d = await get(f"/doctor/patients/{p1.id}")
+    check("환자 조회: 다른 병원 completed·내 병원 취소는 세지 않음",
+          s == 200 and d["visitCount"] == 1 and kst(d["firstVisitAt"]) == first_visit, d)
+    async with AsyncSessionLocal() as db:
+        earlier_appt = extra(earlier, hospital_id, a, "completed")
+        db.add(earlier_appt)
+        await db.commit()
+        added_ids.append(earlier_appt.appointment_id)
+    s, d = await get(f"/doctor/patients/{p1.id}")
+    check("환자 조회: 내 병원 completed 2건 -> visitCount 2, firstVisitAt = 더 이른 예약",
+          s == 200 and d["visitCount"] == 2 and kst(d["firstVisitAt"]) == earlier, d)
+
+    # 위험도: open high를 넣으면 high, 확인됨(reviewed)만 있으면 null
+    async with AsyncSessionLocal() as db:
+        high = RiskEvent(user_id=p1.id, level="high", source="rule", origin="chat", status="open",
+                         evidence="헤더 테스트", created_at=now)
+        reviewed = RiskEvent(user_id=p5.id, level="high", source="rule", origin="chat", status="reviewed",
+                             evidence="헤더 테스트", reviewed_by=a.id, reviewed_at=now, created_at=now)
+        db.add_all([high, reviewed])
+        await db.commit()
+        risk_ids = [high.id, reviewed.id]
+    s, d = await get(f"/doctor/patients/{p1.id}")
+    check("환자 조회: open high 알림이 있으면 riskLevel high", s == 200 and d["riskLevel"] == "high", d)
+    p5_open = await scalar("select count(*) from risk_events where user_id = :i and status = 'open'", i=p5.id)
+    s, d = await get(f"/doctor/patients/{p5.id}")
+    check("환자 조회: open 알림 없음(확인된 알림만) -> riskLevel null", p5_open == 0 and s == 200 and d["riskLevel"] is None, (p5_open, d))
+    p5_visits = await scalar("select count(*) from appointments where patient_id = :i and hospital_id = :h and status = 'completed'",
+                             i=p5.id, h=hospital_id)
+    check("환자 조회: visitCount = 내 병원 completed 수 (DB와 같음)", d["visitCount"] == p5_visits and p5_visits > 0, (d, p5_visits))
+
+    s, d = await get(f"/doctor/patients/{p2.id}")
+    check("환자 조회: completed 예약 없음 -> visitCount 0, firstVisitAt null, 차트 없으면 chartNo null",
+          s == 200 and d["visitCount"] == 0 and d["firstVisitAt"] is None and d["chartNo"] is None, d)
+
+    # 권한·없음
+    for name, pid, ck in (("담당 끝난 환자(P3)", p3.id, A), ("다른 의사 환자(P4)", p4.id, A),
+                          ("없는 환자 id", 999999999, A), ("환자 계정", p1.id, X)):
+        s, _ = await get(f"/doctor/patients/{pid}", cookies=ck)
+        check(f"환자 조회: {name} -> 403", s == 403, s)
+    async with AsyncSessionLocal() as db:
+        await db.execute(text("update users set deleted_at = now() where id = :i"), {"i": p5.id})
+        await db.commit()
+    try:
+        r = await c.get(f"/doctor/patients/{p5.id}", cookies=A)
+        check("환자 조회: 담당 관계는 남았는데 탈퇴한 환자 -> 404", r.status_code == 404
+              and r.json().get("detail") == "환자가 존재하지 않습니다.", (r.status_code, r.text))
+    finally:
+        async with AsyncSessionLocal() as db:
+            await db.execute(text("update users set deleted_at = null where id = :i"), {"i": p5.id})
+            await db.execute(text("delete from appointments where appointment_id = any(:ids)"), {"ids": added_ids})
+            await db.execute(text("delete from risk_events where id = any(:ids)"), {"ids": risk_ids})
+            await db.commit()
+
     # ===== F-08 메모 (회귀) =====
     s, d = await get(f"/doctor/patients/{p1.id}/memos")
     check("메모(회귀): 2건, 고정 1, 고정이 위", s == 200 and d["totalCount"] == 2 and d["pinnedCount"] == 1 and d["items"][0]["isPinned"], d)
