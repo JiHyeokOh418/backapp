@@ -25,8 +25,9 @@ from app.enums.common_enum import RequestedBy
 from app.enums.doctor_verification_enum import DoctorVerificationStatus
 from app.repository.care_request_repository import ACTIVE_STATUSES
 from app.repository.consent_repository import select_latest_consents
+from app.repository.active_condition import doctor_suspended, hospital_suspended
 from app.schema.user_schema import UserCreateDTO, UserClaimDTO
-from sqlalchemy import insert, select, update, delete, func, exists
+from sqlalchemy import insert, select, update, delete, func, exists, or_
 
 KST = timezone(timedelta(hours=9)) # UTC+9
 
@@ -73,6 +74,17 @@ class UserRepository:
     # - 관리자 API 권한(get_admin)은 doctor_verification_repository.find_admin_id로 따로 본다.
     async def is_admin(self, user_id: int) -> bool:
         result = await self.db.execute(select(exists().where(Admin.user_id == user_id)))
+        return bool(result.scalar())
+
+
+    # 의사 본인 또는 소속 병원(doctor_profiles.hospital_id)에 진행 중 정지가 있는지 (EXISTS 한 번)
+    # - 조건은 active_condition의 doctor_suspended·hospital_suspended를 그대로 쓴다.
+    async def is_doctor_suspended(self, user_id: int) -> bool:
+        query = select(or_(
+            doctor_suspended(user_id),
+            exists().where(DoctorProfile.user_id == user_id, hospital_suspended(DoctorProfile.hospital_id))
+        ))
+        result = await self.db.execute(query)
         return bool(result.scalar())
 
 

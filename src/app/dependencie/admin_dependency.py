@@ -27,7 +27,7 @@ async def get_admin(
 
 
 # 2. 병원 오너: get_current_doctor + hospital_owners에 그 회원이 있고 활동 중(프로필 있음, 본인·병원 정지 없음) -> 아니면 403
-# - get_current_doctor는 고치지 않고, 정지 확인은 이 의존성 안에서 한다.
+# - 정지된 의사는 get_current_doctor에서 먼저 403 DOCTOR_SUSPENDED가 난다. 아래 조회의 정지 조건은 그대로 둔다.
 async def get_hospital_owner(
     current_user: UserClaimDTO = Depends(get_current_doctor),
     repo: AdminRepository = Depends(get_admin_repository)

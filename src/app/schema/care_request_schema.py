@@ -7,7 +7,8 @@ from app.schema.doctor_schema import DoctorPatientBriefDTO
 from app.enums.care_request_enum import CareRequestMode, CareRequestType, CareRequestStatus
 from app.enums.request_contact_enum import RequestContactStatus
 from app.enums.user_enum import UserRole
-from app.enums.appointment_enum import AppointmentContactMethod, AppointmentKind
+from app.enums.appointment_enum import AppointmentContactMethod, AppointmentKind, AppointmentStatus
+from app.enums.appointment_followup_enum import AppointmentFollowupChoice
 
 KST = timezone(timedelta(hours=9)) # UTC+9
 
@@ -55,6 +56,23 @@ class CareRequestResponseDTO(BaseDTO):
     contact_count: int                          # 연락한 병원 수
     expires_at: KstDateTime | None              # 응답 기한 = 가장 늦게 보낸 연락의 sent_at + 제한 시간
     hospital: ConnectedHospitalDTO | None = None
+
+
+# 요청으로 확정된 예약 요약 (S7·S8)
+# - 모바일은 created_at(예약 확정 시각)으로 채팅 사이에 예약 확정 카드를 끼워 넣는다.
+class CareRequestAppointmentSummaryDTO(BaseDTO):
+    appointment_id: int
+    scheduled_at: KstDateTime
+    end_at: KstDateTime | None
+    contact_method: AppointmentContactMethod
+    status: AppointmentStatus
+    created_at: KstDateTime
+
+
+# 최근 진료 요청 결과 (GET /care-requests/me/latest, S7)
+# - 기존 응답 + appointment (예약이 여러 건이면 가장 최근에 만든 1건, 없으면 null)
+class CareRequestLatestResponseDTO(CareRequestResponseDTO):
+    appointment: CareRequestAppointmentSummaryDTO | None = None
 
 
 # ============================================================
@@ -105,6 +123,7 @@ class RequestMessageDTO(BaseDTO):
     message_id: int
     sender_id: int
     sender_role: UserRole       # patient / doctor
+    sender_name: str | None = None  # 보낸 회원 이름 (users.name)
     content: str
     created_at: KstDateTime
     read_at: KstDateTime | None
@@ -140,6 +159,36 @@ class CareRelationResponseDTO(BaseDTO):
     doctor_id: int
     doctor_name: str | None
     started_at: KstDateTime
+
+
+# 예약 상세 (환자용, S9·S10)
+# - GET /care-requests/appointments/{appointment_id}, GET /care-requests/appointments/pending-followup
+class AppointmentHospitalDTO(BaseDTO):
+    hospital_id: int
+    name: str
+    address: str
+    phone: str | None
+    latitude: float | None      # 길찾기용 (좌표 없는 병원은 null)
+    longitude: float | None
+
+
+class AppointmentDoctorDTO(BaseDTO):
+    doctor_id: int
+    name: str                   # 직함은 저장된 값이 없어 내려주지 않는다
+
+
+class PatientAppointmentDetailDTO(BaseDTO):
+    appointment_id: int
+    request_id: int | None
+    status: AppointmentStatus
+    kind: AppointmentKind
+    contact_method: AppointmentContactMethod
+    scheduled_at: KstDateTime
+    end_at: KstDateTime | None
+    completed_at: KstDateTime | None
+    hospital: AppointmentHospitalDTO
+    doctor: AppointmentDoctorDTO
+    followup_choice: AppointmentFollowupChoice | None = None   # 진료 후 선택 (아직 안 골랐으면 null)
 
 
 # 담당 의사에게 직접 요청 (POST /care-requests/direct)

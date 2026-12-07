@@ -7,6 +7,7 @@ from app.enums.user_enum import UserRole
 from app.schema.auth_schema import JwtTokenDTO
 from app.util.jwt_token_util import parse_token
 from app.service.auth_service import AuthService, get_auth_service
+from app.repository.user_repository import UserRepository, get_user_repository
 
 BEARER_PREFIX = "Bearer "
 
@@ -61,17 +62,26 @@ async def get_current_user(
         )
 
 
-# 2. 의사 전용 API: get_current_user + role == doctor 확인 -> 아니면 403
+# 2. 의사 전용 API: get_current_user + role == doctor 확인 + 정지 확인 -> 아니면 403
 # - role은 JWT에 담겨 있어 DB 조회 없이 확인한다.
 # - 관리자가 의사 승인(POST /admin/doctor-verifications/{id}/approve)하면 users.role=doctor가 된다.
 #   토큰 재발급(/auth/refresh)은 DB의 현재 role로 토큰을 만들므로, 승인 후 재발급하면 doctor로 바뀐다.
+# - 정지: 의사 본인 또는 소속 병원에 진행 중 정지가 있으면 403. 정지가 풀리면 바로 다시 쓸 수 있다. (매 요청 EXISTS 1번)
+#   프론트는 detail이 DOCTOR_SUSPENDED로 시작하면 정지 안내를 보여 준다.
 async def get_current_doctor(
-    current_user: UserClaimDTO = Depends(get_current_user)
+    current_user: UserClaimDTO = Depends(get_current_user),
+    user_repo: UserRepository = Depends(get_user_repository)
 ) -> UserClaimDTO:
     if current_user.role != UserRole.DOCTOR:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="get_current_doctor 의사만 사용할 수 있습니다."
+        )
+
+    if await user_repo.is_doctor_suspended(current_user.id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="DOCTOR_SUSPENDED 계정이 정지되었습니다."
         )
 
     return current_user

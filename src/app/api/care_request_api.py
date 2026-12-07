@@ -13,11 +13,14 @@ from app.schema.care_request_schema import (
     CareRelationRegisterDTO,
     CareRelationResponseDTO,
     CareRequestDirectCreateDTO,
+    CareRequestLatestResponseDTO,
+    PatientAppointmentDetailDTO,
 )
 from app.schema.doctor_schema import AppointmentDetailResponseDTO
 from app.schema.common_schema import ApiResponseDTO
 from app.enums.care_request_enum import CareRequestStatus
 from app.dependencie.auth_dependency import get_current_user, get_current_doctor
+from app.dependencie.rate_limit_dependency import rate_limit, RATE_LIMITED_RESPONSE
 from app.dependencie.consent_dependency import require_consents
 from app.enums.consent_enum import ConsentType
 
@@ -51,6 +54,12 @@ NEARBY_REQUEST_CONSENTS = require_consents(
 # - 담당 의사에게 빠른 진료 요청 / 진료 후 담당 의사 등록: 의료진 제공
 MEDICAL_STAFF_CONSENTS = require_consents(ConsentType.MEDICAL_STAFF_SHARING)
 
+# 레이트 리밋 (회원별)
+# - 진료 요청(근처 병원·담당 의사): 한 카운터를 나눠 쓴다. 요청마다 병원에 알림이 가므로 1시간 단위로 묶는다.
+# - 예약 채팅 메시지 보내기
+CARE_REQUEST_CREATE_LIMIT = rate_limit("care_request_create", 10, 3600)
+CARE_REQUEST_MESSAGE_LIMIT = rate_limit("care_request_message", 30, 60)
+
 # 요청 결과 상태별 안내 문구 (위기 상태여도 위험도 문구는 쓰지 않는다, 공통-05)
 CREATE_MESSAGES = {
     CareRequestStatus.CONTACTING: "주변 병원에 연락했어요.",
@@ -73,8 +82,9 @@ CREATE_MESSAGES = {
     responses={
         403: NOT_PATIENT,
         409: error_example("진행 중인 요청이 있음", "진행 중인 진료 요청이 있습니다."),
+        429: RATE_LIMITED_RESPONSE,
     },
-    dependencies=[Depends(NEARBY_REQUEST_CONSENTS)]
+    dependencies=[Depends(NEARBY_REQUEST_CONSENTS), Depends(CARE_REQUEST_CREATE_LIMIT)]
 )
 async def create_care_request(
     dto: CareRequestCreateDTO,
@@ -106,6 +116,27 @@ async def get_my_care_request(
     return ApiResponseDTO(
         success=True,
         message="진행 중인 진료 요청 조회 완료" if request else "진행 중인 진료 요청이 없습니다.",
+        data=request
+    )
+
+
+# 2-1. 내 가장 최근 요청 (상태 무관, S7 결과 화면), 없으면 data=null
+# - appointment: 이 요청으로 확정된 예약 중 가장 최근에 만든 1건
+@router.get(
+    "/me/latest",
+    summary="내 최근 진료 요청 결과 조회",
+    response_model=ApiResponseDTO[CareRequestLatestResponseDTO | None],
+    responses={403: NOT_PATIENT}
+)
+async def get_my_latest_care_request(
+    current_user: UserClaimDTO = Depends(get_current_user),
+    care_request_service: CareRequestService = Depends(get_care_request_service)
+):
+    request = await care_request_service.get_my_latest_request(current_user)
+
+    return ApiResponseDTO(
+        success=True,
+        message="최근 진료 요청 조회 완료" if request else "진료 요청이 없습니다.",
         data=request
     )
 
@@ -145,8 +176,9 @@ async def cancel_care_request(
     responses={
         403: NOT_PATIENT,
         409: error_example("진행 중인 요청이 있음 / 담당 의사 없음", "담당 의사가 없습니다."),
+        429: RATE_LIMITED_RESPONSE,
     },
-    dependencies=[Depends(MEDICAL_STAFF_CONSENTS)]
+    dependencies=[Depends(MEDICAL_STAFF_CONSENTS), Depends(CARE_REQUEST_CREATE_LIMIT)]
 )
 async def create_direct_care_request(
     dto: CareRequestDirectCreateDTO,
@@ -163,7 +195,54 @@ async def create_direct_care_request(
     )
 
 
+# 2-4. 진료 후 선택을 기다리는 예약 (S10): 완료됐고 선택 기록이 없는 내 예약 중 최신 1건, 없으면 data=null
+# - 완료 후 14일이 지난 예약은 뺀다. [가정]
+# - 라우트 순서: "/appointments/{appointment_id}"(int)보다 먼저 등록한다.
+@router.get(
+    "/appointments/pending-followup",
+    summary="진료 후 선택 대기 예약 조회",
+    response_model=ApiResponseDTO[PatientAppointmentDetailDTO | None],
+    responses={403: NOT_PATIENT}
+)
+async def get_pending_followup_appointment(
+    current_user: UserClaimDTO = Depends(get_current_user),
+    care_request_service: CareRequestService = Depends(get_care_request_service)
+):
+    appointment = await care_request_service.get_pending_followup(current_user)
+
+    return ApiResponseDTO(
+        success=True,
+        message="진료 후 선택 대기 예약 조회 완료" if appointment else "선택할 예약이 없습니다.",
+        data=appointment
+    )
+
+
+# 2-2. 내 예약 상세 (S9·S10): 병원(좌표 포함)·의사·진료 후 선택
+@router.get(
+    "/appointments/{appointment_id}",
+    summary="내 예약 상세 조회",
+    response_model=ApiResponseDTO[PatientAppointmentDetailDTO],
+    responses={
+        403: NOT_PATIENT,
+        404: error_example("예약이 없거나 내 예약이 아님", "예약이 존재하지 않습니다."),
+    }
+)
+async def get_my_appointment(
+    appointment_id: int,
+    current_user: UserClaimDTO = Depends(get_current_user),
+    care_request_service: CareRequestService = Depends(get_care_request_service)
+):
+    appointment = await care_request_service.get_my_appointment(current_user, appointment_id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="예약 상세 조회 완료",
+        data=appointment
+    )
+
+
 # 9. 진료 후 담당 등록 (연결-09): register = 이 의사를 담당으로 / once = 이번만 (data=null)
+# - 두 선택 모두 appointment_followups에 저장한다. 이미 선택한 예약이면 409.
 @router.post(
     "/appointments/{appointment_id}/register",
     summary="진료 후 담당 의사 등록 선택",
@@ -171,7 +250,7 @@ async def create_direct_care_request(
     responses={
         403: NOT_PATIENT,
         404: error_example("예약이 없거나 내 예약이 아님", "예약이 존재하지 않습니다."),
-        409: error_example("진료를 마치지 않은 예약", "진료를 마친 예약만 선택할 수 있습니다."),
+        409: error_example("진료를 마치지 않은 예약 / 이미 선택한 예약", "이미 선택한 예약입니다."),
     },
     dependencies=[Depends(MEDICAL_STAFF_CONSENTS)]
 )
@@ -228,7 +307,9 @@ async def get_request_messages(
         403: NOT_CHAT_MEMBER,
         404: REQUEST_NOT_EXISTS,
         409: error_example("연결 전·취소·만료 또는 예약 진료일이 지남", "메시지를 보낼 수 없는 상태의 요청입니다."),
-    }
+        429: RATE_LIMITED_RESPONSE,
+    },
+    dependencies=[Depends(CARE_REQUEST_MESSAGE_LIMIT)]
 )
 async def send_request_message(
     request_id: int,

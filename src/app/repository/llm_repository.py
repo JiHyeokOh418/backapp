@@ -18,21 +18,26 @@ from app.models.care_relation_model import CareRelation
 from app.models.emotion_analysis_model import EmotionAnalysis
 from app.models.risk_event_model import RiskEvent
 from app.models.guard_check_model import GuardCheck
+from app.models.risk_event_action_model import RiskEventAction
+from app.models.notification_model import Notification
 from app.models.user_model import User
-from app.enums.risk_event_enum import RiskEventOrigin
+from app.enums.risk_event_enum import RiskEventLevel, RiskEventOrigin
+from app.enums.risk_event_action_enum import RiskEventActionAction
 from app.enums.guard_check_enum import GuardCheckGate
-from app.enums.chat_session_enum import ChatSessionStatus, ChatSessionType
+from app.enums.chat_session_enum import ChatSessionStatus, ChatSessionSummaryStatus, ChatSessionType
 from app.enums.message_enum import MessageRole
 from app.enums.common_enum import ChecklistStatus
 from app.enums.session_checklist_enum import SessionChecklistSkipReason
 from app.enums.user_enum import UserRole
-from sqlalchemy import select, update, insert, func, exists
+from sqlalchemy import select, update, insert, func, exists, or_, and_
 
 KST = timezone(timedelta(hours=9)) # UTC+9
 
 # 일일 세션 스케줄러 중복 실행 방지용 advisory lock 번호
 # (일정 알림 20261125, 진료 요청 20261126·20261127과 겹치지 않게)
 DAILY_SESSION_LOCK_KEY = 20261129
+# 위험분석 저장: 같은 환자의 위험 저장·알림을 줄 세운다 (동시 high 알림 중복 방지)
+RISK_EVENT_LOCK_KEY = 20261206
 
 
 # AI 상담(세션, 메시지, 체크리스트, LLM 호출) DB 접근
@@ -239,27 +244,38 @@ class LlmRepository:
         return list(result.scalars().all())
 
 
-    # 5-4. 환자별로 주어진 체크리스트 항목이 붙은 상담 세션에 마지막으로 "접속한" 시각 -> {user_id: started_at}
+    # 5-4. 환자별로 척도 검사(PHQ-9) 세션에 마지막으로 "접속한" 시각 -> {user_id: started_at}
     # - PHQ-9 주기 판정용 (환자 개개인 기준)
     # - 접속 = started_at이 있음 (start_session에서 채운다). 정상 종료·중간 이탈·TIMEOUT·진행 중 모두 포함하고,
     #   접속 없이 마감된 MISSED, 시작 전 SCHEDULED, CANCELLED는 started_at이 없어서 빠진다.
-    # - 사전문진(INTAKE)은 세지 않는다. (상담 세션 COUNSELING만)
+    # - 대상: session_type=ASSESSMENT 세션
+    #   + (전환기) 기존 COUNSELING 세션 중 legacy_item_ids(PHQ-9 문항)가 붙은 세션
+    #   TODO: 기존 counseling 데이터를 assessment로 변환한 뒤 legacy 조건은 지운다.
+    # - 사전문진(INTAKE)은 세지 않는다.
     # - 접속한 적이 없는 환자는 결과에 없다.
-    async def find_last_attended_at_by_user(self, user_ids: list[int], item_ids: list[int]) -> dict[int, datetime]:
-        if not user_ids or not item_ids:
+    async def find_last_attended_at_by_user(
+        self, user_ids: list[int], legacy_item_ids: list[int] | None = None
+    ) -> dict[int, datetime]:
+        if not user_ids:
             return {}
 
-        has_item = exists().where(
-            SessionChecklist.session_id == ChatSession.id,
-            SessionChecklist.item_id.in_(item_ids)
-        )
+        type_condition = ChatSession.session_type == ChatSessionType.ASSESSMENT
+        if legacy_item_ids:
+            has_legacy_item = exists().where(
+                SessionChecklist.session_id == ChatSession.id,
+                SessionChecklist.item_id.in_(legacy_item_ids)
+            )
+            type_condition = or_(
+                type_condition,
+                and_(ChatSession.session_type == ChatSessionType.COUNSELING, has_legacy_item)
+            )
+
         query = (
             select(ChatSession.user_id, func.max(ChatSession.started_at))
             .where(
                 ChatSession.user_id.in_(user_ids),
-                ChatSession.session_type == ChatSessionType.COUNSELING,
                 ChatSession.started_at.is_not(None),
-                has_item
+                type_condition
             )
             .group_by(ChatSession.user_id)
         )
@@ -268,6 +284,8 @@ class LlmRepository:
 
 
     # 5-5. 환자별 가장 최근 세션 요약의 session_id -> {user_id: session_id}
+    # - (미사용) prev_session_id 연결을 끊으면서 쓰지 않는다. 이전 맥락은 find_recent_session_summaries(24번)
+    #   TODO: prev_session_id 컬럼을 지울 때 함께 지운다.
     # - find_latest_session_summary(20번)를 여러 환자에게 한 번에 하는 버전 (직전 세션 prev_session_id용)
     # - 요약이 없는 환자는 결과에 없다.
     async def find_latest_summary_session_ids(self, user_ids: list[int]) -> dict[int, int]:
@@ -299,10 +317,14 @@ class LlmRepository:
         return len(rows)
 
 
-    # 5-7. 방치된 진행 중 세션 (status=ACTIVE이고 expires_at <= deadline)
+    # 5-7. 마감이 지난 진행 중 세션 (status=ACTIVE이고 expires_at <= deadline)
     # - 이탈 통지가 오지 않아(앱 강제 종료, 네트워크 끊김) ACTIVE로 남은 세션을 정리할 때 쓴다.
-    # - 행을 잠근다. 지금 메시지를 처리 중이라 잠겨 있는 세션은 기다리지 않고 건너뛴다. (다음 실행에서 다시 본다)
-    async def find_stale_active_sessions(self, deadline: datetime) -> list[ChatSession]:
+    # - user_id를 주면 그 환자의 세션만 (start_session의 자동 종료), 안 주면 전체 (일일 배치)
+    # - 행을 잠근다. skip_locked=True(배치)면 지금 메시지를 처리 중이라 잠겨 있는 세션은 건너뛴다. (다음 실행에서 다시 본다)
+    #   skip_locked=False(세션 시작)면 그 턴이 끝날 때까지 기다린다.
+    async def find_stale_active_sessions(
+        self, deadline: datetime, user_id: int | None = None, skip_locked: bool = True
+    ) -> list[ChatSession]:
         query = (
             select(ChatSession)
             .where(
@@ -310,9 +332,12 @@ class LlmRepository:
                 ChatSession.expires_at.is_not(None),
                 ChatSession.expires_at <= deadline
             )
-            .with_for_update(skip_locked=True)
+            .with_for_update(skip_locked=skip_locked)
             .execution_options(populate_existing=True)
         )
+        if user_id is not None:
+            query = query.where(ChatSession.user_id == user_id)
+
         result = await self.db.execute(query)
         return list(result.scalars().all())
 
@@ -553,6 +578,8 @@ class LlmRepository:
 
     # 세션 요약
     # 20. 유저의 가장 최근 세션 요약
+    # - (미사용) prev_session_id 연결을 끊으면서 쓰지 않는다. 이전 맥락은 find_recent_session_summaries(24번)
+    #   TODO: prev_session_id 컬럼을 지울 때 함께 지운다.
     # - 세션 등록 때 직전 세션(prev_session_id)을 찾는 데 쓴다. 반환값의 session_id가 직전 세션 id이다.
     # - 요약이 아직 없는 세션(진행 중, 요약 대기·실패·건너뜀)은 대상에서 빠진다. 없으면 None
     async def find_latest_session_summary(self, user_id: int) -> SessionSummary | None:
@@ -633,12 +660,39 @@ class LlmRepository:
         return list(result.scalars().all())
 
 
-    # 24. 세션 1건의 사후요약 (상담 턴 프롬프트의 이전 세션 요약용)
-    # - prev_session_id로 직전 세션의 요약을 찾는다. 없으면 None
+    # 24. 세션 1건의 사후요약 -> 없으면 None
     async def find_session_summary(self, session_id: int) -> SessionSummary | None:
         query = select(SessionSummary).where(SessionSummary.session_id == session_id)
         result = await self.db.execute(query)
         return result.scalar_one_or_none()
+
+
+    # 24-1. 이전 세션 요약 top-k (상담 턴 프롬프트의 이전 맥락용) -> [(세션, 요약), ...] 최근 순
+    # - session_summaries에는 user_id가 없어서 chat_sessions와 join한다.
+    # - 조건: 같은 환자, 요약 완료(summary_status=READY), 이번 세션 제외
+    #   + 요약이 이번 세션 시작(started_at) 전에 만들어진 것만 -> 세션 안에서는 목록이 바뀌지 않는다. (프롬프트 캐시에도 유리)
+    #   놓친 세션(MISSED)·요약 대기/실패 세션은 요약이 없어서 자연스럽게 빠진다.
+    # - 정렬: 배치 시간(scheduled_at) 최근 순, limit
+    async def find_recent_session_summaries(
+        self, user_id: int, exclude_session_id: int, created_before: datetime, limit: int
+    ) -> list[tuple[ChatSession, SessionSummary]]:
+        if limit <= 0:
+            return []
+
+        query = (
+            select(ChatSession, SessionSummary)
+            .join(SessionSummary, SessionSummary.session_id == ChatSession.id)
+            .where(
+                ChatSession.user_id == user_id,
+                ChatSession.id != exclude_session_id,
+                ChatSession.summary_status == ChatSessionSummaryStatus.READY,
+                SessionSummary.created_at <= created_before,
+            )
+            .order_by(ChatSession.scheduled_at.desc().nulls_last(), ChatSession.id.desc())
+            .limit(limit)
+        )
+        result = await self.db.execute(query)
+        return [(session, summary) for session, summary in result.all()]
 
 
     # 위험분석 / 입력 검사
@@ -681,6 +735,114 @@ class LlmRepository:
         self.db.add(analysis)
         await self.db.flush()
         return analysis
+
+
+    # 위험분석 (F6)
+    # 28. 위험분석 문맥: 같은 세션에서 before_seq 앞의 메시지 limit개 (seq 내림차순)
+    # - 반환: (role 값, content, created_at). 6시간 끊기는 service(build_context)가 한다.
+    async def find_context_messages(
+        self, session_id: int, before_seq: int, limit: int = 3
+    ) -> list[tuple[str, str, datetime]]:
+        query = (
+            select(Message.role, Message.content, Message.created_at)
+            .where(Message.session_id == session_id, Message.seq < before_seq)
+            .order_by(Message.seq.desc())
+            .limit(limit)
+        )
+        result = await self.db.execute(query)
+        return [(MessageRole(role).value, content, created_at) for role, content, created_at in result.all()]
+
+
+    # 29. 이 사용자의 규칙 하한 직접 발동(근거가 session이 아닌 것) 최근 시각 (since 이후, 없으면 None)
+    async def find_last_floor_event_at(self, user_id: int, since: datetime) -> datetime | None:
+        floor_why = RiskEvent.matched_terms["floor"].astext
+        query = select(func.max(RiskEvent.created_at)).where(
+            RiskEvent.user_id == user_id,
+            RiskEvent.origin == RiskEventOrigin.CHAT,
+            RiskEvent.created_at >= since,
+            floor_why.is_not(None),
+            floor_why != "session",
+        )
+        return (await self.db.execute(query)).scalar()
+
+
+    # 30. 이 사용자의 high 최근 시각 (since 이후, 없으면 None)
+    async def find_last_high_event_at(self, user_id: int, since: datetime) -> datetime | None:
+        query = select(func.max(RiskEvent.created_at)).where(
+            RiskEvent.user_id == user_id,
+            RiskEvent.origin == RiskEventOrigin.CHAT,
+            RiskEvent.level == RiskEventLevel.HIGH,
+            RiskEvent.created_at >= since,
+        )
+        return (await self.db.execute(query)).scalar()
+
+
+    # 31. 같은 사용자·같은 등급 위험에 붙은 알림성 대응(notify_doctor, review)의 최근 시각 (60분 묶기용)
+    async def find_recent_notify_action(
+        self, user_id: int, level: RiskEventLevel, since: datetime
+    ) -> datetime | None:
+        query = (
+            select(func.max(RiskEventAction.created_at))
+            .join(RiskEvent, RiskEventAction.risk_event_id == RiskEvent.id)
+            .where(
+                RiskEvent.user_id == user_id,
+                RiskEvent.level == level,
+                RiskEventAction.action.in_([RiskEventActionAction.NOTIFY_DOCTOR, RiskEventActionAction.REVIEW]),
+                RiskEventAction.created_at >= since,
+            )
+        )
+        return (await self.db.execute(query)).scalar()
+
+
+    # 32. since 이후 같은 category 위험 기록 수 (is_repeated용, 이번 건은 아직 저장 전)
+    async def count_recent_category(self, user_id: int, category: str, since: datetime) -> int:
+        query = select(func.count(RiskEvent.id)).where(
+            RiskEvent.user_id == user_id,
+            RiskEvent.category == category,
+            RiskEvent.created_at >= since,
+        )
+        return (await self.db.execute(query)).scalar_one()
+
+
+    # 33. 환자의 담당 의사 id (종료되지 않은 관계, doctor_repository.care_patient_ids와 같은 조건)
+    async def find_care_doctor_ids(self, patient_id: int) -> list[int]:
+        query = select(CareRelation.doctor_id).where(
+            CareRelation.patient_id == patient_id,
+            CareRelation.ended_at.is_(None),
+        )
+        return list((await self.db.execute(query)).scalars().all())
+
+
+    # 33-1. 같은 환자의 위험 저장을 줄 세운다 (트랜잭션이 끝나면 자동으로 풀림)
+    # - "60분 묶기 확인 -> 알림 저장" 사이에 같은 환자의 다른 발화 저장이 끼어들지 못하게 한다.
+    # - care_request_repository.lock_patient와 같은 두 정수 키 버전(int4, int4). 스케줄러의 단일 키 잠금과 겹치지 않는다.
+    async def lock_user_risk(self, user_id: int) -> None:
+        await self.db.execute(select(func.pg_advisory_xact_lock(RISK_EVENT_LOCK_KEY, user_id % 2_147_483_647)))
+
+
+    # 34. 저장 (flush까지만, commit은 service)
+    async def create_guard_check(self, **fields: Any) -> GuardCheck:
+        return await self._add(GuardCheck(**fields))
+
+
+    async def create_risk_event(self, **fields: Any) -> RiskEvent:
+        return await self._add(RiskEvent(**fields))
+
+
+    async def create_risk_event_action(self, **fields: Any) -> RiskEventAction:
+        return await self._add(RiskEventAction(**fields))
+
+
+    async def create_notifications(self, rows: list[dict]) -> None:
+        if rows:
+            self.db.add_all([Notification(**row) for row in rows])
+            await self.db.flush()
+
+
+    async def _add(self, row):
+        self.db.add(row)
+        await self.db.flush()
+        return row
 
 
 

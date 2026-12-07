@@ -215,8 +215,7 @@ class SendMessageRequestDTO(BaseDTO):
 class DailySessionRunResultDTO(BaseDTO):
     lock_acquired: bool                 # 다른 워커가 실행 중이라 건너뛰었으면 False
     created_count: int = 0              # 이번에 만든 세션 수
-    phq_count: int = 0                  # 그중 PHQ-9 상담 (환자별 PHQ-9 주기가 된 환자)
-    basic_count: int = 0                # 그중 기본 상담
+    created_by_type: dict[str, int] = Field(default_factory=dict)  # 그중 종류별 수 {session_type 값: 수} (assessment = PHQ-9)
     timed_out_count: int = 0            # 방치된 ACTIVE 세션을 ENDED / TIMEOUT으로 정리한 수
     missed_count: int = 0               # 마감이 지난 예정 세션을 MISSED로 바꾼 수
     summary_session_ids: list[int] = Field(default_factory=list)

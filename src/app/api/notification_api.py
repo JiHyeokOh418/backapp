@@ -1,7 +1,7 @@
 from fastapi import APIRouter, Depends
 from app.service.notification_service import get_notification_service, NotificationService
 from app.schema.user_schema import UserClaimDTO
-from app.schema.notification_schema import NotificationResponseDTO, NotificationPageResponseDTO
+from app.schema.notification_schema import NotificationResponseDTO, NotificationPageResponseDTO, NotificationReadAllResponseDTO
 from app.schema.common_schema import ApiResponseDTO, PageRequestDTO
 from app.dependencie.auth_dependency import get_current_user
 
@@ -37,6 +37,26 @@ async def get_notifications(
         success=True,
         message="알림 목록 조회 완료",
         data=notifications
+    )
+
+
+# 3. 모두 읽음 (S5): 본인의 안 읽은 알림 전체, 위기 알림은 건드리지 않는다
+# - 경로가 한 단계("/read-all")라 "/{notification_id}/read"와 겹치지 않는다.
+@router.post(
+    "/read-all",
+    summary="알림 모두 읽음 처리",
+    response_model=ApiResponseDTO[NotificationReadAllResponseDTO]
+)
+async def read_all_notifications(
+    current_user: UserClaimDTO = Depends(get_current_user),
+    notification_service: NotificationService = Depends(get_notification_service)
+):
+    result = await notification_service.read_all(current_user.id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="알림 모두 읽음 처리 완료",
+        data=result
     )
 
 

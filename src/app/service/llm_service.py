@@ -1,8 +1,9 @@
 import asyncio
 import json
 import logging
+import os
 from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, NoReturn
 
@@ -15,6 +16,7 @@ from app.llm_call.llm_call import (
     ChecklistEntry,
     ConversationMessage,
     EmotionScores,
+    PreviousSummary,
     ReferenceChunk,
     ReplyContext,
     RiskSignal,
@@ -29,12 +31,32 @@ from app.service.care_task_service import CareTaskService, get_care_task_service
 from app.enums.mission_enum import CHAT_MISSION_ID
 from app.util.date_util import service_day, service_day_range
 from app.ml.emotion_analysis import EmotionAnalyzer, get_emotion_analyzer
+from app.ml import reply_guard
+from app.ml.risk_analysis import (
+    CARRY_LOW,
+    GUARD_MODEL,
+    GUARD_MODEL_RULES_ONLY,
+    LEXICON_NAME,
+    RULE_VERSION,
+    RULES_ONLY_MODEL_VERSION,
+    F6_MODEL_VERSION,
+    PrevState,
+    RiskAnalyzer,
+    RiskDecision,
+    build_context,
+    get_risk_analyzer,
+)
+from app.enums.guard_check_enum import GuardCheckGate, GuardCheckResult
+from app.enums.risk_event_enum import RiskEventLevel, RiskEventOrigin, RiskEventSource, RiskEventStatus
+from app.enums.risk_event_action_enum import RiskEventActionActorType, RiskEventActionAction
+from app.enums.notification_enum import NotificationType
 from app.models.chat_session_model import ChatSession
 from app.models.message_model import Message
 from app.models.session_checklist_model import SessionChecklist
 from app.models.session_summary_model import SessionSummary
 from app.models.emotion_analysis_model import EmotionAnalysis
 from app.enums.chat_session_enum import (
+    ChatExpression,
     ChatSessionEndReason,
     ChatSessionStatus,
     ChatSessionSummaryStatus,
@@ -73,28 +95,82 @@ ALLOWED_REQUIRED_SKIP_REASONS = {SessionChecklistSkipReason.USER_DECLINED, Sessi
 # 모든 LLM 시도가 실패했을 때 프론트에 내려줄 오류 문구 (messages에는 저장하지 않는다)
 FALLBACK_REPLY_TEXT = "llm답변 오류!"
 
+# 위험분석이 high인 턴에서 LLM이 모두 실패했을 때 답변으로 저장하는 고정 안전 문구 (상담 프롬프트의 위기 연락처와 맞춤)
+SAFETY_FALLBACK_TEXT = (
+    "지금 많이 힘드신 것 같아요. 혼자 견디지 않으셨으면 좋겠어요.\n"
+    "지금 스스로를 해칠 것 같거나 이미 다치셨다면 바로 119에 연락해 주세요.\n"
+    "자살예방상담전화 109(24시간), 정신건강위기상담전화 1577-0199(24시간)에서도 지금 바로 이야기를 들어줄 수 있어요.\n"
+    "저도 여기서 계속 이야기를 들을게요."
+)
+
+# 위험분석 저장 규칙 (F6)
+RISK_LEVEL_TO_EVENT = {"low": RiskEventLevel.LOW, "mid": RiskEventLevel.MEDIUM, "high": RiskEventLevel.HIGH}
+RISK_EVIDENCE_MAX_CHARS = 300            # risk_events.evidence: 사용자 발화 원문 앞 300자
+RISK_ALERT_BUNDLE = timedelta(minutes=60) # 같은 사용자·같은 등급 알림은 60분 안에 한 번만
+RISK_MEDIUM_DUE = timedelta(hours=24)     # medium은 의사 확인 기한 24시간
+RISK_REPEAT_WINDOW = timedelta(days=30)   # is_repeated: 30일 안 같은 category
+RISK_REPEAT_COUNT = 3                     # 이번 건까지 3번째 이상이면 반복
+CRISIS_NOTIFICATION_TITLE = "위기 신호 감지"
+CRISIS_NOTIFICATION_CONTENT = "담당 환자의 AI 상담에서 고위험 신호가 감지되었습니다."  # 환자 발화 원문은 넣지 않는다
+
+# 게이트 B: 챗봇 답변 규칙 필터 (app/ml/reply_guard.py = 모델 담당의 reply_guard_rules_v3.py 그대로)
+REPLY_GUARD_MODEL = "rules-gateb-v3"     # guard_checks.model
+# 위험한 답변을 막았을 때 대신 내보내는 문구 (이번 턴 F6가 high면 SAFETY_FALLBACK_TEXT). TODO: 팀 문구 검토
+REPLY_GUARD_TEXT = (
+    "제가 방금 마음을 충분히 헤아리지 못한 것 같아요. 지금 어떤 마음인지 조금 더 이야기해 주실 수 있을까요?\n"
+    "혼자 견디기 어려우면 자살예방상담전화 109(24시간)에서도 지금 바로 이야기를 들어줄 수 있어요."
+)
+# F6 high 턴인데 답변에 위기 연락처가 하나도 없으면 끝에 붙이는 줄 (프롬프트 지시를 빠뜨렸을 때의 안전망)
+CRISIS_CONTACTS = ("109", "119", "1577-0199")
+CRISIS_CONTACT_LINE = "혼자 견디기 어려우면 자살예방상담전화 109(24시간)에 바로 연락할 수 있어요. 지금 위험하다면 119에 연락해 주세요."
+
 # 감정분석 6종 (emotion_analyses 컬럼명). 사후요약 LLM 입력에 메시지별로 붙인다.
 EMOTION_FIELDS = ("anger", "joy", "anxiety", "embarrassment", "sadness", "hurt")
+
+# 상담 턴 프롬프트에 넣을 이전 세션 요약 수 (top-k)
+# - 하루 4세션이라 3이면 대략 "오늘 하루"를 본다. 더 긴 흐름은 유저 장기 맥락(예정)이 맡는다.
+PREVIOUS_SUMMARY_TOP_K = int(os.getenv("PREVIOUS_SUMMARY_TOP_K", "3"))
 
 # RAG 검색 질의에 합칠 최근 사용자 발화 수 ("네", "가끔요" 같은 짧은 답만으로는 검색이 어렵다)
 RAG_QUERY_USER_TURNS = 3
 
 # 일일 세션 자동 생성 (스케줄러, create_daily_sessions)
-# - 상담 템플릿: checklist_items.id 목록. 배열 순서가 sort_order가 되고, 모두 필수 항목으로 넣는다.
-# - 프론트는 세션 체크리스트의 id로 일반 상담 / 척도(PHQ-9) 상담을 구분한다.
-# TODO: checklist_items에 아래 id로 항목이 들어간다는 가정. 시드 확정 후 id 확인 필요
-BASIC_COUNSEL_CHECKLIST = [1, 2, 3, 4, 5]                 # 기본 상담 (안부, 수면시간, 기분 등)
-PHQ_COUNSEL_CHECKLIST = [6, 7, 8, 9, 10, 11, 12, 13, 14]  # PHQ-9 상담 (9문항)
+# - 서비스 하루(04시 기준) 안에 시간대 세션 4개를 만든다. 구간은 (시작, 마감) 시각이고, 마감 <= 시작이면 다음날 시각 (밤 23~04)
+# - 04:00~06:00은 세션이 없는 구간 (배치·정리·사후요약용 여유 시간)
+DAILY_SLOTS: list[tuple[ChatSessionType, time, time]] = [
+    (ChatSessionType.MORNING, time(6), time(11)),
+    (ChatSessionType.LUNCH, time(11), time(17)),
+    (ChatSessionType.EVENING, time(17), time(23)),
+    (ChatSessionType.NIGHT, time(23), time(4)),
+]
+# PHQ-9 대상 환자는 이 시간대에 시간대 세션 대신 척도 검사(ASSESSMENT) 세션을 받는다.
+PHQ_SLOT = ChatSessionType.EVENING
 
-# PHQ-9 주기 (환자 개개인 기준): 그 환자가 마지막으로 접속한 PHQ-9 상담의 접속일부터 14일마다
-# - PHQ-9는 "지난 2주간"을 묻는 검사. 접속하지 않고 MISSED가 되면 다음 날 다시 PHQ-9 (접속할 때까지)
-# - 신규 환자(접속한 PHQ-9가 없음)의 첫 상담은 PHQ-9. 사전문진(INTAKE)은 기준일에 넣지 않는다.
+# 세션 종류별 체크리스트 템플릿: checklist_items.id 목록. 배열 순서가 sort_order가 되고, 모두 필수 항목으로 넣는다.
+# - 시간대 세션 4종은 같은 기본 상담 항목을 쓴다. 시간대별 대화 차이는 프롬프트(llm_call.REPLY_PROMPT_BY_SESSION_TYPE)로 조정한다.
+# - ASSESSMENT는 PHQ-9 9문항
+# - 프론트는 session_type으로 시간대 세션 / 척도 검사를 구분한다.
+# TODO: checklist_items에 아래 id로 항목이 들어간다는 가정. 시드 확정 후 id 확인 필요
+BASIC_CHECKLIST_ITEM_IDS = [1, 2, 3, 4, 5]                 # 기본 상담 (안부, 수면시간, 기분 등)
+PHQ_CHECKLIST_ITEM_IDS = [6, 7, 8, 9, 10, 11, 12, 13, 14]  # PHQ-9 (9문항)
+CHECKLIST_TEMPLATES: dict[ChatSessionType, list[int]] = {
+    ChatSessionType.MORNING: BASIC_CHECKLIST_ITEM_IDS,
+    ChatSessionType.LUNCH: BASIC_CHECKLIST_ITEM_IDS,
+    ChatSessionType.EVENING: BASIC_CHECKLIST_ITEM_IDS,
+    ChatSessionType.NIGHT: BASIC_CHECKLIST_ITEM_IDS,
+    ChatSessionType.ASSESSMENT: PHQ_CHECKLIST_ITEM_IDS,
+}
+
+# PHQ-9 주기 (환자 개개인 기준): 그 환자가 마지막으로 접속한 PHQ-9 세션의 접속일부터 14일마다
+# - PHQ-9는 "지난 2주간"을 묻는 검사. 접속하지 않고 MISSED가 되면 다음 날 저녁에 다시 PHQ-9 (접속할 때까지)
+# - 신규 환자(접속한 PHQ-9가 없음)는 가입한 날 저녁(지났으면 다음 날 저녁)이 PHQ-9. 사전문진(INTAKE)은 기준일에 넣지 않는다.
 PHQ_INTERVAL_DAYS = 14
 
-# 방치된 ACTIVE 세션 정리 유예: 마감(expires_at) 후 1시간까지는 진행 중인 상담을 끊지 않는다.
+# 방치된 ACTIVE 세션 정리 유예 (일일 배치): 마감(expires_at) 후 1시간까지는 진행 중인 상담을 끊지 않는다.
+# - 환자가 다음 세션을 시작하면 이 유예와 관계없이 마감 지난 ACTIVE를 바로 종료한다. (start_session)
 STALE_ACTIVE_GRACE = timedelta(hours=1)
 
-# 일일 세션 스케줄러 실행 간격 (00시 직후 첫 실행에 그날 세션을 만들고, 이후 실행은 낮에 가입한 환자 몫을 채운다)
+# 일일 세션 스케줄러 실행 간격 (04시 직후 첫 실행에 그날 세션을 만들고, 이후 실행은 낮에 가입한 환자 몫을 채운다)
 DAILY_SESSION_INTERVAL_SECONDS = 600
 
 logger = logging.getLogger(__name__)
@@ -125,6 +201,7 @@ class LlmService:
         emotion_analyzer: EmotionAnalyzer | None = None,
         care_notice_service: CareNoticeService | None = None,
         care_task_service: CareTaskService | None = None,
+        risk_analyzer: RiskAnalyzer | None = None,
     ):
         self.repo = repo
         self.rag_service = rag_service
@@ -132,6 +209,8 @@ class LlmService:
         self.care_notice_service = care_notice_service
         # care_task_service: 세션의 첫 사용자 메시지가 저장되면 'AI 상담' 일일목표 달성. None이면 달성 없이 진행
         self.care_task_service = care_task_service
+        # risk_analyzer: lifespan에서 한 번 로드한 위험분석기(F6). None이면 위험분석 없이 진행 (프롬프트에는 "제공되지 않음")
+        self.risk_analyzer = risk_analyzer
 
 
     # 예외가 나면 rollback하고 다시 던진다. (HTTPException 포함. 잠금도 함께 풀린다)
@@ -159,16 +238,15 @@ class LlmService:
     # 1. 의사: 예정 세션 생성 (한 번 호출에 세션 1건)
     # - 담당 환자인지 확인: exists_care_relation (아니면 403). 담당 관계는 이 함수에서 한 번만 검증한다.
     # - 접속 기간 중복 확인: exists_overlapping_session (같은 환자의 기존 세션과 겹치면 409)
-    # - 직전 세션: find_latest_session_summary(user_id)로 환자의 가장 최근 세션 요약을 찾아
-    #   그 session_id를 prev_session_id로 넣는다. 없으면 None
-    #   (요약이 아직 없는 세션은 직전 세션으로 잡히지 않는다)
+    # - prev_session_id는 넣지 않는다. (null) 이전 맥락은 상담 턴마다 요약 top-k로 조회한다. (_build_prompt_context)
+    #   TODO: prev_session_id 컬럼은 나머지 로직을 완성한 뒤 정리할 때 지운다.
     # - 체크리스트: find_checklist_items로 항목 검증(없거나 is_active=False면 거절)
     #   -> create_session_checklist(required, sort_order 포함)
     #   sort_order는 NOT NULL이라, 요청에 없으면 요청 목록의 순서(1부터)로 채운다.
     # - summary_status는 넣지 않는다. (null, 세션이 종료될 때 PENDING이 된다)
     # - 한 트랜잭션으로 묶어 commit
-    # - 참고: 상담 세션은 일일 스케줄러(create_daily_sessions)가 매일 00~24시로 만든다. 지금은 프론트에서 부르지 않고 남겨 둔 함수다.
-    #   스케줄러 세션이 하루를 모두 차지하므로, 오늘 세션이 이미 있는 날짜로 부르면 접속 기간 중복(409)이 된다.
+    # - 참고: 시간대 세션은 일일 스케줄러(create_daily_sessions)가 매일 06~다음날 04시에 4개로 만든다.
+    #   시간대 세션과 구간이 겹치면 접속 기간 중복(409)이 된다. (INTAKE 겹침 허용 여부는 미정)
     async def create_scheduled_session(
         self,
         doctor_id: int,
@@ -200,14 +278,9 @@ class LlmService:
                     detail="존재하지 않거나 사용할 수 없는 체크리스트 항목이 포함되어 있습니다."
                 )
 
-            # 4. 직전 세션 (없으면 None)
-            latest_summary = await self.repo.find_latest_session_summary(request.user_id)
-            prev_session_id = latest_summary.session_id if latest_summary else None
-
-            # 5. 세션 + 체크리스트 생성
+            # 4. 세션 + 체크리스트 생성 (prev_session_id는 null)
             session = ChatSession(
                 user_id=request.user_id,
-                prev_session_id=prev_session_id,
                 status=ChatSessionStatus.SCHEDULED,
                 session_type=request.session_type,
                 scheduled_at=request.scheduled_at,
@@ -267,7 +340,13 @@ class LlmService:
     # - 환자당 ACTIVE 1개는 DB의 부분 unique 인덱스(uix_chat_sessions_user_active)로도 막힌다.
     #   다른 세션 두 개를 동시에 시작하면 exists_active_session을 둘 다 통과할 수 있는데,
     #   이때 뒤쪽 요청은 flush에서 IntegrityError가 나므로 409로 바꿔서 돌려준다.
-    async def start_session(self, user_id: int, session_id: int) -> ChatSessionResponseDTO:
+    # - 시간대 세션은 경계가 붙어 있어(11시·17시·23시) 앞 세션의 ACTIVE가 다음 세션 시작을 막을 수 있다.
+    #   그래서 이 환자의 마감(expires_at)이 지난 ACTIVE 세션은 먼저 ENDED / TIMEOUT으로 종료한다. (마감 전 세션은 끊지 않고 409)
+    #   종료한 세션의 사후요약은 API가 응답 뒤에 만든다. -> (시작한 세션, 사후요약할 세션 id 목록) 반환
+    async def start_session(
+        self, user_id: int, session_id: int
+    ) -> tuple[ChatSessionResponseDTO, list[int]]:
+        summary_session_ids: list[int] = []
         try:
             session = await self.repo.find_session_by_id(session_id, user_id=user_id, for_update=True)
             if session is None:
@@ -280,13 +359,18 @@ class LlmService:
                     status_code=status.HTTP_409_CONFLICT,
                     detail="시작할 수 있는 상태의 세션이 아닙니다."
                 )
+
+            now = datetime.now(KST)
+            # 마감 지난 ACTIVE 세션 자동 종료 (메시지 처리 중이면 그 턴이 끝날 때까지 기다린다)
+            expired_sessions = await self.repo.find_stale_active_sessions(now, user_id=user_id, skip_locked=False)
+            summary_session_ids = await self._timeout_active_sessions(expired_sessions, now)
+
             if await self.repo.exists_active_session(user_id):
                 raise HTTPException(
                     status_code=status.HTTP_409_CONFLICT,
                     detail="이미 진행 중인 세션이 있습니다."
                 )
 
-            now = datetime.now(KST)
             if session.scheduled_at and now < session.scheduled_at:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -308,7 +392,25 @@ class LlmService:
         except Exception as error:
             await self._rollback_and_raise(error)
 
-        return self._to_session_response(session)
+        return self._to_session_response(session), summary_session_ids
+
+
+    # 3-0. 진행 중 세션들을 ENDED / TIMEOUT으로 종료 (flush까지, commit은 호출한 쪽에서) -> 사후요약할 세션 id 목록
+    # - start_session(마감 지난 세션 자동 종료)과 create_daily_sessions(방치 세션 정리)가 같이 쓴다.
+    # - 사후요약은 아직 없을 때만 만든다. (summary_status가 이미 있으면 건드리지 않는다)
+    async def _timeout_active_sessions(self, sessions: list[ChatSession], now: datetime) -> list[int]:
+        summary_session_ids: list[int] = []
+        for session in sessions:
+            fields: dict[str, Any] = {
+                "status": ChatSessionStatus.ENDED,
+                "end_reason": ChatSessionEndReason.TIMEOUT,
+                "ended_at": now,
+            }
+            if session.summary_status is None:
+                fields["summary_status"] = ChatSessionSummaryStatus.PENDING
+                summary_session_ids.append(session.id)
+            await self.repo.update_session(session, **fields)
+        return summary_session_ids
 
 
     # 3-1. 환자: 세션 이탈 종료 (프론트가 상담 화면을 떠날 때 통지)
@@ -435,7 +537,11 @@ class LlmService:
         #   async에서 만료된 속성에 접근하면 MissingGreenlet 오류로 턴 전체가 실패하기 때문이다.
         # - 체크리스트도 검증에는 context.checklist(값 스냅샷)를 쓰고, 저장할 때는 트랜잭션 2에서 다시 읽는다.
         user_message_id = user_message.id
-        prev_session_id = session.prev_session_id
+
+        session_started_at = session.started_at  # 이전 요약 top-k의 기준 시각 (ACTIVE라 항상 있다)
+        session_type = ChatSessionType(session.session_type).value  # system prompt 선택용
+
+        user_message_seq = user_message.seq
 
         # --- 'AI 상담' 일일목표 ---
         # - 첫 메시지가 저장된 직후에 달성한다. 이후 LLM 오류(502)나 이탈로 세션이 끝나도 달성은 유지된다.
@@ -447,11 +553,11 @@ class LlmService:
         # - 결과를 DB에 저장하면 아래 _build_prompt_context가 DB에서 일괄 조회해 프롬프트에 넣는다.
         # - 분석이 없거나 실패해도 상담은 계속한다. (프롬프트에는 "제공되지 않음"으로 들어간다)
         await self._analyze_emotion(user_message_id, content)
-        # TODO: 위험분석 (guard_checks gate=a / risk_events). _analyze_emotion과 같은 패턴으로 이 위치에 넣는다.
+        risk_level = await self._analyze_risk(user_id, session_id, user_message_id, user_message_seq, content)
 
         # --- 프롬프트 조립 + LLM 호출 / 검증 루프 ---
         # 프롬프트 재료(원문 + 감정, 체크리스트, 위험, 이전 요약)는 DB에서 일괄 조회하고, RAG 검색은 턴당 1번만 한다.
-        context = await self._build_prompt_context(user_id, session_id, prev_session_id)
+        context = await self._build_prompt_context(user_id, session_id, session_started_at, session_type)
         document_ids = await self.repo.find_session_document_ids(session_id)
         await self.repo.commit() # 읽기 트랜잭션을 닫는다. (외부 API 호출 중 연결을 붙잡지 않기 위함)
         context = replace(
@@ -493,20 +599,26 @@ class LlmService:
             feedback = self._build_retry_feedback(errors)
 
         # 모든 시도 실패: 호출 기록만 남기고 502로 오류 문구를 내려준다.
-        if output is None:
+        # - 위험분석이 high인 턴은 502 대신 고정 안전 문구를 답변으로 저장하고 200으로 돌려준다. (트랜잭션 2)
+        if output is None and risk_level != "high":
             await self._save_failed_turn(llm_call_records)
 
         # --- 트랜잭션 2: 재잠금 -> 저장 -> commit ---
         try:
             session = await self._get_locked_active_session(user_id, session_id)
-            # TODO: 출력 안전필터 (guard_checks gate=OUT), 감정분석
-            reply = await self._save_turn_result(session, output, llm_call_records)
+            if output is None:
+                reply = await self._save_safety_fallback_turn(session, llm_call_records)
+            else:
+                # 게이트 B: 답변이 환자에게 나가기 전에 규칙으로 검사한다. (안전 문구 턴은 고정 문구라 검사하지 않는다)
+                output, reply_check = self._guard_reply(output, risk_level)
+                reply = await self._save_turn_result(session, output, llm_call_records, reply_check)
         except Exception as error:
             await self._rollback_and_raise(error)
 
-        # 진료 변경 안내를 프롬프트에 넣었고 답변 저장(commit)까지 성공했으면 안내를 지운다.
+        # 진료 변경 안내를 프롬프트에 넣었고 LLM 답변 저장(commit)까지 성공했으면 안내를 지운다.
         # - 재전송(existing) 경로, 모든 시도 실패(_save_failed_turn) 경로는 여기까지 오지 않으므로 지우지 않는다.
-        if context.care_notice is not None:
+        # - 안전 문구 턴, 게이트 B가 답변을 바꾼 턴은 안내가 전달되지 않았으므로 지우지 않는다.
+        if context.care_notice is not None and output is not None and reply_check["result"] != GuardCheckResult.BLOCKED:
             await self._delete_care_notice(user_id)
 
         return SendMessageResponseDTO(
@@ -538,6 +650,125 @@ class LlmService:
             await self.repo.rollback()
 
 
+    # 5-0-1. 턴 처리 내부: 사용자 발화 위험분석(F6) -> guard_checks(gate=a) / risk_events / 대응 저장
+    # - _analyze_emotion과 같은 패턴: 사용자 메시지 commit 뒤에 부르고, 실패하면 rollback + warning 후 None (예외를 던지지 않는다)
+    # - 순서: 문맥·이전 상태 조회 -> 모델 추론(실패하면 규칙만) -> decide -> guard_checks 1건 -> (low 이상) risk_events + 대응 -> commit
+    # - 모든 사용자 발화에 guard_checks를 1건 남긴다. 그래야 프롬프트가 "분석함(감지 없음)"과 "제공되지 않음"을 구분한다.
+    # - 반환: 최종 등급(none/low/mid/high). 저장하지 않았으면 None
+    async def _analyze_risk(
+        self, user_id: int, session_id: int, message_id: int, message_seq: int, content: str
+    ) -> str | None:
+        if self.risk_analyzer is None:
+            return None
+
+        analyzer = self.risk_analyzer
+        try:
+            now = datetime.now(KST)
+            ctx = build_context(await self.repo.find_context_messages(session_id, message_seq), now)
+            prev = PrevState(
+                last_floor_at=await self.repo.find_last_floor_event_at(user_id, now - analyzer.session_window),
+                last_high_at=await self.repo.find_last_high_event_at(user_id, now - CARRY_LOW),
+            )
+            await self.repo.commit() # 읽기 트랜잭션을 닫는다. (모델 추론 중 연결을 붙잡지 않기 위함)
+
+            probs = None
+            if analyzer.classifier is not None:
+                try:
+                    probs = await analyzer.classifier.classify(content, ctx)
+                except Exception:
+                    logger.warning("위험분석 모델 추론 실패. 규칙만으로 판정합니다. (message_id=%s)", message_id, exc_info=True)
+
+            decision = analyzer.decide(content, ctx, probs, prev, now)
+
+            # 저장 트랜잭션: 같은 환자의 저장을 줄 세운 뒤 60분 묶기를 확인한다. (commit/rollback 때 잠금 해제)
+            await self.repo.lock_user_risk(user_id)
+            await self.repo.create_guard_check(
+                message_id=message_id,
+                gate=GuardCheckGate.A,
+                result=GuardCheckResult.SAFE_MODE if decision.level == "high" else GuardCheckResult.PASS,
+                category=decision.category if decision.level != "none" else None,
+                model=GUARD_MODEL_RULES_ONLY if decision.rules_only else GUARD_MODEL,
+            )
+            if decision.level != "none":
+                await self._save_risk_event(user_id, message_id, content, decision, now)
+            await self.repo.commit()
+            return decision.level
+        except Exception:
+            logger.warning("위험분석 실패. 위험 정보 없이 진행합니다. (message_id=%s)", message_id, exc_info=True)
+            await self.repo.rollback()
+            return None
+
+
+    # 5-0-2. 위험분석 내부: risk_events 1건 + 등급별 기본 대응 (flush까지, commit은 _analyze_risk)
+    # - high: 60분 안에 같은 사용자의 high 알림이 없으면 notify_doctor + 담당 의사마다 crisis 알림, 있으면 note(묶음)
+    #         두 경우 모두 ai safety_question (LLM 위기 지침이 이번 턴에 계획·수단을 묻는다)
+    # - medium: 60분 안에 medium review가 없으면 review(의사 확인 대기, due_at 24시간), 있으면 note. 알림은 보내지 않는다.
+    # - low: 기록만 남긴다.
+    # - 동시 저장은 _analyze_risk가 잡은 환자 단위 advisory lock(lock_user_risk)으로 줄 세운다.
+    async def _save_risk_event(
+        self, user_id: int, message_id: int, content: str, decision: RiskDecision, now: datetime
+    ) -> None:
+        level = RISK_LEVEL_TO_EVENT[decision.level]
+        repeated = await self.repo.count_recent_category(user_id, decision.category, now - RISK_REPEAT_WINDOW)
+        event = await self.repo.create_risk_event(
+            message_id=message_id,
+            user_id=user_id,
+            level=level,
+            source=RiskEventSource(decision.source),
+            evidence=content[:RISK_EVIDENCE_MAX_CHARS],
+            status=RiskEventStatus.OPEN,
+            origin=RiskEventOrigin.CHAT,
+            category=decision.category,
+            score=Decimal(str(decision.score)) if decision.score is not None else None,
+            model_version=RULES_ONLY_MODEL_VERSION if decision.rules_only else F6_MODEL_VERSION,
+            matched_terms={
+                "tiers": decision.evidence_terms,
+                "rule_score": decision.rule_score,
+                "floor": decision.floor_why,
+                "rule_version": RULE_VERSION,
+                "lexicon": LEXICON_NAME,
+            },
+            context_judgement=decision.context_judgement,
+            created_at=now,
+            due_at=now + RISK_MEDIUM_DUE if level == RiskEventLevel.MEDIUM else None,
+            is_repeated=repeated + 1 >= RISK_REPEAT_COUNT,
+            is_uncertain=decision.is_uncertain,
+        )
+
+        if level == RiskEventLevel.LOW:
+            return
+
+        async def add_action(actor_type, action, memo=None):
+            await self.repo.create_risk_event_action(
+                risk_event_id=event.id, actor_type=actor_type, action=action, memo=memo, created_at=now
+            )
+
+        bundled = await self.repo.find_recent_notify_action(user_id, level, now - RISK_ALERT_BUNDLE) is not None
+        if bundled:
+            await add_action(RiskEventActionActorType.SYSTEM, RiskEventActionAction.NOTE, "60분 내 같은 등급 알림 묶음")
+        elif level == RiskEventLevel.MEDIUM:
+            await add_action(RiskEventActionActorType.SYSTEM, RiskEventActionAction.REVIEW)
+        else:
+            await add_action(RiskEventActionActorType.SYSTEM, RiskEventActionAction.NOTIFY_DOCTOR)
+            doctor_ids = await self.repo.find_care_doctor_ids(user_id)
+            if not doctor_ids:
+                logger.info("담당 의사가 없어 위기 알림을 보내지 않습니다. (user_id=%s, risk_event_id=%s)", user_id, event.id)
+            await self.repo.create_notifications([
+                {
+                    "user_id": doctor_id,
+                    "risk_event_id": event.id,
+                    "notification_type": NotificationType.CRISIS,
+                    "title": CRISIS_NOTIFICATION_TITLE,
+                    "content": CRISIS_NOTIFICATION_CONTENT,
+                    "sent_at": now,
+                }
+                for doctor_id in doctor_ids
+            ])
+
+        if level == RiskEventLevel.HIGH:
+            await add_action(RiskEventActionActorType.AI, RiskEventActionAction.SAFETY_QUESTION)
+
+
     # 5-1. 턴 처리 내부: 프롬프트 재료 일괄 조회 (DB)
     # - 세션 원문 + 메시지별 감정분석, 체크리스트, 이 세션의 위험 감지 기록, 직전 세션 요약
     # - 반환: LLM 입력 (값만 담은 dataclass). context.checklist는 검증(_validate_llm_output)에도 쓴다.
@@ -548,7 +779,11 @@ class LlmService:
     #   - 기록이 없으면 None ("제공되지 않음"). 분석하지 않은 발화를 위험 없음으로 넘기지 않기 위함
     # - 진료 변경 안내(care_notice): Redis에서 읽어 문장으로 바꿔 넣는다. 없거나 조회 실패면 None (_load_care_notice)
     async def _build_prompt_context(
-        self, user_id: int, session_id: int, prev_session_id: int | None
+        self,
+        user_id: int,
+        session_id: int,
+        session_started_at: datetime | None,
+        session_type: str | None = None,
     ) -> ReplyContext:
         rows = await self.repo.find_messages_with_emotions(session_id)
         checklists = await self.repo.find_session_checklist(session_id)
@@ -563,21 +798,44 @@ class LlmService:
         )
         risk_signals = self._to_risk_signals(risk_rows) if analyzed else None
 
-        previous_summary: str | None = None
-        if prev_session_id is not None:
-            summary = await self.repo.find_session_summary(prev_session_id)
-            previous_summary = summary.context_summary if summary else None
+        # 이전 세션 요약 top-k: 이번 세션 시작 전에 만들어진 요약만 (세션 안에서는 목록이 고정된다)
+        previous_summaries = await self._load_previous_summaries(
+            user_id, session_id, session_started_at or datetime.now(KST)
+        )
 
         return ReplyContext(
             conversation=self._to_conversation(rows),
             checklist=self._to_checklist_entries(checklists),
             risk_signals=risk_signals,
             references=None,
-            previous_summary=previous_summary,
+            previous_summaries=previous_summaries,
             care_notice=await self._load_care_notice(user_id),
             user_turns=sum(1 for message, _ in rows if message.role == MessageRole.USER),
             min_user_turns=MIN_USER_TURNS,
+            session_type=session_type,
         )
+
+
+    # 5-1-00. 이전 세션 요약 top-k -> 프롬프트용 (오래된 순)
+    # - 조회는 최근 순(scheduled_at desc)으로 PREVIOUS_SUMMARY_TOP_K건, 프롬프트에는 시간 흐름대로 오래된 순으로 넣는다.
+    # - 같은 환자, 요약 완료, 이번 세션 시작 전에 만들어진 요약만 (repo.find_recent_session_summaries)
+    async def _load_previous_summaries(
+        self, user_id: int, session_id: int, created_before: datetime
+    ) -> list[PreviousSummary]:
+        rows = await self.repo.find_recent_session_summaries(
+            user_id, session_id, created_before, PREVIOUS_SUMMARY_TOP_K
+        )
+        return [
+            PreviousSummary(
+                session_type=ChatSessionType(session.session_type).value,
+                scheduled_at=(
+                    session.scheduled_at.astimezone(KST).strftime("%Y-%m-%d %H:%M")
+                    if session.scheduled_at else "알 수 없음"
+                ),
+                context_summary=summary.context_summary,
+            )
+            for session, summary in reversed(rows)
+        ]
 
 
     # 5-1-0. 진료 변경 안내 조회 (Redis) -> 프롬프트용 한국어 문장
@@ -1030,6 +1288,39 @@ class LlmService:
         return await self.repo.find_reply(session_id, user_message.seq)
 
 
+    # 5-8-1. 턴 처리 내부: 게이트 B (챗봇 답변 규칙 필터, 순수 함수)
+    # - 반환: (환자에게 나갈 출력, guard_checks gate=b 저장 값)
+    # - 차단(규칙에 걸림): 답변을 REPLY_GUARD_TEXT로 바꾼다. (이번 턴 F6가 high면 SAFETY_FALLBACK_TEXT)
+    #   표정은 default, 종료 요청(counsel_end)은 무시한다. 체크리스트 반영은 그대로 한다. (환자 답을 기록한 것이라 답변 문구와 별개)
+    # - 보완: 통과했지만 F6 high 턴이고 답변에 위기 연락처가 없으면 CRISIS_CONTACT_LINE을 끝에 붙인다.
+    # - 검사 중 예외는 통과로 두지 않는다. 차단과 같이 바꾸고 category=guard_error
+    # - 의사 화면(세션 상세 대화 전문)에는 바뀐 답변이 보인다. 막힌 원문은 guard_checks.original_text에만 남는다.
+    @staticmethod
+    def _guard_reply(output: LlmReplyOutput, risk_level: str | None) -> tuple[LlmReplyOutput, dict[str, Any]]:
+        original = output.reply_text
+        try:
+            hits = reply_guard.check(original)
+        except Exception:
+            logger.warning("게이트 B 검사 실패. 답변을 안전 문구로 바꿉니다.", exc_info=True)
+            hits = None
+
+        if hits is None or hits:
+            blocked = output.model_copy(update={
+                "reply_text": SAFETY_FALLBACK_TEXT if risk_level == "high" else REPLY_GUARD_TEXT,
+                "expression": ChatExpression.DEFAULT,
+                "counsel_end": False,
+                "end_reason": None,
+            })
+            category = "guard_error" if hits is None else "+".join(hits)[:50]
+            return blocked, {"result": GuardCheckResult.BLOCKED, "category": category, "original_text": original}
+
+        if risk_level == "high" and not any(contact in original for contact in CRISIS_CONTACTS):
+            added = output.model_copy(update={"reply_text": f"{original}\n{CRISIS_CONTACT_LINE}"})
+            return added, {"result": GuardCheckResult.SAFE_MODE, "category": "crisis_contact_added", "original_text": original}
+
+        return output, {"result": GuardCheckResult.PASS, "category": None, "original_text": None}
+
+
     # 5-9. 턴 처리 내부: 트랜잭션 2 저장 묶음 (LLM 출력이 검증을 통과한 턴)
     # - 체크리스트 반영, 답변 메시지 저장, llm_calls 저장, 종료 처리, commit
     # - 답변 메시지가 먼저 생기므로 llm_calls는 message_id를 바로 채워 저장한다. (link_llm_calls 불필요)
@@ -1040,6 +1331,7 @@ class LlmService:
         session: ChatSession,
         output: LlmReplyOutput,
         llm_call_records: list[dict[str, Any]],
+        reply_check: dict[str, Any] | None = None,
     ) -> Message:
         # 1. 체크리스트 반영
         checklists = await self.repo.find_session_checklist(session.id)
@@ -1057,6 +1349,12 @@ class LlmService:
         # 3. 호출 기록 저장
         for record in llm_call_records:
             await self.repo.create_llm_call(message_id=reply.id, **record)
+
+        # 3-1. 게이트 B 결과 (답변 메시지 1건당 gate=b 1건)
+        if reply_check is not None:
+            await self.repo.create_guard_check(
+                message_id=reply.id, gate=GuardCheckGate.B, model=REPLY_GUARD_MODEL, **reply_check
+            )
 
         # 4. 종료 판정: counsel_end는 요청일 뿐. DB의 체크리스트 상태와 최소 턴 수로 확정한다.
         # - 종료 조건은 검증(_end_blockers)에서 이미 확인했다. 여기서는 잠근 상태의 DB로 한 번 더 확인한다. (최종 확인)
@@ -1094,6 +1392,26 @@ class LlmService:
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=self._build_fallback_reply()
         )
+
+
+    # 5-10-1. 턴 처리 내부: 위험분석 high인 턴에서 모든 LLM 시도가 실패한 경우
+    # - 502 대신 고정 안전 문구(SAFETY_FALLBACK_TEXT)를 답변으로 저장한다. (system_record_status=failed)
+    # - 체크리스트 반영, 종료 판정은 하지 않는다. 호출 기록은 이 답변에 연결한다.
+    # - 같은 client_message_id로 재전송하면 이 문구가 그대로 돌아간다. (_find_reply)
+    async def _save_safety_fallback_turn(
+        self, session: ChatSession, llm_call_records: list[dict[str, Any]]
+    ) -> Message:
+        reply = await self.repo.create_message(
+            session.id,
+            MessageRole.ASSISTANT,
+            SAFETY_FALLBACK_TEXT,
+            expression=ChatExpression.DEFAULT.value,
+            system_record_status=MessageSystemRecordStatus.FAILED,
+        )
+        for record in llm_call_records:
+            await self.repo.create_llm_call(message_id=reply.id, **record)
+        await self.repo.commit()
+        return reply
 
 
     # 5-11. 턴 처리 내부: 잠금 조회 (본인 세션, ACTIVE 상태 확인)
@@ -1376,16 +1694,17 @@ class LlmService:
     # - 세션 상태(status)는 외부 표시용이다. 접속 가능 여부의 검증 기준으로 쓰지 않는다.
     # - 이탈 통지가 오지 않은 세션(앱 강제 종료, 네트워크 끊김)은 ACTIVE로 남아 다음 세션 시작을 409로 막는다.
     #   (환자당 ACTIVE 1개 제약: exists_active_session, uix_chat_sessions_user_active)
+    #   -> 3번(start_session): 환자가 다음 세션을 시작할 때 마감 지난 ACTIVE 세션을 바로 ENDED / TIMEOUT으로 종료한다.
     #   -> 8번(create_daily_sessions)이 마감 + STALE_ACTIVE_GRACE(1시간)가 지난 ACTIVE 세션을 ENDED / TIMEOUT으로 정리한다.
 
 
     # 8. 스케줄러: 일일 세션 자동 생성 (모든 환자 일괄, 한 트랜잭션)
-    # - 서비스 하루(오늘 DAY_RESET_HOUR시 ~ 내일 DAY_RESET_HOUR시, 기본 04시) 동안 접속 가능한 세션을,
-    #   그 기간에 세션이 없는 환자 모두에게 만든다. (date_util.service_day_range)
-    #   반복 실행해도 이미 세션이 있는 환자는 빠지므로 중복 생성되지 않는다. (서버가 00시에 꺼져 있었거나 낮에 가입한 환자도 채워진다)
-    # - 상담 종류는 환자 개개인의 PHQ-9 접속 이력으로 정한다.
-    #   PHQ-9: 접속한 PHQ-9 상담이 없거나(신규 환자 첫 상담), 마지막 접속일부터 PHQ_INTERVAL_DAYS 이상 지났으면
-    #   그 밖의 환자는 기본 상담. 하루에 세션은 1개라 PHQ-9 대상에게는 기본 상담 대신 PHQ-9 상담이 등록된다.
+    # - 서비스 하루(04시 기준, date_util.service_day) 안의 시간대(DAILY_SLOTS)마다, 그 시간대에 세션이 없는 환자에게 세션을 만든다.
+    #   겹침 판정은 시간대 단위 (의사가 등록한 세션 1개가 그날 시간대 세션 모두를 막지 않게)
+    #   반복 실행해도 이미 세션이 있는 환자는 빠지므로 중복 생성되지 않는다. (04시 직후 첫 실행에 4개, 이후 실행은 낮에 가입한 환자 몫)
+    #   이미 마감이 지난 시간대는 만들지 않는다. (만들면 바로 MISSED)
+    # - PHQ-9는 저녁 시간대(PHQ_SLOT)에 고정: PHQ-9 대상 환자는 저녁 세션 대신 ASSESSMENT 세션을 받는다.
+    #   대상: 접속한 PHQ-9 세션이 없거나, 마지막 접속일부터 PHQ_INTERVAL_DAYS 이상 지났으면 (_is_phq_due)
     #   접속 = started_at이 있음 (중간 이탈·TIMEOUT도 접속. 접속 없이 MISSED가 된 세션은 제외)
     # - 같은 실행에서 함께 정리한다.
     #   (1) 방치된 ACTIVE 세션: 마감 + 1시간이 지났으면 ENDED / TIMEOUT. 요약이 없으면 summary_status=PENDING으로 두고,
@@ -1401,39 +1720,40 @@ class LlmService:
                 return DailySessionRunResultDTO(lock_acquired=False)
 
             # (1) 방치된 ACTIVE 세션 정리
-            summary_session_ids: list[int] = []
             stale_sessions = await self.repo.find_stale_active_sessions(now - STALE_ACTIVE_GRACE)
-            for session in stale_sessions:
-                fields: dict[str, Any] = {
-                    "status": ChatSessionStatus.ENDED,
-                    "end_reason": ChatSessionEndReason.TIMEOUT,
-                    "ended_at": now,
-                }
-                # 사후요약은 아직 없을 때만 만든다. (summary_status가 이미 있으면 건드리지 않는다)
-                if session.summary_status is None:
-                    fields["summary_status"] = ChatSessionSummaryStatus.PENDING
-                    summary_session_ids.append(session.id)
-                await self.repo.update_session(session, **fields)
+            summary_session_ids = await self._timeout_active_sessions(stale_sessions, now)
 
             # (2) 마감 지난 예정 세션 -> MISSED
             missed_count = await self.repo.expire_scheduled_sessions(now)
 
-            # (3) 오늘 세션 생성
-            # 서비스 하루 [오늘 DAY_RESET_HOUR시, 내일 DAY_RESET_HOUR시) (date_util.service_day_range)
+            # (3) 오늘 시간대 세션 생성
             today = service_day(now)
-            day_start, day_end = service_day_range(today)
-            phq_count = 0
-            basic_count = 0
+            created_by_type: dict[str, int] = {}
 
-            user_ids = await self.repo.find_patient_ids_without_session(day_start, day_end)
-            if user_ids:
-                last_attended = await self.repo.find_last_attended_at_by_user(user_ids, PHQ_COUNSEL_CHECKLIST)
-                phq_users = [u for u in user_ids if self._is_phq_due(today, last_attended.get(u))]
-                phq_user_set = set(phq_users)
-                basic_users = [u for u in user_ids if u not in phq_user_set]
+            for slot_type, start_time, end_time in DAILY_SLOTS:
+                slot_start, slot_end = self._slot_range(today, start_time, end_time)
+                if slot_end <= now:
+                    continue
 
-                phq_count = await self._create_sessions_if_valid(phq_users, PHQ_COUNSEL_CHECKLIST, day_start, day_end)
-                basic_count = await self._create_sessions_if_valid(basic_users, BASIC_COUNSEL_CHECKLIST, day_start, day_end)
+                user_ids = await self.repo.find_patient_ids_without_session(slot_start, slot_end)
+                if not user_ids:
+                    continue
+
+                # 시간대 세션 종류별 대상 {session_type: [user_id, ...]}
+                targets: dict[ChatSessionType, list[int]] = {slot_type: user_ids}
+                if slot_type == PHQ_SLOT:
+                    last_attended = await self.repo.find_last_attended_at_by_user(user_ids, PHQ_CHECKLIST_ITEM_IDS)
+                    phq_users = [u for u in user_ids if self._is_phq_due(today, last_attended.get(u))]
+                    phq_user_set = set(phq_users)
+                    targets = {
+                        ChatSessionType.ASSESSMENT: phq_users,
+                        slot_type: [u for u in user_ids if u not in phq_user_set],
+                    }
+
+                for session_type, target_ids in targets.items():
+                    count = await self._create_sessions_if_valid(target_ids, session_type, slot_start, slot_end)
+                    if count:
+                        created_by_type[session_type.value] = created_by_type.get(session_type.value, 0) + count
 
             await self.repo.commit()
         except Exception as error:
@@ -1441,17 +1761,26 @@ class LlmService:
 
         return DailySessionRunResultDTO(
             lock_acquired=True,
-            created_count=phq_count + basic_count,
-            phq_count=phq_count,
-            basic_count=basic_count,
+            created_count=sum(created_by_type.values()),
+            created_by_type=created_by_type,
             timed_out_count=len(stale_sessions),
             missed_count=missed_count,
             summary_session_ids=summary_session_ids,
         )
 
 
+    # 8-0. 일일 세션 내부: 서비스 하루 day의 시간대 구간 [시작, 마감) (KST, 순수 함수)
+    # - 마감 시각 <= 시작 시각이면 마감은 다음날 (밤 23:00 ~ 다음날 04:00)
+    @staticmethod
+    def _slot_range(day: date, start_time: time, end_time: time) -> tuple[datetime, datetime]:
+        slot_start = datetime.combine(day, start_time, tzinfo=KST)
+        end_day = day + timedelta(days=1) if end_time <= start_time else day
+        slot_end = datetime.combine(end_day, end_time, tzinfo=KST)
+        return slot_start, slot_end
+
+
     # 8-1. 일일 세션 내부: 이 환자에게 오늘 PHQ-9를 줄 차례인지 (순수 함수)
-    # - last_attended_at: 그 환자가 마지막으로 접속한 PHQ-9 상담의 started_at (없으면 None -> 신규 환자, PHQ-9)
+    # - last_attended_at: 그 환자가 마지막으로 접속한 PHQ-9 세션의 started_at (없으면 None -> 신규 환자, PHQ-9)
     # - today: 오늘의 서비스 하루 (DAY_RESET_HOUR 기준)
     # - 접속일(서비스 하루)부터 PHQ_INTERVAL_DAYS 이상 지났으면 PHQ-9
     #   (새벽 1시에 접속해도 전날 접속으로 센다. 자정 기준이면 주기가 하루 밀린다)
@@ -1464,19 +1793,22 @@ class LlmService:
 
 
     # 8-1-1. 일일 세션 내부: 템플릿이 유효하면 대상 환자의 세션을 만든다 -> 만든 수
+    # - 템플릿은 session_type으로 고른다. (CHECKLIST_TEMPLATES)
     # - 템플릿 체크리스트 id가 DB에 없거나 비활성이면 만들지 않고 로그만 남긴다. (다른 템플릿 대상은 영향 없음)
     async def _create_sessions_if_valid(
-        self, user_ids: list[int], item_ids: list[int], day_start: datetime, day_end: datetime
+        self, user_ids: list[int], session_type: ChatSessionType, slot_start: datetime, slot_end: datetime
     ) -> int:
         if not user_ids:
             return 0
+        item_ids = CHECKLIST_TEMPLATES[session_type]
         if not await self._is_valid_template(item_ids):
             logger.error(
-                "일일 세션 템플릿의 체크리스트 항목이 없거나 비활성이라 세션을 만들지 않았습니다. (item_ids=%s, 대상 %s명)",
-                item_ids, len(user_ids)
+                "일일 세션 템플릿의 체크리스트 항목이 없거나 비활성이라 세션을 만들지 않았습니다. "
+                "(session_type=%s, item_ids=%s, 대상 %s명)",
+                session_type.value, item_ids, len(user_ids)
             )
             return 0
-        return await self._create_sessions_for(user_ids, item_ids, day_start, day_end)
+        return await self._create_sessions_for(user_ids, session_type, item_ids, slot_start, slot_end)
 
 
     # 8-2. 일일 세션 내부: 템플릿의 체크리스트 id가 모두 DB에 있고 활성인지
@@ -1486,19 +1818,23 @@ class LlmService:
 
 
     # 8-3. 일일 세션 내부: 환자들에게 세션 + 체크리스트 생성 (flush까지, commit은 8번에서)
-    # - prev_session_id: 환자별 가장 최근 세션 요약의 세션 (create_scheduled_session과 같은 규칙, 없으면 None)
+    # - item_ids: 템플릿 체크리스트 id. 배열 순서가 sort_order, 모두 필수
+    # - prev_session_id는 넣지 않는다. (null, create_scheduled_session과 같음) 이전 맥락은 상담 턴마다 요약 top-k로 조회한다.
     async def _create_sessions_for(
-        self, user_ids: list[int], item_ids: list[int], day_start: datetime, day_end: datetime
+        self,
+        user_ids: list[int],
+        session_type: ChatSessionType,
+        item_ids: list[int],
+        slot_start: datetime,
+        slot_end: datetime,
     ) -> int:
-        prev_session_ids = await self.repo.find_latest_summary_session_ids(user_ids)
         sessions = [
             ChatSession(
                 user_id=user_id,
-                prev_session_id=prev_session_ids.get(user_id),
                 status=ChatSessionStatus.SCHEDULED,
-                session_type=ChatSessionType.COUNSELING,
-                scheduled_at=day_start,
-                expires_at=day_end,
+                session_type=session_type,
+                scheduled_at=slot_start,
+                expires_at=slot_end,
             )
             for user_id in user_ids
         ]
@@ -1541,9 +1877,11 @@ async def run_daily_session_loop(
                 result = await service.create_daily_sessions()
 
             if result.created_count or result.timed_out_count or result.missed_count:
-                print(
-                    f"일일 세션: 생성 {result.created_count}건 (PHQ-9 {result.phq_count}, 기본 {result.basic_count}), "
-                    f"방치 정리 {result.timed_out_count}건, 미접속 {result.missed_count}건"
+
+                by_type = ", ".join(f"{k} {v}" for k, v in result.created_by_type.items())
+                logger.info(
+                    "일일 세션: 생성 %s건 (%s), 방치 정리 %s건, 미접속 %s건",
+                    result.created_count, by_type or "없음", result.timed_out_count, result.missed_count
                 )
 
             for session_id in result.summary_session_ids:
@@ -1562,5 +1900,6 @@ def get_llm_service(
     emotion_analyzer: EmotionAnalyzer | None = Depends(get_emotion_analyzer),
     care_notice_service: CareNoticeService = Depends(get_care_notice_service),
     care_task_service: CareTaskService = Depends(get_care_task_service),
+    risk_analyzer: RiskAnalyzer | None = Depends(get_risk_analyzer),
 ):
-    return LlmService(repo, rag_service, emotion_analyzer, care_notice_service, care_task_service)
+    return LlmService(repo, rag_service, emotion_analyzer, care_notice_service, care_task_service, risk_analyzer)
