@@ -24,12 +24,12 @@ from app.models.user_model import User
 from app.enums.risk_event_enum import RiskEventLevel, RiskEventOrigin
 from app.enums.risk_event_action_enum import RiskEventActionAction
 from app.enums.guard_check_enum import GuardCheckGate
-from app.enums.chat_session_enum import ChatSessionStatus, ChatSessionType
+from app.enums.chat_session_enum import ChatSessionStatus, ChatSessionSummaryStatus, ChatSessionType
 from app.enums.message_enum import MessageRole
 from app.enums.common_enum import ChecklistStatus
 from app.enums.session_checklist_enum import SessionChecklistSkipReason
 from app.enums.user_enum import UserRole
-from sqlalchemy import select, update, insert, func, exists
+from sqlalchemy import select, update, insert, func, exists, or_, and_
 
 KST = timezone(timedelta(hours=9)) # UTC+9
 
@@ -244,27 +244,38 @@ class LlmRepository:
         return list(result.scalars().all())
 
 
-    # 5-4. 환자별로 주어진 체크리스트 항목이 붙은 상담 세션에 마지막으로 "접속한" 시각 -> {user_id: started_at}
+    # 5-4. 환자별로 척도 검사(PHQ-9) 세션에 마지막으로 "접속한" 시각 -> {user_id: started_at}
     # - PHQ-9 주기 판정용 (환자 개개인 기준)
     # - 접속 = started_at이 있음 (start_session에서 채운다). 정상 종료·중간 이탈·TIMEOUT·진행 중 모두 포함하고,
     #   접속 없이 마감된 MISSED, 시작 전 SCHEDULED, CANCELLED는 started_at이 없어서 빠진다.
-    # - 사전문진(INTAKE)은 세지 않는다. (상담 세션 COUNSELING만)
+    # - 대상: session_type=ASSESSMENT 세션
+    #   + (전환기) 기존 COUNSELING 세션 중 legacy_item_ids(PHQ-9 문항)가 붙은 세션
+    #   TODO: 기존 counseling 데이터를 assessment로 변환한 뒤 legacy 조건은 지운다.
+    # - 사전문진(INTAKE)은 세지 않는다.
     # - 접속한 적이 없는 환자는 결과에 없다.
-    async def find_last_attended_at_by_user(self, user_ids: list[int], item_ids: list[int]) -> dict[int, datetime]:
-        if not user_ids or not item_ids:
+    async def find_last_attended_at_by_user(
+        self, user_ids: list[int], legacy_item_ids: list[int] | None = None
+    ) -> dict[int, datetime]:
+        if not user_ids:
             return {}
 
-        has_item = exists().where(
-            SessionChecklist.session_id == ChatSession.id,
-            SessionChecklist.item_id.in_(item_ids)
-        )
+        type_condition = ChatSession.session_type == ChatSessionType.ASSESSMENT
+        if legacy_item_ids:
+            has_legacy_item = exists().where(
+                SessionChecklist.session_id == ChatSession.id,
+                SessionChecklist.item_id.in_(legacy_item_ids)
+            )
+            type_condition = or_(
+                type_condition,
+                and_(ChatSession.session_type == ChatSessionType.COUNSELING, has_legacy_item)
+            )
+
         query = (
             select(ChatSession.user_id, func.max(ChatSession.started_at))
             .where(
                 ChatSession.user_id.in_(user_ids),
-                ChatSession.session_type == ChatSessionType.COUNSELING,
                 ChatSession.started_at.is_not(None),
-                has_item
+                type_condition
             )
             .group_by(ChatSession.user_id)
         )
@@ -273,6 +284,8 @@ class LlmRepository:
 
 
     # 5-5. 환자별 가장 최근 세션 요약의 session_id -> {user_id: session_id}
+    # - (미사용) prev_session_id 연결을 끊으면서 쓰지 않는다. 이전 맥락은 find_recent_session_summaries(24번)
+    #   TODO: prev_session_id 컬럼을 지울 때 함께 지운다.
     # - find_latest_session_summary(20번)를 여러 환자에게 한 번에 하는 버전 (직전 세션 prev_session_id용)
     # - 요약이 없는 환자는 결과에 없다.
     async def find_latest_summary_session_ids(self, user_ids: list[int]) -> dict[int, int]:
@@ -304,10 +317,14 @@ class LlmRepository:
         return len(rows)
 
 
-    # 5-7. 방치된 진행 중 세션 (status=ACTIVE이고 expires_at <= deadline)
+    # 5-7. 마감이 지난 진행 중 세션 (status=ACTIVE이고 expires_at <= deadline)
     # - 이탈 통지가 오지 않아(앱 강제 종료, 네트워크 끊김) ACTIVE로 남은 세션을 정리할 때 쓴다.
-    # - 행을 잠근다. 지금 메시지를 처리 중이라 잠겨 있는 세션은 기다리지 않고 건너뛴다. (다음 실행에서 다시 본다)
-    async def find_stale_active_sessions(self, deadline: datetime) -> list[ChatSession]:
+    # - user_id를 주면 그 환자의 세션만 (start_session의 자동 종료), 안 주면 전체 (일일 배치)
+    # - 행을 잠근다. skip_locked=True(배치)면 지금 메시지를 처리 중이라 잠겨 있는 세션은 건너뛴다. (다음 실행에서 다시 본다)
+    #   skip_locked=False(세션 시작)면 그 턴이 끝날 때까지 기다린다.
+    async def find_stale_active_sessions(
+        self, deadline: datetime, user_id: int | None = None, skip_locked: bool = True
+    ) -> list[ChatSession]:
         query = (
             select(ChatSession)
             .where(
@@ -315,9 +332,12 @@ class LlmRepository:
                 ChatSession.expires_at.is_not(None),
                 ChatSession.expires_at <= deadline
             )
-            .with_for_update(skip_locked=True)
+            .with_for_update(skip_locked=skip_locked)
             .execution_options(populate_existing=True)
         )
+        if user_id is not None:
+            query = query.where(ChatSession.user_id == user_id)
+
         result = await self.db.execute(query)
         return list(result.scalars().all())
 
@@ -558,6 +578,8 @@ class LlmRepository:
 
     # 세션 요약
     # 20. 유저의 가장 최근 세션 요약
+    # - (미사용) prev_session_id 연결을 끊으면서 쓰지 않는다. 이전 맥락은 find_recent_session_summaries(24번)
+    #   TODO: prev_session_id 컬럼을 지울 때 함께 지운다.
     # - 세션 등록 때 직전 세션(prev_session_id)을 찾는 데 쓴다. 반환값의 session_id가 직전 세션 id이다.
     # - 요약이 아직 없는 세션(진행 중, 요약 대기·실패·건너뜀)은 대상에서 빠진다. 없으면 None
     async def find_latest_session_summary(self, user_id: int) -> SessionSummary | None:
@@ -638,12 +660,39 @@ class LlmRepository:
         return list(result.scalars().all())
 
 
-    # 24. 세션 1건의 사후요약 (상담 턴 프롬프트의 이전 세션 요약용)
-    # - prev_session_id로 직전 세션의 요약을 찾는다. 없으면 None
+    # 24. 세션 1건의 사후요약 -> 없으면 None
     async def find_session_summary(self, session_id: int) -> SessionSummary | None:
         query = select(SessionSummary).where(SessionSummary.session_id == session_id)
         result = await self.db.execute(query)
         return result.scalar_one_or_none()
+
+
+    # 24-1. 이전 세션 요약 top-k (상담 턴 프롬프트의 이전 맥락용) -> [(세션, 요약), ...] 최근 순
+    # - session_summaries에는 user_id가 없어서 chat_sessions와 join한다.
+    # - 조건: 같은 환자, 요약 완료(summary_status=READY), 이번 세션 제외
+    #   + 요약이 이번 세션 시작(started_at) 전에 만들어진 것만 -> 세션 안에서는 목록이 바뀌지 않는다. (프롬프트 캐시에도 유리)
+    #   놓친 세션(MISSED)·요약 대기/실패 세션은 요약이 없어서 자연스럽게 빠진다.
+    # - 정렬: 배치 시간(scheduled_at) 최근 순, limit
+    async def find_recent_session_summaries(
+        self, user_id: int, exclude_session_id: int, created_before: datetime, limit: int
+    ) -> list[tuple[ChatSession, SessionSummary]]:
+        if limit <= 0:
+            return []
+
+        query = (
+            select(ChatSession, SessionSummary)
+            .join(SessionSummary, SessionSummary.session_id == ChatSession.id)
+            .where(
+                ChatSession.user_id == user_id,
+                ChatSession.id != exclude_session_id,
+                ChatSession.summary_status == ChatSessionSummaryStatus.READY,
+                SessionSummary.created_at <= created_before,
+            )
+            .order_by(ChatSession.scheduled_at.desc().nulls_last(), ChatSession.id.desc())
+            .limit(limit)
+        )
+        result = await self.db.execute(query)
+        return [(session, summary) for session, summary in result.all()]
 
 
     # 위험분석 / 입력 검사
