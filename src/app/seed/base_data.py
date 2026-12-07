@@ -46,7 +46,7 @@ BASE_SEED_LOCK_KEY = 7_420_001
 # - 원본: resource/데이터베이스 정리.xlsx
 # - 다시 실행하면 같은 id 줄의 값을 시드 값으로 맞춘다 (밸런스 조정 반영). 같은 id에 다른 이름이 있으면 멈춘다.
 
-# 아이템 - 기본 아이템 2개(무제한) + 계절 간식 16개(계절마다 4개)
+# 아이템 - 기본 아이템 2개(무제한, 1~2) + 계절 간식 16개(계절마다 4개, 3~18) + 가구 11개(19~29)
 # - 계절 간식은 엑셀 순서대로 계정 레벨 1·5·10·15에 열리고, 경험치 배율은 1.4·1.6·1.8·2.0이다.
 # - 가격·회복량은 임시값 (기획 확정 후 조정)
 BASIC_EXP_GAIN = 1.0
@@ -59,6 +59,29 @@ SEASON_SNACKS = [
     (Season.SUMMER, ["수박화채", "빙수", "옥수수", "아이스크림"]),
     (Season.AUTUMN, ["군밤", "홍시", "사과", "호박죽"]),
     (Season.WINTER, ["붕어빵", "호떡", "군고구마", "찐빵"]),
+]
+
+# 가구 - 계절 간식 다음 id(19~)부터 이 순서로 붙는다. 새 가구는 목록 끝에만 추가한다.
+# - 바닥 판정 상자(footprint)는 프론트 명세(mobileapp .claude/rule/furniture-size.md 4-1, 2026-12-07) 값
+#   footprint_w = 바닥 가로 대비, footprint_h = 바닥 깊이 대비. 바닥에 닿는 면(다리·받침)만 감싼 크기다.
+# - 한 번만 사는 가구(unique), 항상 판매(season NULL), 간식용 속성(배율·회복량)은 NULL
+# - 가격은 임시값 (기획 확정 후 조정)
+FURNITURE_START_ID = 19
+FURNITURE_PRICE = 100
+FURNITURE_UNLOCK_LEVEL = 1
+# (이름, footprint_w, footprint_h)
+FURNITURES = [
+    ("장롱", 0.405, 0.045),     # 19 wardrobe
+    ("소파", 0.315, 0.03),      # 20 sofa
+    ("식탁", 0.24, 0.015),      # 21 table
+    ("의자", 0.075, 0.015),     # 22 chair
+    ("전등", 0.06, 0.015),      # 23 lamp
+    ("버섯", 0.045, 0.015),     # 24 mushroom
+    ("우물", 0.18, 0.045),      # 25 well
+    ("울타리", 0.57, 0.015),    # 26 fence
+    ("벤치", 0.21, 0.015),      # 27 bench
+    ("우체통", 0.015, 0.015),   # 28 mailbox
+    ("나무기둥", 0.075, 0.015), # 29 pillar
 ]
 ITEMS = [
     dict(item_id=1, name="기본 씻기기", category=ItemCategory.CARE, price=0, ownership_type=ItemOwnershipType.STACKABLE,
@@ -76,6 +99,12 @@ ITEMS = [
         ((season, name, tier) for season, names in SEASON_SNACKS for name, tier in zip(names, SNACK_TIERS, strict=True)),
         start=3
     )
+] + [
+    dict(item_id=item_id, name=name, category=ItemCategory.FURNITURE, price=FURNITURE_PRICE,
+         ownership_type=ItemOwnershipType.UNIQUE, description=None, season=None, exp_gain=None,
+         hunger_restore=None, dirtiness_restore=None, unlock_level=FURNITURE_UNLOCK_LEVEL,
+         is_unlimited=False, is_active=True, footprint_w=footprint_w, footprint_h=footprint_h)
+    for item_id, (name, footprint_w, footprint_h) in enumerate(FURNITURES, start=FURNITURE_START_ID)
 ]
 
 # 표정 - 전부 오늘의 기분(mood) 후보. 나오는 조건 문구는 없다.
