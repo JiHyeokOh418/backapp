@@ -976,7 +976,7 @@ class DoctorRepository:
         return result.rowcount > 0
 
 
-    # 38. 환자별 내 다음 예약 (now 이후, booked·waiting 중 가장 이른 1건)
+    # 38. 환자별 내 다음 예약 (now 이후 booked 예약 중 가장 이른 1건. 대기(waiting)는 제외)
     async def find_next_appointment(self, doctor_id: int, patient_id: int, now: datetime) -> Appointment | None:
         query = (
             select(Appointment)
@@ -984,7 +984,7 @@ class DoctorRepository:
                 Appointment.doctor_id == doctor_id,
                 Appointment.patient_id == patient_id,
                 Appointment.scheduled_at > now,
-                Appointment.status.in_([AppointmentStatus.BOOKED, AppointmentStatus.WAITING])
+                Appointment.status == AppointmentStatus.BOOKED
             )
             .order_by(Appointment.scheduled_at, Appointment.appointment_id)
             .limit(1)

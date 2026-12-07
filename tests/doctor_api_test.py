@@ -539,6 +539,28 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     s, d = await get(f"/doctor/patients/{p1.id}/appointments", month=today.strftime("%Y-%m"))
     check("환자별 예약: 김민준 노쇼 1회", s == 200 and d["noShowCount"] == 1, d and d["noShowCount"])
 
+    # 다음 예약은 booked만: 지금 이후 waiting(더 이름)과 booked(더 늦음)가 있으면 booked
+    def p5_appt(at, status):
+        return Appointment(
+            patient_id=p5.id, doctor_id=a.id, hospital_id=hospital_id, contact_method="phone", scheduled_at=at,
+            end_at=at + timedelta(minutes=30), status=status, kind="treatment", booking_source="doctor", created_by=a.id
+        )
+    async with AsyncSessionLocal() as db:
+        waiting_next = p5_appt(now + timedelta(hours=1), "waiting")
+        booked_next = p5_appt(now + timedelta(days=2), "booked")
+        db.add_all([waiting_next, booked_next])
+        await db.commit()
+        next_ids = [waiting_next.appointment_id, booked_next.appointment_id]
+    try:
+        s, d = await get(f"/doctor/patients/{p5.id}/appointments")
+        nxt = (d or {}).get("nextAppointment") or {}
+        check("환자별 예약: 다음 예약은 waiting이 더 일러도 booked 예약 (dDay 2)",
+              s == 200 and nxt.get("appointmentId") == booked_next.appointment_id and nxt.get("dDay") == 2, (s, nxt))
+    finally:
+        async with AsyncSessionLocal() as db:
+            await db.execute(text("delete from appointments where appointment_id = any(:ids)"), {"ids": next_ids})
+            await db.commit()
+
     room1 = await scalar("select r.id from rooms r join hospitals h using (hospital_id) where h.name = '[TEST] 마음병원' and r.name = '진료실 1'")
     other_room = await scalar("select r.id from rooms r join hospitals h using (hospital_id) where h.name = '[TEST] 다른병원'")
     day3 = (today + timedelta(days=3)).isoformat()
