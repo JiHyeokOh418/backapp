@@ -468,7 +468,7 @@ class PatientAppointmentsResponseDTO(BaseDTO):
     cancel_count: int        # 취소 횟수 (전체 기간)
     no_show_count: int       # 노쇼 횟수 (전체 기간)
     items: list[AppointmentDetailResponseDTO]  # 그 달 예약 (취소 포함, 시각순)
-    next_appointment: NextAppointmentDTO | None = None  # 지금 이후 가장 이른 booked·waiting 예약 (month와 무관)
+    next_appointment: NextAppointmentDTO | None = None  # 지금 이후 가장 이른 booked 예약 (대기 waiting 제외, month와 무관)
 
 
 # 예약 추가 요청 (시각은 +09:00 같은 시간대를 꼭 붙인다)
