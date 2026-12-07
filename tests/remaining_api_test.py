@@ -408,16 +408,23 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
 
     s, d = await call("GET", "/doctor/verifications/me", cookies=X)
     check("내 신청 상태: 신청 전 200", s == 200, (s, d))
-    body = {"hospitalId": h1_id, "licenseNumber": "TEST-12345", "specialty": "정신건강의학과", "licenseConsent": True}
+    # 서류 키는 신청자 본인의 업로드 키 형식이어야 한다 (licenseFileUrl 필수). S3에는 올리지 않는다.
+    def license_key(user) -> str:
+        return f"verifications/{user.id}/license/00000000-0000-0000-0000-000000000000.pdf"
+
+    body = {"hospitalId": h1_id, "licenseNumber": "TEST-12345", "specialty": "정신건강의학과", "licenseConsent": True,
+            "licenseFileUrl": license_key(x)}
+    body_p2 = {**body, "licenseFileUrl": license_key(p2)}  # P2로 보내는 신청
+    body_a = {**body, "licenseFileUrl": license_key(a)}    # 의사 A로 보내는 신청
     s, v1 = await call("POST", "/doctor/verifications", body, cookies=X)
     check("의사 신청: 201 pending, 병원 이름", s == 201 and v1["status"] == "pending" and v1["hospitalName"] == "[TEST] 마음병원", v1)
     s, _ = await call("POST", "/doctor/verifications", body, cookies=X)
     check("의사 신청: 대기 중 재신청 -> 409", s == 409, s)
-    s, _ = await call("POST", "/doctor/verifications", {**body, "hospitalId": 999999999}, cookies=P2)
+    s, _ = await call("POST", "/doctor/verifications", {**body_p2, "hospitalId": 999999999}, cookies=P2)
     check("의사 신청: 없는 병원 -> 404", s == 404, s)
-    s, _ = await call("POST", "/doctor/verifications", body, cookies=A)
+    s, _ = await call("POST", "/doctor/verifications", body_a, cookies=A)
     check("의사 신청: 이미 의사 -> 409", s == 409, s)
-    s, _ = await call("POST", "/doctor/verifications", {**body, "licenseNumber": ""}, cookies=P2)
+    s, _ = await call("POST", "/doctor/verifications", {**body_p2, "licenseNumber": ""}, cookies=P2)
     check("의사 신청: 빈 면허번호 -> 422", s == 422, s)
     s, d = await call("GET", "/doctor/verifications/me", cookies=X)
     check("내 신청 상태: pending", s == 200 and d and "pending" in str(d), d)
@@ -440,7 +447,7 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     s, _ = await call("GET", "/doctor/patients", cookies=X)
     check("승인 직후 기존 토큰(role=patient)은 의사 API 403 (재로그인 필요, 팀 결정)", s == 403, s)
 
-    s, v2 = await call("POST", "/doctor/verifications", {**body, "licenseNumber": "TEST-777"}, cookies=P2)
+    s, v2 = await call("POST", "/doctor/verifications", {**body_p2, "licenseNumber": "TEST-777"}, cookies=P2)
     check("의사 신청: P2 신청 201", s == 201, s)
     s, _ = await call("POST", f"/admin/doctor-verifications/{v2['id']}/reject", {"rejectReason": ""}, cookies=B)
     check("관리자: 빈 반려 사유 -> 422", s == 422, s)
@@ -450,7 +457,7 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     check("관리자: 반려된 신청 승인 -> 409", s == 409, s)
     s, d = await call("GET", "/admin/doctor-verifications", cookies=B, status="rejected")
     check("관리자: status=rejected 필터", s == 200 and v2["id"] in [v["id"] for v in d], d)
-    s, v3 = await call("POST", "/doctor/verifications", {**body, "licenseNumber": "TEST-778"}, cookies=P2)
+    s, v3 = await call("POST", "/doctor/verifications", {**body_p2, "licenseNumber": "TEST-778"}, cookies=P2)
     check("의사 신청: 반려 후 재신청 201", s == 201, s)
 
     # ================= 8. AI 상담 세션 =================

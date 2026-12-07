@@ -16,14 +16,15 @@ class HospitalResponseDTO(BaseDTO):
 
 
 # 의사 승인 신청 (D-03)
-# - license_file_url: 면허 사본 저장 위치가 미정(ERD)이라 업로드된 경로를 문자열로만 받는다.
+# - license_file_url(필수), employment_file_url: POST /doctor/verifications/files가 준 S3 키(fileKey).
+#   내 키(verifications/{user_id}/license|employment/...)가 아니면 400 "파일을 다시 올려 주세요."
 # - license_consent: 의사 면허 정보 수집·이용 동의 (true가 아니면 400). doctor_verifications 컬럼이 아니라
 #   user_consents에 DOCTOR_LICENSE 행으로 기록한다.
 class DoctorVerificationCreateDTO(BaseDTO):
     hospital_id: int
     license_number: str = Field(min_length=1, max_length=50)
     specialty: str | None = Field(default=None, max_length=50)
-    license_file_url: str | None = Field(default=None, max_length=500)
+    license_file_url: str = Field(min_length=1, max_length=500)
     license_consent: bool = False
     # 오너 신청 (기본 doctor: 기존 요청 본문 그대로 동작)
     # - owner면 employment_file_url(재직증명서)이 필수다 (없으면 400). doctor 신청이면 무시한다.
@@ -74,7 +75,7 @@ class VerificationHospitalDTO(BaseDTO):
 
 # 신청 상세 (관리자 C3, 오너 B2)
 # - history: 같은 회원의 다른 신청 (최근 신청부터)
-# - *_file_view_url: 서류 보기용 서명 URL (서류 업로드 단계 전에는 null)
+# - *_file_view_url: 서류 보기용 S3 서명 URL (10분). 업로드 API 전의 예전 데이터(파일 이름만)·버킷 미설정이면 null
 # - hospital: 관리자 상세에서만 채운다
 class VerificationDetailResponseDTO(BaseDTO):
     verification: DoctorVerificationResponseDTO
