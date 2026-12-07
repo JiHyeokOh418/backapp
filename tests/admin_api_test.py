@@ -40,11 +40,15 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
             d = None
         return r.status_code, d
 
-    def body(hospital_key: str, **extra) -> dict:
-        return {"hospitalId": h[hospital_key], "licenseNumber": "ADM-1", "specialty": "정신건강의학과",
-                "licenseFileUrl": "verifications/x/license.pdf", "licenseConsent": True, **extra}
+    # 서류 키는 신청자 본인의 업로드 키 형식이어야 한다 (verifications/{user_id}/{kind}/{uuid}.{ext}). S3에는 올리지 않는다.
+    def file_key(ap: int, kind: str) -> str:
+        return f"verifications/{u[f'ap{ap}'].id}/{kind}/00000000-0000-0000-0000-000000000000.pdf"
 
-    owner_body = lambda key: body(key, requestType="owner", employmentFileUrl="verifications/x/employment.pdf")  # noqa: E731
+    def body(hospital_key: str, ap: int, **extra) -> dict:
+        return {"hospitalId": h[hospital_key], "licenseNumber": "ADM-1", "specialty": "정신건강의학과",
+                "licenseFileUrl": file_key(ap, "license"), "licenseConsent": True, **extra}
+
+    owner_body = lambda key, ap: body(key, ap, requestType="owner", employmentFileUrl=file_key(ap, "employment"))  # noqa: E731
 
     # C13 의사 없는 병원: h3(빈병원)은 ②에서 오너 신청이 승인되기 전까지 소속 의사가 없다
     s, d = await call("GET", f"/admin/hospitals/{h['h3']}/doctors")
@@ -56,25 +60,25 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
     check("병원 검색: hasOwner (오너병원 true, 빈병원 false)",
           s == 200 and owners.get("[ADMINTEST] 오너병원") is True and owners.get("[ADMINTEST] 빈병원") is False, d)
 
-    s, d = await call("POST", "/doctor/verifications", owner_body("h3"), cookies=AP[1])
+    s, d = await call("POST", "/doctor/verifications", owner_body("h3", 1), cookies=AP[1])
     check("1. owner 신청: 오너 없는 병원 201, requestType=owner, employmentFileUrl",
-          s == 201 and d["requestType"] == "owner" and d["employmentFileUrl"] == "verifications/x/employment.pdf", (s, d))
+          s == 201 and d["requestType"] == "owner" and d["employmentFileUrl"] == file_key(1, "employment"), (s, d))
     data["v_owner1"] = d and d["id"]
     rows = await scalar("select count(*) from owner_applications where verification_id = :i", i=data["v_owner1"])
     check("DB: owner 신청이면 owner_applications 1행", rows == 1, rows)
 
-    s, d = await call("POST", "/doctor/verifications", owner_body("h1"), cookies=AP[2])
+    s, d = await call("POST", "/doctor/verifications", owner_body("h1", 2), cookies=AP[2])
     check("1. owner 신청: 오너 있는 병원 409", s == 409 and d is None, s)
-    s, _ = await call("POST", "/doctor/verifications", body("h3", requestType="owner"), cookies=AP[2])
+    s, _ = await call("POST", "/doctor/verifications", body("h3", 2, requestType="owner"), cookies=AP[2])
     check("1. owner 신청: 재직증명서 없음 400", s == 400, s)
     cnt = await scalar("select count(*) from doctor_verifications where user_id = :i", i=u["ap2"].id)
     check("DB: 실패한 owner 신청은 저장되지 않음", cnt == 0, cnt)
 
-    s, d = await call("POST", "/doctor/verifications", body("h1"), cookies=AP[3])
+    s, d = await call("POST", "/doctor/verifications", body("h1", 3), cookies=AP[3])
     check("2. 일반 신청(오너 필드 없음) 201, requestType=doctor, employmentFileUrl null",
           s == 201 and d["requestType"] == "doctor" and d["employmentFileUrl"] is None, (s, d))
     data["v_doc_h1"] = d and d["id"]
-    s, d = await call("POST", "/doctor/verifications", body("h3"), cookies=AP[4])
+    s, d = await call("POST", "/doctor/verifications", body("h3", 4), cookies=AP[4])
     check("2. 일반 신청: 오너 없는 병원도 201", s == 201, s)
     data["v_doc_h3"] = d and d["id"]
 
@@ -84,7 +88,7 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
     check("내 신청 상태: 오너 있는 병원 hospitalHasOwner=true", s == 200 and d["hospitalHasOwner"] is True, d)
 
     # ================= ③ 관리자 목록·상세·승인·반려 =================
-    s, d = await call("POST", "/doctor/verifications", owner_body("h3"), cookies=AP[5])
+    s, d = await call("POST", "/doctor/verifications", owner_body("h3", 5), cookies=AP[5])
     check("같은 병원(h3) 두 번째 owner 신청: 아직 오너가 없으니 201", s == 201, s)
     data["v_owner2"] = d and d["id"]
 
@@ -281,11 +285,11 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
     await call("POST", f"/admin/doctors/{u['doc_a2'].id}/resume")
 
     # ================= ⑤ 오너 API (/doctor/hospital/*) =================
-    s, d = await call("POST", "/doctor/verifications", body("h2"), cookies=AP[6])
+    s, d = await call("POST", "/doctor/verifications", body("h2", 6), cookies=AP[6])
     data["v_doc_h2"] = d and d["id"]
-    s, d = await call("POST", "/doctor/verifications", body("h1"), cookies=AP[2])
+    s, d = await call("POST", "/doctor/verifications", body("h1", 2), cookies=AP[2])
     data["v_doc_h1_b"] = d and d["id"]
-    s, d = await call("POST", "/doctor/verifications", body("h1"), cookies=AP[7])
+    s, d = await call("POST", "/doctor/verifications", body("h1", 7), cookies=AP[7])
     data["v_owner_h1"] = d and d["id"]
     async with AsyncSessionLocal() as db:  # 오너 신청이 오너 병원에 있는 상황을 DB로 만든다 (API로는 409라 생길 수 없음)
         from sqlalchemy import text
