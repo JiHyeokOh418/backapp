@@ -1,4 +1,5 @@
 import logging
+import re
 from uuid import uuid4
 from datetime import datetime, timedelta, timezone
 from fastapi import Depends, HTTPException, UploadFile, status
@@ -37,6 +38,7 @@ FILE_SIGNATURES = (
     (b"\x89PNG\r\n\x1a\n", "png", "image/png"),
     (b"%PDF", "pdf", "application/pdf"),
 )
+VIEW_URL_EXPIRES_SECONDS = 600  # 서류 보기용 서명 URL 유효 시간 (10분)
 
 
 # 의사 승인 흐름 (결정: 관리자가 면허 확인 후 승인 -> role=doctor, 승인 후 재로그인)
@@ -120,6 +122,11 @@ class DoctorVerificationService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="오너 신청에는 재직증명서가 필요합니다."
             )
+
+        # 서류는 내가 업로드한 키만 받는다 (반려 뒤 예전 키를 다시 써도 된다)
+        self._check_file_key(current_user.id, VerificationFileKind.LICENSE, verification.license_file_url)
+        if is_owner_request:
+            self._check_file_key(current_user.id, VerificationFileKind.EMPLOYMENT, verification.employment_file_url)
 
         if current_user.role == UserRole.DOCTOR:
             raise HTTPException(
@@ -219,6 +226,33 @@ class DoctorVerificationService:
         return FileUploadResponseDTO(file_key=key, original_filename=file.filename)
 
 
+    # 서류 키 검사: 업로드 API가 만든 내 키(verifications/{user_id}/{kind}/{uuid}.{ext})가 아니면 400
+    # - 다른 사람의 키, 파일 이름만 있는 문자열, 면허증 자리에 재직증명서 키를 넣은 경우를 막는다.
+    # - S3에 실제로 있는지(head_object)는 확인하지 않는다. 형식이 맞는데 없는 키는 신청자 본인만 손해다.
+    @staticmethod
+    def _check_file_key(user_id: int, kind: VerificationFileKind, key: str) -> None:
+        if not re.fullmatch(rf"verifications/{user_id}/{kind.value}/[0-9a-f-]{{36}}\.(jpg|png|pdf)", key):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="파일을 다시 올려 주세요."
+            )
+
+
+    # 서류 보기용 서명 URL (GET, 10분). 응답에만 넣고 DB에는 저장하지 않는다.
+    # - verifications/ 키일 때만 만든다. 예전 데이터(파일 이름만 있는 행)·버킷 없음·생성 실패는 null
+    async def _view_url(self, key: str | None) -> str | None:
+        if not key or not key.startswith("verifications/") or not self.bucket:
+            return None
+
+        try:
+            return await self.s3.generate_presigned_url(
+                "get_object", Params={"Bucket": self.bucket, "Key": key}, ExpiresIn=VIEW_URL_EXPIRES_SECONDS
+            )
+        except Exception as e:
+            logger.warning("서류 서명 URL 생성 실패 (key=%s, error=%r)", key, e)
+            return None
+
+
     # 3. 내 신청 상태 (D-04)
     async def get_my_verification(self, current_user: UserClaimDTO) -> MyVerificationResponseDTO:
         latest = await self.repo.find_latest_verification(current_user.id)
@@ -267,12 +301,14 @@ class DoctorVerificationService:
         return detail
 
 
-    # 신청 상세 공통 (관리자·오너): 신청 + 이전 신청
+    # 신청 상세 공통 (관리자 C3·오너 B2): 신청 + 서류 보기 주소 + 이전 신청
     async def build_detail(self, row: VerificationRow) -> VerificationDetailResponseDTO:
-        verification = row[0]
+        verification, employment_file_url = row
         history = await self.repo.find_user_history(verification.user_id, verification.id)
         return VerificationDetailResponseDTO(
             verification=self._to_response(row),
+            license_file_view_url=await self._view_url(verification.license_file_url),
+            employment_file_view_url=await self._view_url(employment_file_url),
             history=[self._to_response(item) for item in history]
         )
 

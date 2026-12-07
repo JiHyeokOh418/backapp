@@ -70,7 +70,10 @@ async def search_hospitals(
     status_code=status.HTTP_201_CREATED,
     response_model=ApiResponseDTO[DoctorVerificationResponseDTO],
     responses={
-        400: error_example("의사 면허 정보 동의 없음", "의사 면허 정보 수집·이용 동의가 필요합니다."),
+        400: error_example(
+            "의사 면허 정보 동의 없음 / 서류 키가 내 업로드 키가 아님(\"파일을 다시 올려 주세요.\")",
+            "의사 면허 정보 수집·이용 동의가 필요합니다."
+        ),
         403: error_example("가입 필수 동의 없음", "CONSENT_REQUIRED 필수 동의가 필요합니다."),
         404: error_example("병원이 없음", "병원이 존재하지 않습니다."),
         409: error_example("이미 의사이거나 대기 중인 신청이 있음", "승인 대기 중인 신청이 이미 있습니다.")
