@@ -147,17 +147,17 @@ FLOWERS = [
 #daily_limit(1)  is_active(True) target_count(1)  created_at은 모델 기본값을 쓴다.
 MISSIONS = [
     dict(mission_id=DAILY_LOGIN_MISSION_ID, name=AUTO_MISSION["login"], description = "오늘도 마음이를 만나러 와 주었어요",
-         mission_type = MissionType.DAILY_GOAL, category = MissionCategory.HABIT, reward_point=5, sort_order = 1),
+         mission_type = MissionType.DAILY_GOAL, category = MissionCategory.HABIT, reward_point=10, sort_order = 1),
     dict(mission_id=CHAT_MISSION_ID, name=AUTO_MISSION["chat"], description = "마음이에게 오늘 이야기를 들려주세요",
-         mission_type = MissionType.DAILY_GOAL, category = MissionCategory.MIND, reward_point=15, sort_order = 2),
+         mission_type = MissionType.DAILY_GOAL, category = MissionCategory.MIND, reward_point=30, sort_order = 2),
     dict(mission_id=EMOTION_MISSION_ID, name=AUTO_MISSION["emotion"], description = "오늘 마음 날씨를 남겨요",
-         mission_type = MissionType.DAILY_GOAL, category = MissionCategory.MIND, reward_point=10, sort_order = 3),
+         mission_type = MissionType.DAILY_GOAL, category = MissionCategory.MIND, reward_point=20, sort_order = 3),
     dict(mission_id=DIARY_MISSION_ID, name=AUTO_MISSION["diary"], description = "한 줄만 써도 충분해요",
-         mission_type = MissionType.DAILY_GOAL, category = MissionCategory.MIND, reward_point=10, sort_order = 4),
+         mission_type = MissionType.DAILY_GOAL, category = MissionCategory.MIND, reward_point=15, sort_order = 4),
     dict(mission_id=PLAY_MISSION_ID, name=AUTO_MISSION["play"], description = "마이룸에서 마음이와 놀아 주세요",
-         mission_type = MissionType.DAILY_GOAL, category = MissionCategory.HABIT, reward_point=5, sort_order = 5),
+         mission_type = MissionType.DAILY_GOAL, category = MissionCategory.HABIT, reward_point=15, sort_order = 5),
     dict(mission_id=ALL_CLEAR_BONUS_MISSION_ID, name="모두 완료 보너스", description = "대단해요! 오늘 목표를 모두 해냈어요",
-         mission_type = MissionType.ALL_CLEAR_BONUS, category = None, reward_point=10, sort_order = 99),
+         mission_type = MissionType.ALL_CLEAR_BONUS, category = None, reward_point=30, sort_order = 99),
 ]
 
 # PHQ-9 체크리스트 (일일 세션 스케줄러가 ASSESSMENT 세션에 PHQ_CHECKLIST_ITEM_IDS의 id로 붙인다)
