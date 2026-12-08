@@ -168,6 +168,32 @@ async def get_appointments(
     )
 
 
+# 4-1. 기간 예약 (일정 관리 월·주 달력)
+# - 라우트 순서: "/appointments/{appointment_id}"(int)보다 먼저 등록한다.
+@router.get(
+    "/appointments/range",
+    summary="기간 예약 (취소 포함, 최대 42일)",
+    response_model=ApiResponseDTO[list[DoctorAppointmentResponseDTO]],
+    responses={
+        400: error_example("기간 오류", "기간은 시작일부터 42일 안이어야 합니다."),
+        403: NOT_DOCTOR
+    }
+)
+async def get_appointments_in_range(
+    start: date = Query(description="시작 날짜 (포함, KST)"),
+    end: date = Query(description="끝 날짜 (포함, KST)"),
+    current_doctor: UserClaimDTO = Depends(get_current_doctor),
+    doctor_service: DoctorService = Depends(get_doctor_service)
+):
+    appointments = await doctor_service.get_appointments_in_range(current_doctor.id, start, end)
+
+    return ApiResponseDTO(
+        success=True,
+        message="기간 예약 조회 완료",
+        data=appointments
+    )
+
+
 # 5. 위험 환자 알림
 @router.get(
     "/risk-events",
@@ -488,6 +514,30 @@ async def get_patient_appointments(
         success=True,
         message="환자 예약 조회 완료",
         data=appointments
+    )
+
+
+# 17-1. 예약 1건 상세
+@router.get(
+    "/appointments/{appointment_id}",
+    summary="예약 1건 상세 (검사·환자 메모·변경 이력)",
+    response_model=ApiResponseDTO[AppointmentDetailResponseDTO],
+    responses={
+        403: NOT_MINE,
+        404: APPOINTMENT_NOT_FOUND
+    }
+)
+async def get_appointment(
+    appointment_id: int,
+    current_doctor: UserClaimDTO = Depends(get_current_doctor),
+    doctor_service: DoctorService = Depends(get_doctor_service)
+):
+    appointment = await doctor_service.get_appointment(current_doctor.id, appointment_id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="예약 조회 완료",
+        data=appointment
     )
 
 

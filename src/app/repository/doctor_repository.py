@@ -159,19 +159,20 @@ class DoctorRepository:
         return list(result.scalars().all())
 
 
-    # 7. 그날 내 예약 (취소 제외, 시각순)
-    # - patient_ids를 주면 그 환자들 것만
-    # - 환자 이름이 필요하므로 patient 관계를 selectinload로 미리 불러온다.
+    # 7. 기간 [start, end) 안 내 예약 (시각순)
+    # - 담당 환자 예약 + 진료 연결(request_id 있음)로 잡은 첫 예약 (담당 관계는 진료 완료 후에 생긴다)
+    # - patient_ids를 주면 그 환자들 것만, include_cancelled가 아니면 취소 제외
+    # - 환자 이름·진료실 이름이 필요하므로 patient·room 관계를 selectinload로 미리 불러온다.
     async def find_appointments(
-        self, doctor_id: int, start: datetime, end: datetime, patient_ids: list[int] | None = None
+        self, doctor_id: int, start: datetime, end: datetime,
+        patient_ids: list[int] | None = None, include_cancelled: bool = False
     ) -> list[Appointment]:
         query = (
             select(Appointment)
-            .options(selectinload(Appointment.patient))
+            .options(selectinload(Appointment.patient), selectinload(Appointment.room))
             .where(
                 Appointment.doctor_id == doctor_id,
-                Appointment.patient_id.in_(care_patient_ids(doctor_id)),
-                Appointment.status != AppointmentStatus.CANCELLED,
+                or_(Appointment.patient_id.in_(care_patient_ids(doctor_id)), Appointment.request_id.is_not(None)),
                 Appointment.scheduled_at >= start,
                 Appointment.scheduled_at < end
             )
@@ -180,6 +181,8 @@ class DoctorRepository:
 
         if patient_ids is not None:
             query = query.where(Appointment.patient_id.in_(patient_ids))
+        if not include_cancelled:
+            query = query.where(Appointment.status != AppointmentStatus.CANCELLED)
 
         result = await self.db.execute(query)
         return list(result.scalars().all())
@@ -702,7 +705,7 @@ class DoctorRepository:
     async def find_appointment(self, appointment_id: int) -> Appointment | None:
         query = (
             select(Appointment)
-            .options(selectinload(Appointment.patient), selectinload(Appointment.changes))
+            .options(selectinload(Appointment.patient), selectinload(Appointment.room), selectinload(Appointment.changes))
             .where(Appointment.appointment_id == appointment_id)
             .execution_options(populate_existing=True)
         )
@@ -717,7 +720,7 @@ class DoctorRepository:
     ) -> list[Appointment]:
         query = (
             select(Appointment)
-            .options(selectinload(Appointment.patient), selectinload(Appointment.changes))
+            .options(selectinload(Appointment.patient), selectinload(Appointment.room), selectinload(Appointment.changes))
             .where(
                 Appointment.doctor_id == doctor_id,
                 Appointment.patient_id == patient_id,

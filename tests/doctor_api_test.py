@@ -617,6 +617,23 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     s, _ = await send("POST", "/doctor/appointments/999999999/cancel", {})
     check("취소: 없는 예약 -> 404", s == 404, s)
 
+    s, d = await get("/doctor/appointments/range", start=day3, end=day4)
+    by_id = {x["appointmentId"]: x for x in d or []}
+    check("기간 예약: 완료·취소 포함, 진료실 이름·환자 성별 키",
+          s == 200 and by_id.get(new_id, {}).get("roomName") == "진료실 1" and by_id.get(p1_new_id, {}).get("status") == "cancelled"
+          and "gender" in by_id[new_id]["patient"] and "birthDate" in by_id[new_id]["patient"], d)
+    s, _ = await get("/doctor/appointments/range", start=day3, end=(today + timedelta(days=3 + 42)).isoformat())
+    check("기간 예약: 42일 넘음 -> 400", s == 400, s)
+    s, _ = await get("/doctor/appointments/range", start=day4, end=day3)
+    check("기간 예약: 끝 < 시작 -> 400", s == 400, s)
+
+    s, d = await get(f"/doctor/appointments/{p1_new_id}")
+    check("예약 1건: 취소 이력 포함", s == 200 and d["status"] == "cancelled" and d["changes"][-1]["changeType"] == "cancel", d)
+    s, _ = await get(f"/doctor/appointments/{p1_new_id}", cookies=B)
+    check("예약 1건: 다른 의사 -> 403", s == 403, s)
+    s, _ = await get("/doctor/appointments/999999999")
+    check("예약 1건: 없는 예약 -> 404", s == 404, s)
+
 
 async def main() -> int:
     async with app.router.lifespan_context(app):

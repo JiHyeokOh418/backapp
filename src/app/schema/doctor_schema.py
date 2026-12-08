@@ -74,15 +74,22 @@ class DoctorPatientProfileResponseDTO(BaseDTO):
 
 
 # 4. 오늘 예약 일정
+# 예약 안의 환자 요약 (오늘 일정 '남·23세' 표시용)
+class DoctorAppointmentPatientDTO(DoctorPatientBriefDTO):
+    gender: UserGender | None = None
+    birth_date: date | None = None
+
+
 class DoctorAppointmentResponseDTO(BaseDTO):
     appointment_id: int
     scheduled_at: KstDateTime
     end_at: KstDateTime | None = None
-    patient: DoctorPatientBriefDTO
+    patient: DoctorAppointmentPatientDTO
     visit_type: AppointmentVisitType | None = None
     kind: AppointmentKind
     contact_method: AppointmentContactMethod   # phone: 전화 / chat: 채팅
     room_id: int | None = None
+    room_name: str | None = None               # 진료실 이름 (진료실이 없으면 null)
     status: AppointmentStatus
 
 
