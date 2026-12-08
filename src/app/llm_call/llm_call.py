@@ -167,7 +167,10 @@ class ReplyContext:
     previous_summaries: list[PreviousSummary] = field(default_factory=list)
     care_notice: str | None = None  # 서버가 만든 진료 변경 안내 문장 (의사 탈퇴 등). 없으면 None
     user_turns: int = 0  # 이번 메시지를 포함한 사용자 발화 수
-    min_user_turns: int = 0  # 종료할 수 있는 최소 사용자 발화 수 (service의 MIN_USER_TURNS)
+    # 턴 예산 (service의 TURN_BUDGETS, 세션 종류별). 0이면 그 기준을 쓰지 않는다.
+    min_user_turns: int = 0     # 이보다 적으면 completed로 종료할 수 없다
+    target_user_turns: int = 0  # 이 이상이면 마무리를 권한다
+    max_user_turns: int = 0     # 이 이상이면 이번 답변에서 마무리한다
     feedback: str | None = None  # 직전 시도의 검증 실패 사유
     attempt: int = 1
     session_type: str | None = None  # 세션 종류 값 (morning / assessment / intake 등). system prompt 선택용
@@ -327,13 +330,53 @@ def _render_references(references: list[ReferenceChunk] | None) -> dict[str, str
     return {tag: "\n\n".join(items) if items else NOT_PROVIDED for tag, items in grouped.items()}
 
 
-def _render_session_state(user_turns: int, min_user_turns: int) -> str:
-    # 종료 조건을 미리 알려서, 조건이 안 되는데 마무리 인사를 하는 출력(재시도 대상)을 줄인다.
-    lines = ["상담이 진행 중이다.", f"사용자 발화 수: {user_turns}회 (이번 발화 포함)"]
-    if user_turns < min_user_turns:
-        lines.append(f"사용자 발화가 {min_user_turns}회 이상이어야 종료할 수 있다. 이번 턴에는 counsel_end를 true로 두지 않는다.")
+# 상담 단계 (프롬프트 [상담 길이와 마무리]의 단계 이름과 같다)
+PHASE_PROGRESS = "진행"
+PHASE_CAN_END = "마무리 가능"
+PHASE_SHOULD_END = "마무리 권장"
+PHASE_MUST_END = "마무리 필요"
+
+
+# 사용자 발화 수 -> 상담 단계 (순수 함수, service의 종료 판정도 같은 함수를 쓴다)
+# - 기준이 0이면 그 단계는 쓰지 않는다. (예: target 0이면 "마무리 권장" 없이 바로 "마무리 필요"까지 "마무리 가능")
+def session_phase(user_turns: int, min_turns: int, target_turns: int, max_turns: int) -> str:
+    if max_turns and user_turns >= max_turns:
+        return PHASE_MUST_END
+    if target_turns and user_turns >= target_turns:
+        return PHASE_SHOULD_END
+    if user_turns >= min_turns:
+        return PHASE_CAN_END
+    return PHASE_PROGRESS
+
+
+# 세션 상태 -> 프롬프트용 문장
+# - 지금 단계와 남은 턴, 종료 조건을 미리 알려서, 조건이 안 되는데 마무리 인사를 하는 출력(재시도 대상)을 줄인다.
+def _render_session_state(context: ReplyContext) -> str:
+    user_turns, min_turns = context.user_turns, context.min_user_turns
+    target_turns, max_turns = context.target_user_turns, context.max_user_turns
+    phase = session_phase(user_turns, min_turns, target_turns, max_turns)
+
+    lines = [
+        "상담이 진행 중이다.",
+        f"사용자 발화 수: {user_turns}회 (이번 발화 포함)",
+        f"상담 단계: {phase}",
+    ]
+    if phase == PHASE_PROGRESS:
+        lines.append(
+            f"사용자 발화가 {min_turns}회 이상이어야 completed로 종료할 수 있다. "
+            "환자가 그만하고 싶다는 뜻을 밝혔고 필수 항목이 모두 끝났을 때만 user_request로 종료할 수 있다."
+        )
+    elif phase == PHASE_CAN_END:
+        if target_turns:
+            lines.append(f"마무리 권장까지 {target_turns - user_turns}회 남았다.")
+        lines.append("필수 항목이 모두 끝났어도 바로 마무리하지 말고, 남은 기록 항목으로 대화를 이어 간다.")
+    elif phase == PHASE_SHOULD_END:
+        lines.append("지금 이야기가 일단락되면 마무리한다. 새 화제나 기록 항목을 꺼내지 않는다. 필수 항목이 모두 끝났다면 종료할 수 있다.")
     else:
-        lines.append("필수 항목이 모두 끝났다면 이번 턴에 종료할 수 있다.")
+        lines.append(
+            "이번 답변에서 마무리한다. 필수 항목이 모두 끝났다면 마무리 인사를 하고 counsel_end를 true, end_reason을 completed로 둔다. "
+            "필수 항목이 남아 있으면 남은 것만 짧게 확인한다. 위험 신호가 있는 턴이면 마무리보다 안전 대응을 먼저 한다."
+        )
     return "\n".join(lines)
 
 
@@ -354,7 +397,7 @@ def build_reply_user_content(context: ReplyContext) -> str:
     references = _render_references(context.references)
 
     sections = [
-        _tag("session_state", _render_session_state(context.user_turns, context.min_user_turns)),
+        _tag("session_state", _render_session_state(context)),
         _tag("previous_session_summary", _render_previous_summaries(context.previous_summaries)),
         _tag("care_notice", _escape(context.care_notice) if context.care_notice else NOT_PROVIDED),
         _tag("checklist", _render_checklist(context.checklist)),
