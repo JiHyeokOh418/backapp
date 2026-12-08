@@ -256,18 +256,19 @@ class DoctorRepository:
 
     # 8. 위험 알림 목록 (담당 환자, 등급 높은 순 -> 최신순)
     # - patient_ids를 주면 그 환자들 것만
+    # - status가 None이면 모든 상태
     async def find_risk_events(
-        self, doctor_id: int, status: RiskEventStatus, patient_ids: list[int] | None = None
+        self, doctor_id: int, status: RiskEventStatus | None, patient_ids: list[int] | None = None
     ) -> list[RiskEvent]:
         query = (
             select(RiskEvent)
             .options(selectinload(RiskEvent.patient))
-            .where(
-                RiskEvent.status == status,
-                RiskEvent.user_id.in_(care_patient_ids(doctor_id))
-            )
+            .where(RiskEvent.user_id.in_(care_patient_ids(doctor_id)))
             .order_by(RISK_LEVEL_ORDER.desc(), RiskEvent.created_at.desc(), RiskEvent.id.desc())
         )
+
+        if status is not None:
+            query = query.where(RiskEvent.status == status)
 
         if patient_ids is not None:
             query = query.where(RiskEvent.user_id.in_(patient_ids))

@@ -513,9 +513,11 @@ class DoctorService:
         return [self._to_appointment_response(appointment) for appointment in appointments]
 
 
-    # 5. 위험 환자 알림 목록
-    async def get_risk_events(self, doctor_id: int, risk_status: RiskEventStatus) -> list[RiskEventResponseDTO]:
-        events = await self.repo.find_risk_events(doctor_id, risk_status)
+    # 5. 위험 환자 알림 목록 (all이면 모든 상태)
+    async def get_risk_events(
+        self, doctor_id: int, risk_status: RiskEventStatus | Literal["all"]
+    ) -> list[RiskEventResponseDTO]:
+        events = await self.repo.find_risk_events(doctor_id, None if risk_status == "all" else risk_status)
         return [self._to_risk_response(event) for event in events]
 
 

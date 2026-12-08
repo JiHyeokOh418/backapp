@@ -231,7 +231,9 @@ async def get_appointments(
     responses={403: NOT_DOCTOR}
 )
 async def get_risk_events(
-    status: RiskEventStatus = Query(default=RiskEventStatus.OPEN, description="open: 확인 전 / on_hold: 보류 / reviewed: 확인함 / escalated: 상향"),
+    status: RiskEventStatus | Literal["all"] = Query(
+        default=RiskEventStatus.OPEN, description="open: 확인 전 / on_hold: 보류 / reviewed: 확인함 / escalated: 상향 / all: 전체"
+    ),
     current_doctor: UserClaimDTO = Depends(get_current_doctor),
     doctor_service: DoctorService = Depends(get_doctor_service)
 ):

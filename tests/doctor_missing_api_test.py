@@ -204,6 +204,16 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     check("10 G 시드 메모 p1 2개, 메모 없는 환자 없음",
           (rows.get(users["p1"].id) or {}).get("count") == 2 and users["p5"].id not in rows, rows)
 
+    # ===== 11. H: 위험 알림 전체 상태 =====
+    counts = {}
+    for st in ("open", "on_hold", "reviewed", "escalated"):
+        _, d = await get("/doctor/risk-events", status=st)
+        counts[st] = len(d or [])
+    s, d = await get("/doctor/risk-events", status="all")
+    check("11 H status=all 건수 = 상태별 합", s == 200 and len(d) == sum(counts.values()) and len(d) > counts["open"], (s, len(d or []), counts))
+    s, _ = await get("/doctor/risk-events", status="nope")
+    check("11 H 잘못된 status -> 422", s == 422, s)
+
 
 async def main() -> int:
     async with app.router.lifespan_context(app):
