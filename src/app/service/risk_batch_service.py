@@ -6,7 +6,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.repository.llm_repository import LlmRepository
 from app.repository.risk_batch_repository import RiskBatchRepository
-from app.enums.risk_event_enum import RiskEventLevel
+from app.enums.risk_event_enum import RiskEventLevel, RiskEventOrigin, RiskEventSource, RiskEventStatus
+from app.enums.risk_event_action_enum import RiskEventActionActorType, RiskEventActionAction
+from app.enums.notification_enum import NotificationType
 from app.enums.daily_risk_score_enum import DailyRiskScoreTrendFlag
 from app.util.date_util import KST, service_day, service_day_range
 
@@ -19,6 +21,16 @@ EXTRA_EVENT_POINT = 5                                                           
 MAX_DAY_SCORE = 100
 SCORE_HISTORY_DAYS = 13  # 오늘 포함 14일 (7일 평균 비교용)
 MODEL_VERSION = "rule-batch-v1"
+ASSESS_JUMP = 5                          # 판단-15 (5점은 임의)
+ASSESS_LOOKBACK = timedelta(days=3)      # 판단-15
+REPEAT_SUPPRESS_DAYS = 7                 # 같은 경보(출처·category) 억제, 임의
+MEDIUM_DUE = timedelta(hours=24)         # medium은 의사 확인 기한 24시간 (상담 위험과 같음)
+# 담당 의사 알림 문구 (출처별, 환자 원문은 넣지 않는다)
+NOTIFICATION_TEXT = {
+    RiskEventOrigin.ASSESSMENT: ("자가검사 점수 급상승", "담당 환자의 PHQ-9 점수가 직전보다 크게 올랐습니다."),
+    RiskEventOrigin.TREND: ("위험 추세 악화", "담당 환자의 최근 위험 추세가 악화되었습니다."),
+    RiskEventOrigin.INACTIVE: ("장기 미접속", "위험 이력이 있는 담당 환자가 오랫동안 접속하지 않았습니다."),
+}
 
 
 # 1. 일 점수: 그날 최고 등급 점수 + 나머지 건수 * 5, 상한 100, 없으면 0 (순수 함수)
@@ -26,6 +38,11 @@ def day_score(levels: list[RiskEventLevel]) -> int:
     if not levels:
         return 0
     return min(MAX_DAY_SCORE, max(LEVEL_POINT[level] for level in levels) + (len(levels) - 1) * EXTRA_EVENT_POINT)
+
+
+# 2. 자가검사 급상승: 직전 대비 ASSESS_JUMP점 이상 (순수 함수)
+def is_jump(prev_total: int, total: int) -> bool:
+    return total - prev_total >= ASSESS_JUMP
 
 
 # 위험 감지 배치
@@ -79,11 +96,63 @@ class RiskBatchService:
             score = float(prev_scores[-1].score) if prev_scores else 0
             detail = {"filled": True}
 
-        await self.repo.create_daily_risk_score(
+        # 2-2. 판정 -> finding 목록 {"origin", "level", "category", "evidence", "origin_id", "action"}
+        findings = await self._check_assessment(user_id, now)
+
+        row = await self.repo.create_daily_risk_score(
             user_id=user_id, base_date=base_start, score=score,
             trend_flag=DailyRiskScoreTrendFlag.NONE, detail=detail, created_at=now,
         )
-        return 0
+
+        # 2-3. 추세·미접속은 일 점수 행을 근거(origin_id)로 단다.
+        created = 0
+        for finding in findings:
+            finding["origin_id"] = finding["origin_id"] or row.id
+            created += await self._create_event(user_id, finding, now)
+        return created
+
+
+    # 3. 자가검사 급상승 (판단-15): 최근 ASSESS_LOOKBACK 안의 미확인 결과마다 직전 결과와 비교
+    async def _check_assessment(self, user_id: int, now: datetime) -> list[dict]:
+        findings = []
+        for result in await self.repo.find_unchecked_assessments(user_id, now - ASSESS_LOOKBACK):
+            prev = await self.repo.find_previous_assessment(result)
+            if prev and is_jump(prev.total_score, result.total_score):
+                findings.append({
+                    "origin": RiskEventOrigin.ASSESSMENT, "level": RiskEventLevel.MEDIUM, "category": "assessment_jump",
+                    "evidence": f"PHQ-9 {prev.total_score} → {result.total_score}점", "origin_id": result.id,
+                    "action": RiskEventActionAction.REVIEW,
+                })
+        return findings
+
+
+    # 6. risk_event 1건 + 시스템 대응 1건 + 담당 의사마다 crisis 알림 (flush까지) -> 만들었으면 True
+    # - 추세·미접속: REPEAT_SUPPRESS_DAYS 안에 처리 전(open)인 같은 경보가 있으면 만들지 않는다.
+    #   (자가검사는 결과 id로 이미 한 번만 판정한다)
+    async def _create_event(self, user_id: int, finding: dict, now: datetime) -> bool:
+        origin = finding["origin"]
+        if origin != RiskEventOrigin.ASSESSMENT and await self.repo.exists_event(
+            user_id, origin, now - timedelta(days=REPEAT_SUPPRESS_DAYS), finding["category"], open_only=True
+        ):
+            return False
+
+        event = await self.llm_repo.create_risk_event(
+            message_id=None, user_id=user_id, level=finding["level"], source=RiskEventSource.RULE,
+            evidence=finding["evidence"], status=RiskEventStatus.OPEN, origin=origin, origin_id=finding["origin_id"],
+            category=finding["category"], model_version=MODEL_VERSION, created_at=now,
+            due_at=now + MEDIUM_DUE if finding["level"] == RiskEventLevel.MEDIUM else None,
+            is_repeated=False, is_uncertain=False,
+        )
+        await self.llm_repo.create_risk_event_action(
+            risk_event_id=event.id, actor_type=RiskEventActionActorType.SYSTEM, action=finding["action"], created_at=now
+        )
+        title, content = NOTIFICATION_TEXT[origin]
+        await self.llm_repo.create_notifications([
+            {"user_id": doctor_id, "risk_event_id": event.id, "notification_type": NotificationType.CRISIS,
+             "title": title, "content": content, "sent_at": now}
+            for doctor_id in await self.llm_repo.find_care_doctor_ids(user_id)
+        ])
+        return True
 
 
 

@@ -23,6 +23,8 @@ from app.infrastructure.postgresql import engine, AsyncSessionLocal  # noqa: E40
 from app.models.user_model import User  # noqa: E402
 from app.models.chat_session_model import ChatSession  # noqa: E402
 from app.models.session_checklist_model import SessionChecklist  # noqa: E402
+from app.models.care_relation_model import CareRelation  # noqa: E402
+from app.models.assessment_result_model import AssessmentResult  # noqa: E402
 from app.enums.common_enum import Instrument, ChecklistStatus  # noqa: E402
 from app.enums.message_enum import MessageRole  # noqa: E402
 from app.schema.llm_schema import LlmReplyOutput  # noqa: E402
@@ -30,7 +32,7 @@ from app.repository.llm_repository import LlmRepository  # noqa: E402
 from app.service.llm_service import LlmService, PHQ_CHECKLIST_ITEM_IDS, phq9_severity, phq9_total  # noqa: E402
 from app.enums.risk_event_enum import RiskEventLevel as L  # noqa: E402
 from app.repository.risk_batch_repository import RiskBatchRepository, RISK_BATCH_LOCK_KEY  # noqa: E402
-from app.service.risk_batch_service import RiskBatchService, day_score  # noqa: E402
+from app.service.risk_batch_service import RiskBatchService, day_score, is_jump  # noqa: E402
 
 KST = timezone(timedelta(hours=9))
 EMAIL_DOMAIN = "@riskbatch.test"
@@ -80,6 +82,9 @@ def test_pure() -> None:
     check("3 day_score([MEDIUM, LOW, LOW]) == 70", day_score([L.MEDIUM, L.LOW, L.LOW]) == 70, day_score([L.MEDIUM, L.LOW, L.LOW]))
     check("3 day_score 상한 100", day_score([L.HIGH, L.MEDIUM, L.LOW]) == 100, day_score([L.HIGH, L.MEDIUM, L.LOW]))
 
+    # 4. 자가검사 급상승
+    check("4 is_jump(11,15) False / (11,16) True", not is_jump(11, 15) and is_jump(11, 16))
+
 
 # ===== 테스트 데이터 =====
 async def make_user(db, key: str, role: str = "patient") -> User:
@@ -109,6 +114,25 @@ async def run_batch(now: datetime = NOW):
 
 async def count(sql: str, **params) -> int:
     return await scalar(f"SELECT count(*) FROM {sql}", **params)
+
+
+# 담당 의사 doctor_count명이 붙은 환자
+async def make_patient_with_doctors(db, key: str, doctor_count: int) -> User:
+    patient = await make_user(db, key)
+    for i in range(doctor_count):
+        doctor = await make_user(db, f"{key}-doc{i}", role="doctor")
+        db.add(CareRelation(doctor_id=doctor.id, patient_id=patient.id, started_at=NOW - timedelta(days=60)))
+    return patient
+
+
+# 환자의 배치 위험 기록 [(origin, level, category, 대응)]
+async def batch_events(user_id: int) -> list[tuple]:
+    async with AsyncSessionLocal() as db:
+        rows = await db.execute(text(
+            "SELECT e.origin, e.level, e.category, a.action FROM risk_events e "
+            "JOIN risk_event_actions a ON a.risk_event_id=e.id WHERE e.user_id=:u AND e.origin<>'chat' ORDER BY e.id"
+        ), {"u": user_id})
+        return [tuple(r) for r in rows.all()]
 
 
 async def reset() -> None:
@@ -166,12 +190,41 @@ async def test_rerun_and_lock() -> None:
     check("8 두 번째 run 0건, 일 점수 1행", second == 0 and rows == 1, (second, rows))
 
 
+# 7. PHQ 11(이틀 전) -> 18(어제): assessment medium 1건, 알림 수 = 담당 의사 수
+async def test_assessment_jump() -> None:
+    async with AsyncSessionLocal() as db:
+        patient = await make_patient_with_doctors(db, "jump", 2)
+        db.add_all([
+            AssessmentResult(user_id=patient.id, instrument="phq9", total_score=11, severity="moderate", source="self",
+                             assessed_at=BASE - timedelta(days=1, hours=-10)),
+            AssessmentResult(user_id=patient.id, instrument="phq9", total_score=18, severity="moderately_severe",
+                             source="self", assessed_at=BASE + timedelta(hours=10)),
+        ])
+        await db.commit()
+
+    created = await run_batch()
+    events = await batch_events(patient.id)
+    evidence = await scalar("SELECT evidence FROM risk_events WHERE user_id=:u AND origin='assessment'", u=patient.id)
+    alerts = await count("notifications n JOIN risk_events e ON e.id=n.risk_event_id "
+                         "WHERE e.user_id=:u AND n.notification_type='crisis'", u=patient.id)
+    check("7 급상승 -> assessment medium review 1건",
+          created == 1 and events == [("assessment", "medium", "assessment_jump", "review")], (created, events))
+    check("7 근거 문구", evidence == "PHQ-9 11 → 18점", evidence)
+    check("7 알림 수 = 담당 의사 수(2)", alerts == 2, alerts)
+
+    second = await run_batch()
+    rows = await count("daily_risk_scores WHERE user_id=:u", u=patient.id)
+    check("8 이벤트가 난 날도 두 번째 run 0건, 일 점수 1행",
+          second == 0 and rows == 1 and len(await batch_events(patient.id)) == 1, (second, rows))
+
+
 async def main() -> int:
     test_pure()
     await reset()
     try:
         await test_phq_save()
         await test_rerun_and_lock()
+        await test_assessment_jump()
     except Exception as e:
         import traceback
         traceback.print_exc()
