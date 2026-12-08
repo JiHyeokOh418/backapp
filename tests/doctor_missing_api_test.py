@@ -189,6 +189,21 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     s, _ = await get("/doctor/appointments/999999999")
     check("9 F 없는 예약 404", s == 404, s)
 
+    # ===== 10. G: 메모 요약 =====
+    written = now - timedelta(days=1)
+    await execute(
+        "INSERT INTO doctor_memos (patient_id, doctor_id, category, content, is_pinned, created_at, updated_at, deleted_at) VALUES "
+        "(:p, :a, 'clinic', '남은 메모', false, :w, :w, NULL), (:p, :a, 'clinic', '지운 메모', false, :n, :n, :n)",
+        p=users["p2"].id, a=users["doctor_a"].id, w=written, n=now)
+    s, d = await get("/doctor/memos/summary")
+    rows = {r["patientId"]: r for r in d or []}
+    p2_memo = rows.get(users["p2"].id) or {}
+    check("10 G 메모 2개(1개 삭제) -> count 1, lastWrittenAt",
+          s == 200 and p2_memo.get("count") == 1 and parse(p2_memo.get("lastWrittenAt")) == written,
+          (s, p2_memo, written))
+    check("10 G 시드 메모 p1 2개, 메모 없는 환자 없음",
+          (rows.get(users["p1"].id) or {}).get("count") == 2 and users["p5"].id not in rows, rows)
+
 
 async def main() -> int:
     async with app.router.lifespan_context(app):
