@@ -96,6 +96,15 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     check("DB: 등록자 = 본인", created_by == p1.id, created_by)
     s, d = await call("GET", f"/calendar/days/{day(5)}")
     check("등록한 일정이 그날 상세에 나옴", [x["scheduleId"] for x in d["schedules"]] == [new_id], d["schedules"])
+        # 여러 날 일정: 걸쳐 있는 날 모두 상세·달력에 나온다 (D-34 변경)
+    trip = {"title": "가족 여행", "startAt": f"{day(10)}T10:00:00+09:00", "endAt": f"{day(12)}T18:00:00+09:00"}
+    s, d = await call("POST", "/calendar/schedules", trip)
+    trip_id = d["scheduleId"]
+    s, d = await call("GET", f"/calendar/days/{day(11)}")
+    check("여러 날 일정: 가운데 날 상세에도 나옴", trip_id in [x["scheduleId"] for x in d["schedules"]], d["schedules"])
+    s, d = await call("GET", f"/calendar/days/{day(13)}")
+    check("여러 날 일정: 끝난 다음 날에는 안 나옴", trip_id not in [x["scheduleId"] for x in d["schedules"]], d["schedules"])
+    await call("DELETE", f"/calendar/schedules/{trip_id}")
 
     for name, bad, code in [
         ("끝 <= 시작 -> 400", {"title": "x", "startAt": f"{day(5)}T10:00:00+09:00", "endAt": f"{day(5)}T10:00:00+09:00"}, 400),
