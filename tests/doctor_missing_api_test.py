@@ -9,6 +9,7 @@
 """
 import asyncio
 import sys
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -213,6 +214,36 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     check("11 H status=all 건수 = 상태별 합", s == 200 and len(d) == sum(counts.values()) and len(d) > counts["open"], (s, len(d or []), counts))
     s, _ = await get("/doctor/risk-events", status="nope")
     check("11 H 잘못된 status -> 422", s == 422, s)
+
+    # ===== 12. I: 승인 대기 중 신청 수정 =====
+    x = users["patient_x"]
+    X = {"access_token": token_for(x)}
+    key = lambda kind: f"verifications/{x.id}/{kind}/{uuid.uuid4()}.pdf"
+    body = {"hospitalId": h1, "licenseNumber": "11111", "specialty": "정신건강의학과",
+            "licenseFileUrl": key("license"), "licenseConsent": True}
+
+    r = await c.put("/doctor/verifications/me", cookies=X, json=body)
+    check("12 I 신청 없음 -> 404", r.status_code == 404, r.status_code)
+    r = await c.post("/doctor/verifications", cookies=X, json=body)
+    check("12 I (준비) 신청 201", r.status_code == 201, r.text)
+    consents = await scalar("SELECT count(*) FROM user_consents WHERE user_id=:u AND consent_type='doctor_license'", u=x.id)
+
+    new_key = key("license")
+    r = await c.put("/doctor/verifications/me", cookies=X, json={**body, "licenseNumber": "22222", "specialty": None, "licenseFileUrl": new_key})
+    d = r.json().get("data") or {}
+    check("12 I pending 수정 200 (면허번호·진료과·서류 바뀜)",
+          r.status_code == 200 and (d.get("licenseNumber"), d.get("specialty"), d.get("licenseFileUrl"), d.get("status"))
+          == ("22222", None, new_key, "pending"), (r.status_code, d))
+    after = await scalar("SELECT count(*) FROM user_consents WHERE user_id=:u AND consent_type='doctor_license'", u=x.id)
+    check("12 I 동의는 다시 저장하지 않음", after == consents, (consents, after))
+
+    r = await c.put("/doctor/verifications/me", cookies=X,
+                    json={**body, "requestType": "owner", "employmentFileUrl": key("employment")})
+    check("12 I 신청 종류 변경 -> 400", r.status_code == 400 and "종류" in r.json().get("detail", ""), r.text)
+
+    await execute("UPDATE doctor_verifications SET status='approved' WHERE user_id=:u", u=x.id)
+    r = await c.put("/doctor/verifications/me", cookies=X, json=body)
+    check("12 I approved 신청 수정 -> 409", r.status_code == 409, r.status_code)
 
 
 async def main() -> int:
