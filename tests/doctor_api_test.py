@@ -423,6 +423,12 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     check("문진: chartNo = 내 병원 차트번호, 환자 text+voice -> mixed",
           d["patientInfo"]["chartNo"] == "113912" and d["inputType"] == "mixed", (d["patientInfo"], d["inputType"]))
 
+    # 차트번호 검색 (PatientChart를 만든 뒤라 여기서 확인)
+    s, d = await get("/doctor/patients", q="1139")
+    check("차트번호 검색 '1139' -> 김민준 (내 병원 차트 부분 일치)", s == 200 and [p["id"] for p in d] == [p1.id], d)
+    s, d = await get("/doctor/patients", q="999999")
+    check("차트번호 검색 '999999' -> 0명 (다른 병원 차트는 안 찾음)", s == 200 and d == [], d)
+
     # 만 나이: 생일 하루 전 / 하루 뒤 (28년 전으로 맞춰 윤년 2월 29일도 안전)
     for offset, expected in ((1, 27), (-1, 28)):
         birthday = (today + timedelta(days=offset)).replace(year=today.year - 28)
