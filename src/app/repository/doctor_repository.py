@@ -760,6 +760,46 @@ class DoctorRepository:
         return result.scalar_one_or_none()
 
 
+    # 17-2. 환자들의 내 병원 차트번호 {patient_id: chart_no} (환자마다 가장 먼저 만든 차트)
+    async def find_chart_nos(self, patient_ids: list[int], hospital_id: int) -> dict[int, str]:
+        query = (
+            select(PatientChart.patient_id, PatientChart.chart_no)
+            .where(PatientChart.patient_id.in_(patient_ids), PatientChart.hospital_id == hospital_id)
+            .order_by(PatientChart.id.desc())
+        )
+        # 최신 -> 오래된 순으로 덮어써서 가장 먼저 만든 차트가 남는다.
+        return dict((await self.db.execute(query)).all())
+
+
+    # 17-3. 환자별 (마지막 진료 완료 시각, 지금 이후 가장 이른 예약됨·대기 예약 시각) - 내 예약
+    async def find_visit_times(
+        self, doctor_id: int, patient_ids: list[int], now: datetime
+    ) -> dict[int, tuple[datetime | None, datetime | None]]:
+        query = (
+            select(
+                Appointment.patient_id,
+                func.max(Appointment.completed_at).filter(Appointment.status == AppointmentStatus.COMPLETED),
+                func.min(Appointment.scheduled_at).filter(
+                    Appointment.status.in_((AppointmentStatus.BOOKED, AppointmentStatus.WAITING)),
+                    Appointment.scheduled_at > now
+                )
+            )
+            .where(Appointment.doctor_id == doctor_id, Appointment.patient_id.in_(patient_ids))
+            .group_by(Appointment.patient_id)
+        )
+        return {patient_id: (last, upcoming) for patient_id, last, upcoming in (await self.db.execute(query)).all()}
+
+
+    # 17-4. since 이후 환자별 AI 상담 접속 수 (started_at 기준)
+    async def count_chat_sessions_since(self, patient_ids: list[int], since: datetime) -> dict[int, int]:
+        query = (
+            select(ChatSession.user_id, func.count())
+            .where(ChatSession.user_id.in_(patient_ids), ChatSession.started_at >= since)
+            .group_by(ChatSession.user_id)
+        )
+        return dict((await self.db.execute(query)).all())
+
+
     # ===== F-07 예약 일정 팝업 =====
 
     # 28. 예약 1건 + 환자 + 변경 이력

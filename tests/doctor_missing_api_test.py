@@ -141,7 +141,31 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
           d.get("gender") == {"female": 2, "male": 1}
           and d.get("phq9Severity") == [{"label": "mild", "count": 1}, {"label": "moderately_severe", "count": 1}],
           (d.get("gender"), d.get("phq9Severity")))
+    check("4 D riskEventCount7d (p1 high·medium, p2 medium·low = 4)", d.get("riskEventCount7d") == 4, d.get("riskEventCount7d"))
     check("5 D 담당 종료 1 -> patientCount.ended 1", d.get("patientCount") == {"active": 3, "ended": 1}, d.get("patientCount"))
+
+    # ===== 6·7. E: 환자 목록 필드 =====
+    other_hospital = await scalar("SELECT hospital_id FROM doctor_profiles WHERE user_id=:b", b=users["doctor_b"].id)
+    await execute("INSERT INTO patient_charts (patient_id, hospital_id, chart_no, created_at) VALUES (:p, :h, '113912', now()), (:p, :o, '999999', now())",
+                  p=users["p1"].id, h=h1, o=other_hospital)
+    s, d = await get("/doctor/patients")
+    rows = {r["id"]: r for r in d or []}
+    p1, p2, p5 = (rows.get(users[k].id, {}) for k in ("p1", "p2", "p5"))
+    at = seed_module.at
+    now = datetime.now(KST)
+    expected_next = min(t for t in (at(today, 10), at(today + timedelta(days=1), 14)) if t > now)
+    parse = lambda v: datetime.fromisoformat(v) if v else None
+    check("6 E p1 chartNo(내 병원)·latestPhq9 9·phq9Change -3·openRiskCount 2·chatCount7d 1",
+          s == 200 and (p1.get("chartNo"), p1.get("latestPhq9"), p1.get("phq9Change"), p1.get("openRiskCount"), p1.get("chatCount7d"))
+          == ("113912", 9, -3, 2, 1), p1)
+    check("6 E p1 lastVisitAt·nextAppointmentAt",
+          parse(p1.get("lastVisitAt")) == at(today - timedelta(days=30), 10, 30) and parse(p1.get("nextAppointmentAt")) == expected_next,
+          (p1.get("lastVisitAt"), p1.get("nextAppointmentAt"), expected_next))
+    check("6 E 값 없는 환자 기본값 (p5: chartNo·PHQ null, 위험 0)",
+          (p5.get("chartNo"), p5.get("latestPhq9"), p5.get("phq9Change"), p5.get("openRiskCount")) == (None, None, None, 0), p5)
+    check("7 E 진료 완료 0회 + 다음 예약 -> first_scheduled (p2), 완료 있음 -> active (p1·p5)",
+          (p2.get("careStatus"), p1.get("careStatus"), p5.get("careStatus")) == ("first_scheduled", "active", "active"),
+          (p2.get("careStatus"), p1.get("careStatus"), p5.get("careStatus")))
 
 
 async def main() -> int:

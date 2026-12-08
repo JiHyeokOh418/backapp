@@ -438,10 +438,20 @@ class DoctorService:
         for appointment in day_appointments:
             appointments.setdefault(appointment.patient_id, appointment)
 
-        # 환자별 최고 등급 알림 (등급 높은 순 -> 최신순으로 오므로 처음 것이 대표)
+        # 환자별 최고 등급 알림 (등급 높은 순 -> 최신순으로 오므로 처음 것이 대표) + 확인 안 한 알림 수
         top_risks: dict[int, RiskEvent] = {}
+        open_risk_counts: Counter = Counter()
         for event in await self.repo.find_risk_events(doctor_id, RiskEventStatus.OPEN, patient_ids):
             top_risks.setdefault(event.user_id, event)
+            open_risk_counts[event.user_id] += 1
+
+        # 차트번호(내 병원, 프로필 없으면 모두 null)·PHQ-9·진료 이력·7일 상담 수 (환자 id 목록으로 한 번씩)
+        now = datetime.now(KST)
+        profile = await self.repo.find_doctor_profile(doctor_id)
+        chart_nos = await self.repo.find_chart_nos(patient_ids, profile.hospital_id) if profile else {}
+        phq9 = await self.repo.find_latest_phq9(patient_ids)
+        visit_times = await self.repo.find_visit_times(doctor_id, patient_ids, now)
+        chat_counts = await self.repo.count_chat_sessions_since(patient_ids, now - timedelta(days=7))
 
         # 탭 필터: 그 상태인 예약이 있는 환자만
         if tab in TAB_STATUS:
@@ -461,6 +471,8 @@ class DoctorService:
         for patient in sorted(patients, key=sort_key):
             risk = top_risks.get(patient.id)
             appointment = appointments.get(patient.id)
+            scores = [row.total_score for row in phq9.get(patient.id, [])]
+            last_visit_at, next_appointment_at = visit_times.get(patient.id, (None, None))
             result.append(DoctorPatientResponseDTO(
                 id=patient.id,
                 name=patient.name,
@@ -471,7 +483,16 @@ class DoctorService:
                     appointment_id=appointment.appointment_id,
                     scheduled_at=appointment.scheduled_at,
                     status=appointment.status
-                ) if appointment else None
+                ) if appointment else None,
+                chart_no=chart_nos.get(patient.id),
+                latest_phq9=scores[0] if scores else None,
+                phq9_change=scores[0] - scores[1] if len(scores) == 2 else None,
+                open_risk_count=open_risk_counts[patient.id],
+                last_visit_at=last_visit_at,
+                next_appointment_at=next_appointment_at,
+                chat_count_7d=chat_counts.get(patient.id, 0),
+                # 결정 2: 종결 환자는 목록에 없다. 진료 완료 0회 + 다음 예약 있음 = 초진 예정
+                care_status="first_scheduled" if last_visit_at is None and next_appointment_at else "active"
             ))
 
         return result
