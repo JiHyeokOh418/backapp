@@ -11,7 +11,7 @@ from app.models.user_mission_log_model import UserMissionLog
 from app.models.schedule_model import Schedule
 from app.enums.mission_enum import MissionType
 from app.enums.schedule_enum import ScheduleType
-from sqlalchemy import select, insert, update, delete
+from sqlalchemy import select, insert, update, delete, or_, and_
 
 KST = timezone(timedelta(hours=9)) # UTC+9
 
@@ -94,12 +94,13 @@ class CalendarRepository:
 
 
     # 5. 일정 (시작 시각 [start_at, end_at), 시작 시각순)
+    # - 여러 날 일정은 기간에 걸쳐 있으면 포함 (끝 시각이 기간 시작 이후). 끝이 없으면 시작 시각으로 본다
     async def find_schedules(self, user_id: int, start_at: datetime, end_at: datetime) -> list[Schedule]:
         query = (
             select(Schedule)
             .where(
                 Schedule.user_id == user_id,
-                Schedule.start_at >= start_at,
+                or_(Schedule.end_at > start_at, and_(Schedule.end_at.is_(None), Schedule.start_at >= start_at)),
                 Schedule.start_at < end_at
             )
             .order_by(Schedule.start_at, Schedule.schedule_id)
