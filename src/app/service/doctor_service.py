@@ -877,12 +877,17 @@ class DoctorService:
                 phq9_severity=phq9.severity if phq9 else None
             ))
 
-        names = await self.repo.find_user_names({patient_id})
+        user = await self.repo.find_patient_info(patient_id)
 
         # TODO: 하루에 감정 기록이 여러 건이면 일별 그래프 값을 어떻게 할지 미정 -> 지금처럼 기록을 그대로 내려 준다.
         return EmotionReportResponseDTO(
             patient_id=patient_id,
-            patient=DoctorPatientBriefDTO(id=patient_id, name=names.get(patient_id)),
+            patient=DoctorPatientBriefDTO(
+                id=patient_id,
+                name=user.name if user else None,
+                gender=user.gender if user else None,
+                birth_date=user.birth_date if user else None
+            ),
             period=period,
             start_date=first_day,
             end_date=next_day - timedelta(days=1),
@@ -1092,13 +1097,18 @@ class DoctorService:
 
         appointments = await self.repo.find_patient_appointments(doctor_id, patient_id, start, end)
         reschedule_count, cancel_count, no_show_count = await self.repo.count_patient_appointment_stats(doctor_id, patient_id)
-        names = await self.repo.find_user_names({patient_id})
+        user = await self.repo.find_patient_info(patient_id)
 
         # 다음 예약 (month와 상관없이 지금 이후 가장 이른 1건)
         next_appointment = await self.repo.find_next_appointment(doctor_id, patient_id, datetime.now(KST))
 
         return PatientAppointmentsResponseDTO(
-            patient=DoctorPatientBriefDTO(id=patient_id, name=names.get(patient_id)),
+            patient=DoctorPatientBriefDTO(
+                id=patient_id,
+                name=user.name if user else None,
+                gender=user.gender if user else None,
+                birth_date=user.birth_date if user else None
+            ),
             month=month,
             reschedule_count=reschedule_count,
             cancel_count=cancel_count,
