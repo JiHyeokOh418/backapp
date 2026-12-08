@@ -6,6 +6,7 @@ from app.schema.user_schema import UserClaimDTO
 from app.schema.doctor_schema import (
     DoctorMeResponseDTO,
     DashboardSummaryResponseDTO,
+    DashboardStatsResponseDTO,
     RoomResponseDTO,
     DoctorPatientResponseDTO,
     DoctorPatientProfileResponseDTO,
@@ -95,6 +96,26 @@ async def get_dashboard_summary(
         success=True,
         message="오늘 요약 조회 완료",
         data=summary
+    )
+
+
+# 1-1. 의사 메인 통계
+@router.get(
+    "/dashboard/stats",
+    summary="의사 메인 통계 (담당 환자 수·성별·연령대·주간 진료·위험도 분포·PHQ-9 변화·중증도)",
+    response_model=ApiResponseDTO[DashboardStatsResponseDTO],
+    responses={403: NOT_DOCTOR}
+)
+async def get_dashboard_stats(
+    current_doctor: UserClaimDTO = Depends(get_current_doctor),
+    doctor_service: DoctorService = Depends(get_doctor_service)
+):
+    stats = await doctor_service.get_dashboard_stats(current_doctor.id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="의사 메인 통계 조회 완료",
+        data=stats
     )
 
 

@@ -44,6 +44,37 @@ class DashboardSummaryResponseDTO(BaseDTO):
     open_risk_count: int    # 확인 안 한 위험 알림
 
 
+# 1-1. 의사 메인 통계 - 라벨별 건수 (연령대, PHQ-9 중증도)
+class CountByLabelDTO(BaseDTO):
+    label: str
+    count: int
+
+
+# 1-1. 의사 메인 통계 - 주간 진료 건수
+class WeeklyVisitDTO(BaseDTO):
+    week_start: date    # 그 주 월요일 (KST)
+    count: int
+
+
+# 1-1. 의사 메인 통계 - 위험도별 환자 수
+class RiskGradeCountDTO(BaseDTO):
+    grade: Literal["high", "medium", "low", "none"]
+    count: int
+
+
+# 1-1. 의사 메인 통계 (프론트 DashboardStatsDTO와 이름을 맞춘다)
+# - dict 키는 alias 변환이 안 되므로 프론트 키(active, ended, improved, notImproved, female, male)를 그대로 쓴다.
+class DashboardStatsResponseDTO(BaseDTO):
+    patient_count: dict[str, int]          # {"active", "ended"} 담당 관계 수
+    risk_event_count_7d: int               # 최근 7일 위험 알림 (상태 무관)
+    phq9_change: dict[str, int]            # {"improved", "notImproved"} 직전 검사 대비, 측정 2회 이상 환자만
+    gender: dict[str, int]                 # {"female", "male"}
+    age_groups: list[CountByLabelDTO]      # 10대 ~ 60대+ (생년월일 없으면 제외)
+    weekly_visits: list[WeeklyVisitDTO]    # 이번 주 포함 최근 8주, 빈 주 0, 오래된 순
+    risk_distribution: list[RiskGradeCountDTO]  # 환자별 확인 안 한 알림 중 최고 등급, 없으면 none
+    phq9_severity: list[CountByLabelDTO]   # 환자별 최근 PHQ-9 severity (DB 값 그대로)
+
+
 # 2. 진료실
 class RoomResponseDTO(BaseDTO):
     id: int

@@ -129,6 +129,69 @@ class DoctorRepository:
         return result.scalar_one()
 
 
+    # 4-1. 내 담당 관계 수 (담당 중, 종료)
+    async def count_care_relations(self, doctor_id: int) -> tuple[int, int]:
+        query = select(
+            func.count().filter(CareRelation.ended_at.is_(None)),
+            func.count().filter(CareRelation.ended_at.is_not(None))
+        ).where(CareRelation.doctor_id == doctor_id)
+
+        active, ended = (await self.db.execute(query)).one()
+        return active, ended
+
+
+    # 4-2. since 이후 위험 알림 수 (담당 환자, 상태 무관)
+    async def count_risk_events_since(self, doctor_id: int, since: datetime) -> int:
+        query = select(func.count(RiskEvent.id)).where(
+            RiskEvent.user_id.in_(care_patient_ids(doctor_id)),
+            RiskEvent.created_at >= since
+        )
+        return (await self.db.execute(query)).scalar_one()
+
+
+    # 4-3. since 이후 주별 진료 완료 수 [(그 주 월요일, 건수)] (KST 주 기준, 담당 환자)
+    async def count_weekly_visits(self, doctor_id: int, since: datetime) -> list[tuple[date, int]]:
+        week = func.date_trunc("week", func.timezone("Asia/Seoul", Appointment.completed_at))
+        query = (
+            select(week, func.count())
+            .where(
+                Appointment.doctor_id == doctor_id,
+                Appointment.patient_id.in_(care_patient_ids(doctor_id)),
+                Appointment.status == AppointmentStatus.COMPLETED,
+                Appointment.completed_at >= since
+            )
+            .group_by(week)
+        )
+        return [(week_start.date(), count) for week_start, count in (await self.db.execute(query)).all()]
+
+
+    # 4-4. 환자별 최근 PHQ-9 2건 {patient_id: [최근, 직전]} (측정이 없는 환자는 없음)
+    async def find_latest_phq9(self, patient_ids: list[int]) -> dict[int, list[AssessmentResult]]:
+        if not patient_ids:
+            return {}
+
+        rank = func.row_number().over(
+            partition_by=AssessmentResult.user_id,
+            order_by=(AssessmentResult.assessed_at.desc(), AssessmentResult.id.desc())
+        ).label("rank")
+        ranked = (
+            select(AssessmentResult.id, rank)
+            .where(AssessmentResult.user_id.in_(patient_ids), AssessmentResult.instrument == Instrument.PHQ9)
+            .subquery()
+        )
+        query = (
+            select(AssessmentResult)
+            .join(ranked, ranked.c.id == AssessmentResult.id)
+            .where(ranked.c.rank <= 2)
+            .order_by(ranked.c.rank)
+        )
+
+        latest: dict[int, list[AssessmentResult]] = {}
+        for row in (await self.db.execute(query)).scalars().all():
+            latest.setdefault(row.user_id, []).append(row)
+        return latest
+
+
     # 5. 소속 병원의 사용 중인 진료실
     async def find_active_rooms(self, hospital_id: int) -> list[Room]:
         query = (

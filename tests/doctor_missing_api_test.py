@@ -122,6 +122,27 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
           s == 200 and row and row["requestMode"] == "direct" and row["isNewPatient"] is True and row["patient"]["id"] == users["patient_x"].id,
           (s, row))
 
+    # ===== 4·5. D: 의사 메인 통계 =====
+    # PHQ-9: p1은 시드에 12 -> 9 (개선), p2에 12 -> 18 (악화) 추가
+    await execute(
+        "INSERT INTO assessment_results (user_id, instrument, total_score, severity, source, assessed_at) VALUES "
+        "(:p, 'phq9', 12, 'moderate', 'self', now() - interval '2 days'), "
+        "(:p, 'phq9', 18, 'moderately_severe', 'self', now() - interval '1 day')", p=users["p2"].id)
+    s, d = await get("/doctor/dashboard/stats")
+    d = d or {}
+    check("4 D PHQ-9 변화 improved 1·notImproved 1", s == 200 and d.get("phq9Change") == {"improved": 1, "notImproved": 1}, (s, d.get("phq9Change")))
+    check("4 D 위험도 분포 4등급 (high 1·medium 1·low 0·none 1)",
+          d.get("riskDistribution") == [{"grade": "high", "count": 1}, {"grade": "medium", "count": 1},
+                                        {"grade": "low", "count": 0}, {"grade": "none", "count": 1}], d.get("riskDistribution"))
+    weeks = d.get("weeklyVisits") or []
+    check("4 D weeklyVisits 8개, 오래된 순, 완료 2건",
+          len(weeks) == 8 and weeks == sorted(weeks, key=lambda w: w["weekStart"]) and sum(w["count"] for w in weeks) == 2, weeks)
+    check("4 D 성별·중증도",
+          d.get("gender") == {"female": 2, "male": 1}
+          and d.get("phq9Severity") == [{"label": "mild", "count": 1}, {"label": "moderately_severe", "count": 1}],
+          (d.get("gender"), d.get("phq9Severity")))
+    check("5 D 담당 종료 1 -> patientCount.ended 1", d.get("patientCount") == {"active": 3, "ended": 1}, d.get("patientCount"))
+
 
 async def main() -> int:
     async with app.router.lifespan_context(app):

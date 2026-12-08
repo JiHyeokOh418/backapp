@@ -9,12 +9,17 @@ from app.enums.risk_event_enum import RiskEventLevel, RiskEventStatus
 from app.enums.risk_event_action_enum import RiskEventActionActorType
 from app.enums.common_enum import Instrument, EmotionType, ChecklistStatus
 from app.enums.message_enum import MessageRole, MessageInputType
+from app.enums.user_enum import UserGender
 from app.models.risk_event_model import RiskEvent
 from app.models.appointment_model import Appointment
 from app.models.message_model import Message
 from app.schema.doctor_schema import (
     DoctorMeResponseDTO,
     DashboardSummaryResponseDTO,
+    DashboardStatsResponseDTO,
+    CountByLabelDTO,
+    WeeklyVisitDTO,
+    RiskGradeCountDTO,
     RoomResponseDTO,
     DoctorPatientResponseDTO,
     DoctorPatientProfileResponseDTO,
@@ -68,6 +73,11 @@ KST = timezone(timedelta(hours=9)) # UTC+9
 
 # 환자 정렬용 위험 등급 순위 (알림 없음 = 0)
 RISK_RANK = {RiskEventLevel.HIGH: 3, RiskEventLevel.MEDIUM: 2, RiskEventLevel.LOW: 1}
+
+# 의사 메인 통계
+STATS_WEEKS = 8
+AGE_GROUP_LABELS = ["10대", "20대", "30대", "40대", "50대", "60대+"]   # frontapp/mocks/doctor/dashboard.mock.ts와 같게
+PHQ9_SEVERITY_ORDER = ["minimal", "mild", "moderate", "moderately_severe", "severe"]
 
 # 환자 목록 탭 -> 그날 예약 상태
 TAB_STATUS = {"waiting": AppointmentStatus.WAITING, "booked": AppointmentStatus.BOOKED}
@@ -298,6 +308,57 @@ class DoctorService:
             completed_count=completed_count,
             waiting_count=waiting_count,
             open_risk_count=open_risk_count
+        )
+
+
+    # 1-1. 의사 메인 통계
+    # - 성별·연령대: 담당 환자를 파이썬에서 센다. 연령대는 만 나이 10대 미만은 10대, 60세 이상은 60대+
+    # - 위험도 분포: 환자 목록과 같은 규칙(확인 안 한 알림 중 최고 등급), 알림 없으면 none. 4등급 모두 넣는다.
+    # - PHQ-9 변화: 직전 검사 대비 (결정 1). 최근 < 직전이면 improved, 아니면 notImproved
+    async def get_dashboard_stats(self, doctor_id: int) -> DashboardStatsResponseDTO:
+        now = datetime.now(KST)
+        patients = await self.repo.find_care_patients(doctor_id, None)
+        patient_ids = [patient.id for patient in patients]
+
+        active, ended = await self.repo.count_care_relations(doctor_id)
+        risk_event_count_7d = await self.repo.count_risk_events_since(doctor_id, now - timedelta(days=7))
+
+        # 주간 진료: 이번 주 월요일부터 거꾸로 8주
+        this_monday = today_kst() - timedelta(days=today_kst().weekday())
+        weeks = [this_monday - timedelta(weeks=i) for i in range(STATS_WEEKS - 1, -1, -1)]
+        visits = dict(await self.repo.count_weekly_visits(doctor_id, kst_day_range(weeks[0])[0]))
+
+        top_risks: dict[int, RiskEvent] = {}
+        for event in await self.repo.find_risk_events(doctor_id, RiskEventStatus.OPEN, patient_ids):
+            top_risks.setdefault(event.user_id, event)
+        grades = Counter(top_risks[p].level.value if p in top_risks else "none" for p in patient_ids)
+
+        phq9 = await self.repo.find_latest_phq9(patient_ids)
+        pairs = [rows for rows in phq9.values() if len(rows) == 2]
+        improved = sum(1 for latest, previous in pairs if latest.total_score < previous.total_score)
+        severities = Counter(rows[0].severity for rows in phq9.values())
+
+        ages = Counter(
+            AGE_GROUP_LABELS[min(max(age // 10, 1), 6) - 1]
+            for age in (age_of(patient.birth_date) for patient in patients) if age is not None
+        )
+        genders = Counter(patient.gender for patient in patients)
+
+        return DashboardStatsResponseDTO(
+            patient_count={"active": active, "ended": ended},
+            risk_event_count_7d=risk_event_count_7d,
+            phq9_change={"improved": improved, "notImproved": len(pairs) - improved},
+            gender={"female": genders[UserGender.FEMALE], "male": genders[UserGender.MALE]},
+            age_groups=[CountByLabelDTO(label=label, count=ages[label]) for label in AGE_GROUP_LABELS],
+            weekly_visits=[WeeklyVisitDTO(week_start=week, count=visits.get(week, 0)) for week in weeks],
+            risk_distribution=[RiskGradeCountDTO(grade=grade, count=grades[grade]) for grade in ("high", "medium", "low", "none")],
+            phq9_severity=[
+                CountByLabelDTO(label=label, count=count)
+                for label, count in sorted(
+                    severities.items(),
+                    key=lambda item: PHQ9_SEVERITY_ORDER.index(item[0]) if item[0] in PHQ9_SEVERITY_ORDER else len(PHQ9_SEVERITY_ORDER)
+                )
+            ]
         )
 
 
