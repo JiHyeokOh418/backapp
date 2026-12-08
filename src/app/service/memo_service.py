@@ -8,6 +8,7 @@ from app.schema.memo_schema import (
     MemoResponseDTO,
     MemoPatientResponseDTO,
     MemoListResponseDTO,
+    MemoSummaryDTO,
 )
 
 # 이 컬럼이 바뀌었을 때만 "수정됨"으로 본다. (고정/고정 해제는 수정이 아님)
@@ -65,6 +66,12 @@ class MemoService:
             )
 
         return memo
+
+
+    # 0. 담당 환자별 내 메모 요약
+    async def get_memo_summary(self, doctor_id: int) -> list[MemoSummaryDTO]:
+        rows = await self.repo.summarize_my_memos(doctor_id)
+        return [MemoSummaryDTO(patient_id=p, count=c, last_written_at=last) for p, c, last in rows]
 
 
     # 1. 메모 목록 (담당 의사 누구나 볼 수 있음)

@@ -7,6 +7,7 @@ from app.schema.memo_schema import (
     MemoUpdateDTO,
     MemoResponseDTO,
     MemoListResponseDTO,
+    MemoSummaryDTO,
 )
 from app.schema.common_schema import ApiResponseDTO
 from app.dependencie.auth_dependency import get_current_doctor
@@ -27,6 +28,26 @@ def error_example(description: str, detail: str) -> dict:
 NOT_IN_CHARGE = error_example("의사가 아니거나 담당 환자가 아님", "담당 환자가 아닙니다.")
 NOT_WRITER = error_example("의사가 아니거나 작성자가 아님", "작성자만 수정·삭제할 수 있습니다.")
 MEMO_NOT_FOUND = error_example("메모가 없거나 삭제됨", "메모가 존재하지 않습니다.")
+
+
+# 환자별 메모 요약 (내가 쓴 메모, 담당 환자만)
+@router.get(
+    "/memos/summary",
+    summary="담당 환자별 내 메모 수·마지막 작성일",
+    response_model=ApiResponseDTO[list[MemoSummaryDTO]],
+    responses={403: error_example("의사가 아님", "get_current_doctor 의사만 사용할 수 있습니다.")}
+)
+async def get_memo_summary(
+    current_doctor: UserClaimDTO = Depends(get_current_doctor),
+    memo_service: MemoService = Depends(get_memo_service)
+):
+    summary = await memo_service.get_memo_summary(current_doctor.id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="메모 요약 조회 완료",
+        data=summary
+    )
 
 
 # 메모 목록

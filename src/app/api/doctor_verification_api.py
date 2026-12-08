@@ -93,6 +93,34 @@ async def apply(
     )
 
 
+# 승인 대기 중 신청 수정 (D-04 "신청 수정")
+# - 요청 본문은 신청과 같다. 신청 종류(requestType)는 바꿀 수 없다 (400).
+# - 동의 기록은 다시 저장하지 않는다. licenseConsent는 신청과 같게 true여야 한다.
+@router.put(
+    "/verifications/me",
+    summary="승인 대기 중인 내 신청 수정",
+    response_model=ApiResponseDTO[DoctorVerificationResponseDTO],
+    responses={
+        400: error_example("신청 종류 변경 / 동의 없음 / 서류 키 오류", "신청 종류는 바꿀 수 없습니다."),
+        403: error_example("가입 필수 동의 없음", "CONSENT_REQUIRED 필수 동의가 필요합니다."),
+        404: error_example("신청 없음 / 병원 없음", "신청이 존재하지 않습니다."),
+        409: error_example("대기 중이 아님 / 이미 오너가 있는 병원", "승인 대기 중인 신청만 수정할 수 있습니다.")
+    }
+)
+async def update_my_verification(
+    verification: DoctorVerificationCreateDTO,
+    current_user: UserClaimDTO = Depends(require_signup_consents),
+    service: DoctorVerificationService = Depends(get_doctor_verification_service)
+):
+    updated = await service.update_pending(current_user, verification)
+
+    return ApiResponseDTO(
+        success=True,
+        message="신청 수정 완료",
+        data=updated
+    )
+
+
 # 서류 업로드 (D-03) -> 받은 fileKey를 승인 신청의 licenseFileUrl·employmentFileUrl로 보낸다.
 # - multipart/form-data: file(파일 1개), kind(license | employment)
 # - JPG·PNG·PDF, 10MB 이하. 승인 신청과 같게 가입 필수 동의를 마친 회원만 (신청 전이라 role은 patient)
