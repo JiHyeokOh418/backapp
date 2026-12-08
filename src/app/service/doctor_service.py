@@ -233,7 +233,12 @@ class DoctorService:
         return RiskEventResponseDTO(
             id=event.id,
             level=event.level,
-            patient=DoctorPatientBriefDTO(id=event.user_id, name=event.patient.name if event.patient else None),
+            patient=DoctorPatientBriefDTO(
+                id=event.user_id,
+                name=event.patient.name if event.patient else None,
+                gender=event.patient.gender if event.patient else None,
+                birth_date=event.patient.birth_date if event.patient else None
+            ),
             evidence=event.evidence,
             origin=event.origin,
             status=event.status,
@@ -254,7 +259,9 @@ class DoctorService:
             end_at=appointment.end_at,
             patient=DoctorPatientBriefDTO(
                 id=appointment.patient_id,
-                name=appointment.patient.name if appointment.patient else None
+                name=appointment.patient.name if appointment.patient else None,
+                gender=appointment.patient.gender if appointment.patient else None,
+                birth_date=appointment.patient.birth_date if appointment.patient else None
             ),
             visit_type=appointment.visit_type,
             kind=appointment.kind,
@@ -559,7 +566,12 @@ class DoctorService:
 
         return ChatSessionDetailResponseDTO(
             id=session.id,
-            patient=DoctorPatientBriefDTO(id=session.user_id, name=session.user.name if session.user else None),
+            patient=DoctorPatientBriefDTO(
+                id=session.user_id,
+                name=session.user.name if session.user else None,
+                gender=session.user.gender if session.user else None,
+                birth_date=session.user.birth_date if session.user else None
+            ),
             session_type=session.session_type,
             status=session.status,
             end_reason=session.end_reason,
@@ -637,7 +649,12 @@ class DoctorService:
 
         return RiskEventDetailResponseDTO(
             id=event.id,
-            patient=DoctorPatientBriefDTO(id=event.user_id, name=event.patient.name if event.patient else None),
+            patient=DoctorPatientBriefDTO(
+                id=event.user_id,
+                name=event.patient.name if event.patient else None,
+                gender=event.patient.gender if event.patient else None,
+                birth_date=event.patient.birth_date if event.patient else None
+            ),
             level=event.level,
             status=event.status,
             source=event.source,
@@ -863,7 +880,12 @@ class DoctorService:
         history = await self.repo.find_intake_sessions(patient_id, INTAKE_HISTORY_LIMIT)
 
         return IntakeResultResponseDTO(
-            patient=DoctorPatientBriefDTO(id=patient_id, name=user.name if user else None),
+            patient=DoctorPatientBriefDTO(
+                id=patient_id,
+                name=user.name if user else None,
+                gender=user.gender if user else None,
+                birth_date=user.birth_date if user else None
+            ),
             session_id=session.id,
             status=session.status,
             started_at=session.started_at,

@@ -24,6 +24,8 @@ KstDateTime = Annotated[datetime, PlainSerializer(lambda v: v.astimezone(KST), r
 class DoctorPatientBriefDTO(BaseDTO):
     id: int
     name: str | None = None
+    gender: UserGender | None = None
+    birth_date: date | None = None
 
 
 # 1. 상단 요약 바
