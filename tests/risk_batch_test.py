@@ -25,6 +25,7 @@ from app.models.chat_session_model import ChatSession  # noqa: E402
 from app.models.session_checklist_model import SessionChecklist  # noqa: E402
 from app.models.care_relation_model import CareRelation  # noqa: E402
 from app.models.assessment_result_model import AssessmentResult  # noqa: E402
+from app.models.risk_event_model import RiskEvent  # noqa: E402
 from app.enums.common_enum import Instrument, ChecklistStatus  # noqa: E402
 from app.enums.message_enum import MessageRole  # noqa: E402
 from app.schema.llm_schema import LlmReplyOutput  # noqa: E402
@@ -218,6 +219,41 @@ async def test_assessment_jump() -> None:
           second == 0 and rows == 1 and len(await batch_events(patient.id)) == 1, (second, rows))
 
 
+# 접속 기록(started_at)만 있는 지난 세션
+def past_session(user_id: int, started_at: datetime) -> ChatSession:
+    return ChatSession(user_id=user_id, status="ended", session_type="evening", scheduled_at=started_at,
+                       started_at=started_at, expires_at=started_at + timedelta(hours=1))
+
+
+# 상담 위험 기록 (message_id 없이)
+def chat_event(user_id: int, level: str, created_at: datetime) -> RiskEvent:
+    return RiskEvent(user_id=user_id, level=level, source="rule", origin="chat", status="open", created_at=created_at)
+
+
+# 10. 위험 이력 O + 마지막 접속 8일 전 -> inactive 1건 / 이력 X -> 0건
+async def test_inactive() -> None:
+    last = NOW - timedelta(days=8)
+    async with AsyncSessionLocal() as db:
+        risky = await make_patient_with_doctors(db, "inactive", 1)
+        calm = await make_user(db, "calm")
+        db.add_all([past_session(risky.id, last), past_session(calm.id, last),
+                    chat_event(risky.id, "medium", last + timedelta(minutes=5))])
+        await db.commit()
+
+    await run_batch()
+    flag = await scalar("SELECT trend_flag FROM daily_risk_scores WHERE user_id=:u", u=risky.id)
+    evidence = await scalar("SELECT evidence FROM risk_events WHERE user_id=:u AND origin='inactive'", u=risky.id)
+    check("10 이력 O·8일 미접속 -> inactive medium escalate 1건",
+          await batch_events(risky.id) == [("inactive", "medium", "inactive_7days", "escalate")], await batch_events(risky.id))
+    check("10 trend_flag inactive_7days, 근거 문구", flag == "inactive_7days" and evidence == "마지막 접속 12-01 (8일 전)",
+          (flag, evidence))
+    check("10 이력 X -> 0건", await batch_events(calm.id) == [], await batch_events(calm.id))
+
+    # 다음 날도 미접속: 마지막 접속 이후 기록이 있으니 다시 만들지 않는다.
+    await run_batch(NOW + timedelta(days=1))
+    check("10 다음 날 재경보 없음", len(await batch_events(risky.id)) == 1, await batch_events(risky.id))
+
+
 async def main() -> int:
     test_pure()
     await reset()
@@ -225,6 +261,7 @@ async def main() -> int:
         await test_phq_save()
         await test_rerun_and_lock()
         await test_assessment_jump()
+        await test_inactive()
     except Exception as e:
         import traceback
         traceback.print_exc()

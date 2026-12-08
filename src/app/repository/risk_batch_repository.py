@@ -125,7 +125,23 @@ class RiskBatchRepository:
         return (await self.db.execute(select(exists(query)))).scalar()
 
 
-    # 9. 저장 (flush까지만, commit은 service)
+    # 9. 마지막 접속 시각 (없으면 None)
+    async def find_last_started_at(self, user_id: int) -> datetime | None:
+        query = select(func.max(ChatSession.started_at)).where(ChatSession.user_id == user_id)
+        return (await self.db.execute(query)).scalar()
+
+
+    # 10. since 이후 medium 이상 위험 기록이 있는지 (출처 무관)
+    async def has_risk_history(self, user_id: int, since: datetime) -> bool:
+        query = select(RiskEvent.id).where(
+            RiskEvent.user_id == user_id,
+            RiskEvent.level.in_([RiskEventLevel.MEDIUM, RiskEventLevel.HIGH]),
+            RiskEvent.created_at >= since,
+        )
+        return (await self.db.execute(select(exists(query)))).scalar()
+
+
+    # 11. 저장 (flush까지만, commit은 service)
     async def create_daily_risk_score(self, **fields: Any) -> DailyRiskScore:
         row = DailyRiskScore(**fields)
         self.db.add(row)

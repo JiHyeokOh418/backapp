@@ -24,6 +24,11 @@ MODEL_VERSION = "rule-batch-v1"
 ASSESS_JUMP = 5                          # 판단-15 (5점은 임의)
 ASSESS_LOOKBACK = timedelta(days=3)      # 판단-15
 REPEAT_SUPPRESS_DAYS = 7                 # 같은 경보(출처·category) 억제, 임의
+INACTIVE_DAYS = 7                        # 판단-11
+RISK_HISTORY_DAYS = 30                   # 미접속 판정 대상: 이 기간 안 medium 이상 이력, 임의
+# 일 점수 trend_flag 우선순위 (finding의 category가 플래그 값과 같다)
+TREND_FLAG_PRIORITY = [DailyRiskScoreTrendFlag.INACTIVE_7DAYS, DailyRiskScoreTrendFlag.MEDIUM_3DAYS,
+                       DailyRiskScoreTrendFlag.RISING]
 MEDIUM_DUE = timedelta(hours=24)         # medium은 의사 확인 기한 24시간 (상담 위험과 같음)
 # 담당 의사 알림 문구 (출처별, 환자 원문은 넣지 않는다)
 NOTIFICATION_TEXT = {
@@ -97,11 +102,13 @@ class RiskBatchService:
             detail = {"filled": True}
 
         # 2-2. 판정 -> finding 목록 {"origin", "level", "category", "evidence", "origin_id", "action"}
-        findings = await self._check_assessment(user_id, now)
+        findings = await self._check_assessment(user_id, now) + await self._check_inactive(user_id, now)
+        categories = {finding["category"] for finding in findings}
+        trend_flag = next((flag for flag in TREND_FLAG_PRIORITY if flag.value in categories), DailyRiskScoreTrendFlag.NONE)
 
         row = await self.repo.create_daily_risk_score(
             user_id=user_id, base_date=base_start, score=score,
-            trend_flag=DailyRiskScoreTrendFlag.NONE, detail=detail, created_at=now,
+            trend_flag=trend_flag, detail=detail, created_at=now,
         )
 
         # 2-3. 추세·미접속은 일 점수 행을 근거(origin_id)로 단다.
@@ -124,6 +131,24 @@ class RiskBatchService:
                     "action": RiskEventActionAction.REVIEW,
                 })
         return findings
+
+
+    # 5. 장기 미접속 (판단-11): RISK_HISTORY_DAYS 안 위험 이력이 있고 마지막 접속(서비스 하루)이 INACTIVE_DAYS일 이상 전
+    # - 마지막 접속 이후 미접속 기록이 이미 있으면 만들지 않는다. (다시 접속하기 전까지 한 번만)
+    async def _check_inactive(self, user_id: int, now: datetime) -> list[dict]:
+        last = await self.repo.find_last_started_at(user_id)
+        if last is None:
+            return []
+        days = (service_day(now) - service_day(last)).days
+        if days < INACTIVE_DAYS or not await self.repo.has_risk_history(user_id, now - timedelta(days=RISK_HISTORY_DAYS)):
+            return []
+        if await self.repo.exists_event(user_id, RiskEventOrigin.INACTIVE, last):
+            return []
+        return [{
+            "origin": RiskEventOrigin.INACTIVE, "level": RiskEventLevel.MEDIUM, "category": "inactive_7days",
+            "evidence": f"마지막 접속 {last.astimezone(KST):%m-%d} ({days}일 전)", "origin_id": None,
+            "action": RiskEventActionAction.ESCALATE,
+        }]
 
 
     # 6. risk_event 1건 + 시스템 대응 1건 + 담당 의사마다 crisis 알림 (flush까지) -> 만들었으면 True
