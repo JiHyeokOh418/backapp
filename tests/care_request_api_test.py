@@ -449,6 +449,12 @@ async def run_stage4(send, u: dict, req3: int, winner: str, loser: str, winner_h
     req_status = await scalar("select status from care_requests where request_id = :r", r=req3)
     check("DB: 요청 booked", req_status == "booked", req_status)
 
+    # 진료 연결 첫 예약은 담당 관계 전이어도 의사 예약 목록·요약 숫자에 들어간다
+    s, d = await send("GET", f"/doctor/appointments?date={tomorrow}", who=winner)
+    check("의사 예약 목록: 진료 연결 첫 예약 포함", s == 200 and appointment_id in [x["appointmentId"] for x in d], d)
+    s, d = await send("GET", f"/doctor/dashboard/summary?date={tomorrow}", who=winner)
+    check("의사 요약: 진료 연결 첫 예약을 오늘 예약 수에 셈", s == 200 and d["todayCount"] == 1, d)
+
     s, d = await send("GET", "/care-requests/me/latest", who="p2")
     ap = d and d["appointment"]
     check("최근 요청(2-1): 예약 확정 후 booked + appointment 요약",
