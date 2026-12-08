@@ -153,7 +153,7 @@ async def get_rooms(
 async def get_patients(
     tab: Literal["all", "waiting", "booked"] = Query(default="all", description="all: 전체 / waiting: 대기 / booked: 예약"),
     date: date | None = Query(default=None, description="예약 기준 날짜 (없으면 오늘, KST)"),
-    q: str | None = Query(default=None, max_length=50, description="환자 이름 검색"),
+    q: str | None = Query(default=None, max_length=50, description="환자 이름 또는 내 병원 차트번호 검색 (부분 일치)"),
     current_doctor: UserClaimDTO = Depends(get_current_doctor),
     doctor_service: DoctorService = Depends(get_doctor_service)
 ):
