@@ -1,6 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import selectinload, joinedload
 from app.infrastructure.postgresql import get_postgresql_db
 from fastapi import Depends
 
@@ -83,10 +83,12 @@ class DoctorRepository:
         return result.scalar_one_or_none() is not None
 
 
-    # 2. 의사 프로필 (소속 병원 확인용)
+    # 2. 의사 프로필 (소속 병원 확인용, 사이드바용 이름·병원을 JOIN으로 같이 불러온다)
     async def find_doctor_profile(self, doctor_id: int) -> DoctorProfile | None:
         result = await self.db.execute(
-            select(DoctorProfile).where(DoctorProfile.user_id == doctor_id)
+            select(DoctorProfile)
+            .options(joinedload(DoctorProfile.user), joinedload(DoctorProfile.hospital))
+            .where(DoctorProfile.user_id == doctor_id)
         )
         return result.scalar_one_or_none()
 
@@ -127,6 +129,69 @@ class DoctorRepository:
         return result.scalar_one()
 
 
+    # 4-1. 내 담당 관계 수 (담당 중, 종료)
+    async def count_care_relations(self, doctor_id: int) -> tuple[int, int]:
+        query = select(
+            func.count().filter(CareRelation.ended_at.is_(None)),
+            func.count().filter(CareRelation.ended_at.is_not(None))
+        ).where(CareRelation.doctor_id == doctor_id)
+
+        active, ended = (await self.db.execute(query)).one()
+        return active, ended
+
+
+    # 4-2. since 이후 위험 알림 수 (담당 환자, 상태 무관)
+    async def count_risk_events_since(self, doctor_id: int, since: datetime) -> int:
+        query = select(func.count(RiskEvent.id)).where(
+            RiskEvent.user_id.in_(care_patient_ids(doctor_id)),
+            RiskEvent.created_at >= since
+        )
+        return (await self.db.execute(query)).scalar_one()
+
+
+    # 4-3. since 이후 주별 진료 완료 수 [(그 주 월요일, 건수)] (KST 주 기준, 담당 환자)
+    async def count_weekly_visits(self, doctor_id: int, since: datetime) -> list[tuple[date, int]]:
+        week = func.date_trunc("week", func.timezone("Asia/Seoul", Appointment.completed_at))
+        query = (
+            select(week, func.count())
+            .where(
+                Appointment.doctor_id == doctor_id,
+                Appointment.patient_id.in_(care_patient_ids(doctor_id)),
+                Appointment.status == AppointmentStatus.COMPLETED,
+                Appointment.completed_at >= since
+            )
+            .group_by(week)
+        )
+        return [(week_start.date(), count) for week_start, count in (await self.db.execute(query)).all()]
+
+
+    # 4-4. 환자별 최근 PHQ-9 2건 {patient_id: [최근, 직전]} (측정이 없는 환자는 없음)
+    async def find_latest_phq9(self, patient_ids: list[int]) -> dict[int, list[AssessmentResult]]:
+        if not patient_ids:
+            return {}
+
+        rank = func.row_number().over(
+            partition_by=AssessmentResult.user_id,
+            order_by=(AssessmentResult.assessed_at.desc(), AssessmentResult.id.desc())
+        ).label("rank")
+        ranked = (
+            select(AssessmentResult.id, rank)
+            .where(AssessmentResult.user_id.in_(patient_ids), AssessmentResult.instrument == Instrument.PHQ9)
+            .subquery()
+        )
+        query = (
+            select(AssessmentResult)
+            .join(ranked, ranked.c.id == AssessmentResult.id)
+            .where(ranked.c.rank <= 2)
+            .order_by(ranked.c.rank)
+        )
+
+        latest: dict[int, list[AssessmentResult]] = {}
+        for row in (await self.db.execute(query)).scalars().all():
+            latest.setdefault(row.user_id, []).append(row)
+        return latest
+
+
     # 5. 소속 병원의 사용 중인 진료실
     async def find_active_rooms(self, hospital_id: int) -> list[Room]:
         query = (
@@ -161,9 +226,11 @@ class DoctorRepository:
 
     # 7. 그날 내 예약 (취소 제외, 시각순)
     # - patient_ids를 주면 그 환자들 것만
+    # - include_cancelled=True면 취소도 포함 (월 목록)
     # - 환자 이름이 필요하므로 patient 관계를 selectinload로 미리 불러온다.
     async def find_appointments(
-        self, doctor_id: int, start: datetime, end: datetime, patient_ids: list[int] | None = None
+        self, doctor_id: int, start: datetime, end: datetime, patient_ids: list[int] | None = None,
+        include_cancelled: bool = False
     ) -> list[Appointment]:
         query = (
             select(Appointment)
@@ -171,12 +238,14 @@ class DoctorRepository:
             .where(
                 Appointment.doctor_id == doctor_id,
                 Appointment.patient_id.in_(care_patient_ids(doctor_id)),
-                Appointment.status != AppointmentStatus.CANCELLED,
                 Appointment.scheduled_at >= start,
                 Appointment.scheduled_at < end
             )
             .order_by(Appointment.scheduled_at, Appointment.appointment_id)
         )
+
+        if not include_cancelled:
+            query = query.where(Appointment.status != AppointmentStatus.CANCELLED)
 
         if patient_ids is not None:
             query = query.where(Appointment.patient_id.in_(patient_ids))
@@ -187,18 +256,19 @@ class DoctorRepository:
 
     # 8. 위험 알림 목록 (담당 환자, 등급 높은 순 -> 최신순)
     # - patient_ids를 주면 그 환자들 것만
+    # - status가 None이면 모든 상태
     async def find_risk_events(
-        self, doctor_id: int, status: RiskEventStatus, patient_ids: list[int] | None = None
+        self, doctor_id: int, status: RiskEventStatus | None, patient_ids: list[int] | None = None
     ) -> list[RiskEvent]:
         query = (
             select(RiskEvent)
             .options(selectinload(RiskEvent.patient))
-            .where(
-                RiskEvent.status == status,
-                RiskEvent.user_id.in_(care_patient_ids(doctor_id))
-            )
+            .where(RiskEvent.user_id.in_(care_patient_ids(doctor_id)))
             .order_by(RISK_LEVEL_ORDER.desc(), RiskEvent.created_at.desc(), RiskEvent.id.desc())
         )
+
+        if status is not None:
+            query = query.where(RiskEvent.status == status)
 
         if patient_ids is not None:
             query = query.where(RiskEvent.user_id.in_(patient_ids))
@@ -693,6 +763,46 @@ class DoctorRepository:
 
         result = await self.db.execute(query)
         return result.scalar_one_or_none()
+
+
+    # 17-2. 환자들의 내 병원 차트번호 {patient_id: chart_no} (환자마다 가장 먼저 만든 차트)
+    async def find_chart_nos(self, patient_ids: list[int], hospital_id: int) -> dict[int, str]:
+        query = (
+            select(PatientChart.patient_id, PatientChart.chart_no)
+            .where(PatientChart.patient_id.in_(patient_ids), PatientChart.hospital_id == hospital_id)
+            .order_by(PatientChart.id.desc())
+        )
+        # 최신 -> 오래된 순으로 덮어써서 가장 먼저 만든 차트가 남는다.
+        return dict((await self.db.execute(query)).all())
+
+
+    # 17-3. 환자별 (마지막 진료 완료 시각, 지금 이후 가장 이른 예약됨·대기 예약 시각) - 내 예약
+    async def find_visit_times(
+        self, doctor_id: int, patient_ids: list[int], now: datetime
+    ) -> dict[int, tuple[datetime | None, datetime | None]]:
+        query = (
+            select(
+                Appointment.patient_id,
+                func.max(Appointment.completed_at).filter(Appointment.status == AppointmentStatus.COMPLETED),
+                func.min(Appointment.scheduled_at).filter(
+                    Appointment.status.in_((AppointmentStatus.BOOKED, AppointmentStatus.WAITING)),
+                    Appointment.scheduled_at > now
+                )
+            )
+            .where(Appointment.doctor_id == doctor_id, Appointment.patient_id.in_(patient_ids))
+            .group_by(Appointment.patient_id)
+        )
+        return {patient_id: (last, upcoming) for patient_id, last, upcoming in (await self.db.execute(query)).all()}
+
+
+    # 17-4. since 이후 환자별 AI 상담 접속 수 (started_at 기준)
+    async def count_chat_sessions_since(self, patient_ids: list[int], since: datetime) -> dict[int, int]:
+        query = (
+            select(ChatSession.user_id, func.count())
+            .where(ChatSession.user_id.in_(patient_ids), ChatSession.started_at >= since)
+            .group_by(ChatSession.user_id)
+        )
+        return dict((await self.db.execute(query)).all())
 
 
     # ===== F-07 예약 일정 팝업 =====

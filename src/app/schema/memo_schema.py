@@ -6,6 +6,17 @@ from app.schema.common_schema import BaseDTO
 KST = timezone(timedelta(hours=9)) # UTC+9
 
 
+# 환자별 메모 요약 (GET /doctor/memos/summary, 환자 목록 메모 아이콘용)
+class MemoSummaryDTO(BaseDTO):
+    patient_id: int
+    count: int
+    last_written_at: datetime    # 마지막 작성 시각 (KST)
+
+    @field_serializer("last_written_at")
+    def to_kst(self, value: datetime) -> datetime:
+        return value.astimezone(KST)
+
+
 # 메모 작성 요청
 class MemoCreateDTO(BaseDTO):
     category: DoctorMemoCategory

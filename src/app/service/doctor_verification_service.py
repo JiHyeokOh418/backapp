@@ -109,7 +109,42 @@ class DoctorVerificationService:
     # - 일반 신청(doctor)은 오너가 없는 병원이어도 받는다 (오너가 생기면 그 오너의 승인 목록에 나타난다).
     async def apply(self, current_user: UserClaimDTO, verification: DoctorVerificationCreateDTO) -> DoctorVerificationResponseDTO:
         now = datetime.now(KST)
+        await self._check_application(current_user, verification)
+        is_owner_request = verification.request_type == VerificationRequestType.OWNER
 
+        pending_conflict = HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="승인 대기 중인 신청이 이미 있습니다."
+        )
+        if await self.repo.exists_pending(current_user.id):
+            raise pending_conflict
+
+        try:
+            # license_consent·request_type·employment_file_url은 doctor_verifications 컬럼이 아니므로 신청 데이터에서 뺀다.
+            consent_row = {
+                "consent_type": ConsentType.DOCTOR_LICENSE,
+                "version": CONSENT_POLICIES[ConsentType.DOCTOR_LICENSE]["version"],
+                "agreed": True,
+                "created_at": now
+            }
+            verification_id = await self.repo.create_verification(
+                current_user.id,
+                verification.model_dump(exclude={"license_consent", "request_type", "employment_file_url"}),
+                consent_row,
+                employment_file_url=verification.employment_file_url if is_owner_request else None
+            )
+        except IntegrityError:
+            # 동시에 두 번 신청한 경우 (pending 부분 유니크 인덱스)
+            raise pending_conflict
+
+        created = await self.repo.find_verification_by_id(verification_id)
+        return self._to_response(created)
+
+
+    # 2-0. 신청·수정 공통 검사 (순서대로)
+    # - 동의 없음 400, 오너인데 재직증명서 없음 400, 서류 키가 내 업로드 키가 아님 400,
+    #   이미 의사 409, 병원 없음 404, 오너 신청인데 이미 오너 있는 병원 409
+    async def _check_application(self, current_user: UserClaimDTO, verification: DoctorVerificationCreateDTO) -> None:
         if verification.license_consent is not True:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -146,33 +181,47 @@ class DoctorVerificationService:
                 detail="이미 오너가 있는 병원입니다."
             )
 
-        pending_conflict = HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="승인 대기 중인 신청이 이미 있습니다."
-        )
-        if await self.repo.exists_pending(current_user.id):
-            raise pending_conflict
 
-        try:
-            # license_consent·request_type·employment_file_url은 doctor_verifications 컬럼이 아니므로 신청 데이터에서 뺀다.
-            consent_row = {
-                "consent_type": ConsentType.DOCTOR_LICENSE,
-                "version": CONSENT_POLICIES[ConsentType.DOCTOR_LICENSE]["version"],
-                "agreed": True,
-                "created_at": now
-            }
-            verification_id = await self.repo.create_verification(
-                current_user.id,
-                verification.model_dump(exclude={"license_consent", "request_type", "employment_file_url"}),
-                consent_row,
-                employment_file_url=verification.employment_file_url if is_owner_request else None
+    # 2-2. 승인 대기 중 신청 수정 (PUT /doctor/verifications/me)
+    # - 내 최신 신청이 없으면 404, 대기(pending)가 아니면 409, 신청 종류(일반·오너)를 바꾸면 400 (결정 4)
+    # - 검사는 신청과 같다 (_check_application). 동의(user_consents)는 다시 저장하지 않는다.
+    # - status='pending' 조건으로 UPDATE해서 그사이 승인·반려됐으면 409
+    async def update_pending(
+        self, current_user: UserClaimDTO, verification: DoctorVerificationCreateDTO
+    ) -> DoctorVerificationResponseDTO:
+        latest = await self.repo.find_latest_verification(current_user.id)
+        if not latest:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="신청이 존재하지 않습니다."
             )
-        except IntegrityError:
-            # 동시에 두 번 신청한 경우 (pending 부분 유니크 인덱스)
-            raise pending_conflict
 
-        created = await self.repo.find_verification_by_id(verification_id)
-        return self._to_response(created)
+        not_pending = HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="승인 대기 중인 신청만 수정할 수 있습니다."
+        )
+        current, employment_file_url = latest
+        if current.status != DoctorVerificationStatus.PENDING:
+            raise not_pending
+
+        current_type = VerificationRequestType.OWNER if employment_file_url is not None else VerificationRequestType.DOCTOR
+        if verification.request_type != current_type:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="신청 종류는 바꿀 수 없습니다."
+            )
+
+        await self._check_application(current_user, verification)
+
+        updated = await self.repo.update_pending_verification(
+            current.id,
+            verification.model_dump(exclude={"license_consent", "request_type", "employment_file_url"}),
+            employment_file_url=verification.employment_file_url if current_type == VerificationRequestType.OWNER else None
+        )
+        if not updated:
+            raise not_pending
+
+        return self._to_response(await self.repo.find_verification_by_id(current.id))
 
 
     # 2-1. 서류 업로드 -> S3 키 (승인 신청 때 licenseFileUrl·employmentFileUrl로 보낸다)
