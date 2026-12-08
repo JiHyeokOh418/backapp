@@ -23,6 +23,7 @@ from app.dependencie.patient_dependency import require_app_patient
 from app.service.schedule_reminder_service import run_schedule_reminder_loop
 from app.service.care_request_service import run_care_request_expire_loop
 from app.service.llm_service import run_daily_session_loop
+from app.service.risk_batch_service import run_risk_batch_loop
 from app.seed.base_data import run_startup_seed
 
 load_dotenv()
@@ -92,6 +93,7 @@ async def lifespan(app: FastAPI):
                     asyncio.create_task(run_schedule_reminder_loop(AsyncSessionLocal)),
                     asyncio.create_task(run_care_request_expire_loop(AsyncSessionLocal)),
                     asyncio.create_task(run_daily_session_loop(AsyncSessionLocal)),
+                    asyncio.create_task(run_risk_batch_loop(AsyncSessionLocal)),
                 ]
                 try:
                     yield

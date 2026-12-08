@@ -28,9 +28,15 @@ from app.enums.message_enum import MessageRole  # noqa: E402
 from app.schema.llm_schema import LlmReplyOutput  # noqa: E402
 from app.repository.llm_repository import LlmRepository  # noqa: E402
 from app.service.llm_service import LlmService, PHQ_CHECKLIST_ITEM_IDS, phq9_severity, phq9_total  # noqa: E402
+from app.enums.risk_event_enum import RiskEventLevel as L  # noqa: E402
+from app.repository.risk_batch_repository import RiskBatchRepository, RISK_BATCH_LOCK_KEY  # noqa: E402
+from app.service.risk_batch_service import RiskBatchService, day_score  # noqa: E402
 
 KST = timezone(timedelta(hours=9))
 EMAIL_DOMAIN = "@riskbatch.test"
+NOW = datetime(2026, 12, 9, 10, 0, tzinfo=KST)   # 배치 기준일(어제 서비스 하루) = 12-08
+BASE = datetime(2026, 12, 8, 4, 0, tzinfo=KST)   # 12-08 서비스 하루 시작
+test_patient_ids: set[int] = set()
 engine.echo = False
 
 results: list[tuple[str, bool, str]] = []
@@ -68,13 +74,41 @@ def test_pure() -> None:
     check("2 phq9_total PHQ 없음 None", phq9_total(no_phq) is None, phq9_total(no_phq))
     check("2 phq9_total 시드 int 형식", phq9_total(seed_int) == 9, phq9_total(seed_int))
 
+    # 3. 일 점수
+    check("3 day_score([]) == 0", day_score([]) == 0, day_score([]))
+    check("3 day_score([HIGH]) == 100", day_score([L.HIGH]) == 100, day_score([L.HIGH]))
+    check("3 day_score([MEDIUM, LOW, LOW]) == 70", day_score([L.MEDIUM, L.LOW, L.LOW]) == 70, day_score([L.MEDIUM, L.LOW, L.LOW]))
+    check("3 day_score 상한 100", day_score([L.HIGH, L.MEDIUM, L.LOW]) == 100, day_score([L.HIGH, L.MEDIUM, L.LOW]))
+
 
 # ===== 테스트 데이터 =====
 async def make_user(db, key: str, role: str = "patient") -> User:
     user = User(email=f"{key}{EMAIL_DOMAIN}", name=key, role=role, social_provider="google", social_id=f"riskbatch-{key}")
     db.add(user)
     await db.flush()
+    if role == "patient":
+        test_patient_ids.add(user.id)
     return user
+
+
+# 배치 대상을 테스트 환자로만 좁힌다.
+_find_targets = RiskBatchRepository.find_target_patient_ids
+
+
+async def _test_targets(self, base_start):
+    return [u for u in await _find_targets(self, base_start) if u in test_patient_ids]
+
+
+RiskBatchRepository.find_target_patient_ids = _test_targets
+
+
+async def run_batch(now: datetime = NOW):
+    async with AsyncSessionLocal() as db:
+        return await RiskBatchService(RiskBatchRepository(db), LlmRepository(db)).run(now)
+
+
+async def count(sql: str, **params) -> int:
+    return await scalar(f"SELECT count(*) FROM {sql}", **params)
 
 
 async def reset() -> None:
@@ -113,11 +147,31 @@ async def test_phq_save() -> None:
           row == {"n": 1, "total": 18, "sev": "moderately_severe", "src": "self"}, row)
 
 
+# 8. 같은 now로 두 번 -> 두 번째 0건, 일 점수 1행 / 11. 다른 연결이 잠금을 쥐면 None, 아무것도 안 씀
+async def test_rerun_and_lock() -> None:
+    async with AsyncSessionLocal() as db:
+        patient = await make_user(db, "rerun")
+        await db.commit()
+
+    async with AsyncSessionLocal() as holder:
+        await holder.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": RISK_BATCH_LOCK_KEY})
+        locked = await run_batch()
+        await holder.rollback()
+    rows = await count("daily_risk_scores WHERE user_id=:u", u=patient.id)
+    check("11 잠금 중 run -> None, 아무것도 안 씀", locked is None and rows == 0, (locked, rows))
+
+    await run_batch()
+    second = await run_batch()
+    rows = await count("daily_risk_scores WHERE user_id=:u AND base_date=:b", u=patient.id, b=BASE)
+    check("8 두 번째 run 0건, 일 점수 1행", second == 0 and rows == 1, (second, rows))
+
+
 async def main() -> int:
     test_pure()
     await reset()
     try:
         await test_phq_save()
+        await test_rerun_and_lock()
     except Exception as e:
         import traceback
         traceback.print_exc()
