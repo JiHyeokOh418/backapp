@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from datetime import datetime, timedelta
+from statistics import mean
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -24,6 +25,8 @@ MODEL_VERSION = "rule-batch-v1"
 ASSESS_JUMP = 5                          # 판단-15 (5점은 임의)
 ASSESS_LOOKBACK = timedelta(days=3)      # 판단-15
 REPEAT_SUPPRESS_DAYS = 7                 # 같은 경보(출처·category) 억제, 임의
+TREND_MEAN_DIFF = 10                     # 판단-04: 최근 7일 평균 - 직전 7일 평균, 2일 연속
+MEDIUM_STREAK_DAYS = 3                   # 판단-10
 INACTIVE_DAYS = 7                        # 판단-11
 RISK_HISTORY_DAYS = 30                   # 미접속 판정 대상: 이 기간 안 medium 이상 이력, 임의
 # 일 점수 trend_flag 우선순위 (finding의 category가 플래그 값과 같다)
@@ -48,6 +51,22 @@ def day_score(levels: list[RiskEventLevel]) -> int:
 # 2. 자가검사 급상승: 직전 대비 ASSESS_JUMP점 이상 (순수 함수)
 def is_jump(prev_total: int, total: int) -> bool:
     return total - prev_total >= ASSESS_JUMP
+
+
+# 3. 추세: 최근 7일 평균 - 직전 7일 평균 (14개 미만이면 None, 순수 함수)
+# ponytail: 빠진 날(배치가 안 돈 날)은 메우지 않고 있는 행만 센다.
+def mean_diff(scores: list[float]) -> float | None:
+    if len(scores) < 14:
+        return None
+    return mean(scores[-7:]) - mean(scores[-14:-7])
+
+
+# 4. 최근 MEDIUM_STREAK_DAYS일 모두 medium 이상 상담 위험 기록이 있는지 (levels_by_day: 날짜순 하루별 등급 목록, 순수 함수)
+def medium_streak(levels_by_day: list[list[RiskEventLevel]]) -> bool:
+    recent = levels_by_day[-MEDIUM_STREAK_DAYS:]
+    return len(recent) == MEDIUM_STREAK_DAYS and all(
+        any(level in (RiskEventLevel.MEDIUM, RiskEventLevel.HIGH) for level in day) for day in recent
+    )
 
 
 # 위험 감지 배치
@@ -89,11 +108,17 @@ class RiskBatchService:
         await self.llm_repo.lock_user_risk(user_id)
         base_start, base_end = service_day_range(base_date)
 
-        # 2-1. 일 점수: 접속이 없는 날은 직전 점수를 이어 쓴다.
+        # 2-1. 최근 MEDIUM_STREAK_DAYS일 상담 위험 등급 (하루별)
+        streak_start = base_start - timedelta(days=MEDIUM_STREAK_DAYS - 1)
+        levels_by_day: dict = {base_date - timedelta(days=i): [] for i in range(MEDIUM_STREAK_DAYS - 1, -1, -1)}
+        for created_at, level in await self.repo.find_chat_levels(user_id, streak_start, base_end):
+            levels_by_day[service_day(created_at)].append(level)
+
+        # 2-2. 일 점수: 접속이 없는 날은 직전 점수를 이어 쓴다.
         prev_scores = await self.repo.find_recent_scores(user_id, base_start - timedelta(days=SCORE_HISTORY_DAYS))
         started = await self.repo.find_started_at(user_id, base_start, base_end)
         if started:
-            levels = [level for _, level in await self.repo.find_chat_levels(user_id, base_start, base_end)]
+            levels = levels_by_day[base_date]
             score = day_score(levels)
             detail = {"max_level": max(levels, key=LEVEL_POINT.get).value if levels else None,
                       "count": len(levels), "sessions": len(started)}
@@ -101,8 +126,19 @@ class RiskBatchService:
             score = float(prev_scores[-1].score) if prev_scores else 0
             detail = {"filled": True}
 
-        # 2-2. 판정 -> finding 목록 {"origin", "level", "category", "evidence", "origin_id", "action"}
-        findings = await self._check_assessment(user_id, now) + await self._check_inactive(user_id, now)
+        # 2-3. 7일 평균 변화: 오늘 값은 detail에 남겨 다음 날 "2일 연속" 판정에 쓴다.
+        diff = mean_diff([float(s.score) for s in prev_scores] + [score])
+        if diff is not None:
+            detail["mean_diff"] = round(diff, 2)
+        yesterday = prev_scores[-1] if prev_scores and prev_scores[-1].base_date == base_start - timedelta(days=1) else None
+        prev_diff = (yesterday.detail or {}).get("mean_diff") if yesterday else None
+
+        # 2-4. 판정 -> finding 목록 {"origin", "level", "category", "evidence", "origin_id", "action"}
+        findings = (
+            await self._check_assessment(user_id, now)
+            + self._check_trend(diff, prev_diff, list(levels_by_day.values()))
+            + await self._check_inactive(user_id, now)
+        )
         categories = {finding["category"] for finding in findings}
         trend_flag = next((flag for flag in TREND_FLAG_PRIORITY if flag.value in categories), DailyRiskScoreTrendFlag.NONE)
 
@@ -111,7 +147,7 @@ class RiskBatchService:
             trend_flag=trend_flag, detail=detail, created_at=now,
         )
 
-        # 2-3. 추세·미접속은 일 점수 행을 근거(origin_id)로 단다.
+        # 2-5. 추세·미접속은 일 점수 행을 근거(origin_id)로 단다.
         created = 0
         for finding in findings:
             finding["origin_id"] = finding["origin_id"] or row.id
@@ -130,6 +166,27 @@ class RiskBatchService:
                     "evidence": f"PHQ-9 {prev.total_score} → {result.total_score}점", "origin_id": result.id,
                     "action": RiskEventActionAction.REVIEW,
                 })
+        return findings
+
+
+    # 4. 추세 악화 (판단-10·04)
+    # - medium 이상 MEDIUM_STREAK_DAYS일 연속 -> high + escalate
+    # - 7일 평균 변화가 오늘과 전날 모두 TREND_MEAN_DIFF 이상 -> medium + review
+    @staticmethod
+    def _check_trend(diff: float | None, prev_diff: float | None, levels_by_day: list[list[RiskEventLevel]]) -> list[dict]:
+        findings = []
+        if medium_streak(levels_by_day):
+            findings.append({
+                "origin": RiskEventOrigin.TREND, "level": RiskEventLevel.HIGH, "category": "medium_3days",
+                "evidence": f"상담 위험 medium 이상 {MEDIUM_STREAK_DAYS}일 연속", "origin_id": None,
+                "action": RiskEventActionAction.ESCALATE,
+            })
+        if diff is not None and prev_diff is not None and min(diff, prev_diff) >= TREND_MEAN_DIFF:
+            findings.append({
+                "origin": RiskEventOrigin.TREND, "level": RiskEventLevel.MEDIUM, "category": "rising",
+                "evidence": f"7일 평균 일 점수 {diff:+.1f}점 (2일 연속 +{TREND_MEAN_DIFF} 이상)", "origin_id": None,
+                "action": RiskEventActionAction.REVIEW,
+            })
         return findings
 
 

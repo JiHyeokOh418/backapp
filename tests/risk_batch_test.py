@@ -33,7 +33,7 @@ from app.repository.llm_repository import LlmRepository  # noqa: E402
 from app.service.llm_service import LlmService, PHQ_CHECKLIST_ITEM_IDS, phq9_severity, phq9_total  # noqa: E402
 from app.enums.risk_event_enum import RiskEventLevel as L  # noqa: E402
 from app.repository.risk_batch_repository import RiskBatchRepository, RISK_BATCH_LOCK_KEY  # noqa: E402
-from app.service.risk_batch_service import RiskBatchService, day_score, is_jump  # noqa: E402
+from app.service.risk_batch_service import RiskBatchService, day_score, is_jump, mean_diff  # noqa: E402
 
 KST = timezone(timedelta(hours=9))
 EMAIL_DOMAIN = "@riskbatch.test"
@@ -85,6 +85,13 @@ def test_pure() -> None:
 
     # 4. 자가검사 급상승
     check("4 is_jump(11,15) False / (11,16) True", not is_jump(11, 15) and is_jump(11, 16))
+
+    # 5. 7일 평균 변화
+    check("5 mean_diff 13개 None", mean_diff([50] * 13) is None, mean_diff([50] * 13))
+    check("5 mean_diff 직전 50·최근 60 -> 10", mean_diff([50] * 7 + [60] * 7) == 10, mean_diff([50] * 7 + [60] * 7))
+    rising = [f["category"] for f in RiskBatchService._check_trend(12, 10, [[], [], []])]
+    one_day = RiskBatchService._check_trend(12, 9.9, [[], [], []])
+    check("5 2일 연속 +10 -> rising, 하루만이면 없음", rising == ["rising"] and one_day == [], (rising, one_day))
 
 
 # ===== 테스트 데이터 =====
@@ -254,6 +261,23 @@ async def test_inactive() -> None:
     check("10 다음 날 재경보 없음", len(await batch_events(risky.id)) == 1, await batch_events(risky.id))
 
 
+# 9. medium 상담 위험 3일 연속 -> trend high medium_3days + escalate
+async def test_medium_streak() -> None:
+    async with AsyncSessionLocal() as db:
+        patient = await make_patient_with_doctors(db, "streak", 1)
+        for days_ago in (2, 1, 0):
+            at = BASE - timedelta(days=days_ago) + timedelta(hours=10)
+            db.add_all([past_session(patient.id, at), chat_event(patient.id, "medium", at + timedelta(minutes=5))])
+        await db.commit()
+
+    await run_batch()
+    score = await scalar("SELECT json_build_object('score', score, 'flag', trend_flag) FROM daily_risk_scores "
+                         "WHERE user_id=:u", u=patient.id)
+    check("9 3일 연속 medium -> trend high medium_3days escalate",
+          await batch_events(patient.id) == [("trend", "high", "medium_3days", "escalate")], await batch_events(patient.id))
+    check("9 일 점수 60, trend_flag medium_3days", score == {"score": 60, "flag": "medium_3days"}, score)
+
+
 async def main() -> int:
     test_pure()
     await reset()
@@ -262,6 +286,7 @@ async def main() -> int:
         await test_rerun_and_lock()
         await test_assessment_jump()
         await test_inactive()
+        await test_medium_streak()
     except Exception as e:
         import traceback
         traceback.print_exc()
