@@ -101,6 +101,8 @@ class HospitalCareRequestDTO(BaseDTO):
     expires_at: KstDateTime                     # sent_at + 응답 제한 시간
     responded_at: KstDateTime | None
     patient: DoctorPatientBriefDTO | None = None
+    request_mode: CareRequestMode               # nearby: 근처 병원 / direct: 병원 지정
+    is_new_patient: bool | None = None          # 연결 후에만: 우리 병원 진료 완료 0회면 True. 연결 전 null (결정-50)
 
 
 # 가능·불가 응답 (POST /doctor/care-requests/{request_id}/respond)

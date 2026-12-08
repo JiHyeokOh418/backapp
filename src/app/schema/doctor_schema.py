@@ -24,6 +24,15 @@ KstDateTime = Annotated[datetime, PlainSerializer(lambda v: v.astimezone(KST), r
 class DoctorPatientBriefDTO(BaseDTO):
     id: int
     name: str | None = None
+    gender: UserGender | None = None
+    birth_date: date | None = None
+
+
+# 0. 내 정보 (사이드바)
+class DoctorMeResponseDTO(BaseDTO):
+    name: str | None = None
+    specialty: str | None = None         # doctor_profiles.specialty
+    hospital_name: str | None = None     # hospitals.name
 
 
 # 1. 상단 요약 바
@@ -33,6 +42,37 @@ class DashboardSummaryResponseDTO(BaseDTO):
     completed_count: int    # 진료 완료
     waiting_count: int      # 대기 중
     open_risk_count: int    # 확인 안 한 위험 알림
+
+
+# 1-1. 의사 메인 통계 - 라벨별 건수 (연령대, PHQ-9 중증도)
+class CountByLabelDTO(BaseDTO):
+    label: str
+    count: int
+
+
+# 1-1. 의사 메인 통계 - 주간 진료 건수
+class WeeklyVisitDTO(BaseDTO):
+    week_start: date    # 그 주 월요일 (KST)
+    count: int
+
+
+# 1-1. 의사 메인 통계 - 위험도별 환자 수
+class RiskGradeCountDTO(BaseDTO):
+    grade: Literal["high", "medium", "low", "none"]
+    count: int
+
+
+# 1-1. 의사 메인 통계 (프론트 DashboardStatsDTO와 이름을 맞춘다)
+# - dict 키는 alias 변환이 안 되므로 프론트 키(active, ended, improved, notImproved, female, male)를 그대로 쓴다.
+class DashboardStatsResponseDTO(BaseDTO):
+    patient_count: dict[str, int]          # {"active", "ended"} 담당 관계 수
+    risk_event_count_7d: int = Field(alias="riskEventCount7d")  # 최근 7일 위험 알림 (상태 무관). to_camel은 7D로 바꿔서 직접 지정
+    phq9_change: dict[str, int]            # {"improved", "notImproved"} 직전 검사 대비, 측정 2회 이상 환자만
+    gender: dict[str, int]                 # {"female", "male"}
+    age_groups: list[CountByLabelDTO]      # 10대 ~ 60대+ (생년월일 없으면 제외)
+    weekly_visits: list[WeeklyVisitDTO]    # 이번 주 포함 최근 8주, 빈 주 0, 오래된 순
+    risk_distribution: list[RiskGradeCountDTO]  # 환자별 확인 안 한 알림 중 최고 등급, 없으면 none
+    phq9_severity: list[CountByLabelDTO]   # 환자별 최근 PHQ-9 severity (DB 값 그대로)
 
 
 # 2. 진료실
@@ -57,6 +97,14 @@ class DoctorPatientResponseDTO(BaseDTO):
     birth_date: date | None = None
     risk_level: RiskEventLevel | None = None             # 확인 안 한 알림 중 가장 높은 등급 (없으면 null)
     appointment: PatientAppointmentDTO | None = None  # 그날 예약 (없으면 null)
+    chart_no: str | None = None                       # 내 병원 차트번호 (의사 프로필이 없으면 null)
+    latest_phq9: int | None = None                    # 최근 PHQ-9 총점
+    phq9_change: int | None = None                    # 최근 - 직전 (직전이 없으면 null)
+    open_risk_count: int = 0                          # 확인 안 한 위험 알림 수
+    last_visit_at: KstDateTime | None = None          # 마지막 진료 완료 시각
+    next_appointment_at: KstDateTime | None = None    # 지금 이후 가장 이른 예약됨·대기 예약
+    chat_count_7d: int = Field(default=0, alias="chatCount7d")  # 최근 7일 AI 상담 접속 수 (to_camel은 7D라 직접 지정)
+    care_status: Literal["active", "first_scheduled"] = "active"  # 진료 완료 0회 + 다음 예약 있음 = 초진 예정
 
 
 # 3-1. 환자 1명 조회 (상세 헤더)
@@ -74,17 +122,11 @@ class DoctorPatientProfileResponseDTO(BaseDTO):
 
 
 # 4. 오늘 예약 일정
-# 예약 안의 환자 요약 (오늘 일정 '남·23세' 표시용)
-class DoctorAppointmentPatientDTO(DoctorPatientBriefDTO):
-    gender: UserGender | None = None
-    birth_date: date | None = None
-
-
 class DoctorAppointmentResponseDTO(BaseDTO):
     appointment_id: int
     scheduled_at: KstDateTime
     end_at: KstDateTime | None = None
-    patient: DoctorAppointmentPatientDTO
+    patient: DoctorPatientBriefDTO
     visit_type: AppointmentVisitType | None = None
     kind: AppointmentKind
     contact_method: AppointmentContactMethod   # phone: 전화 / chat: 채팅

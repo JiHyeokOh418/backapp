@@ -315,7 +315,7 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     check("감정 리포트: 주별 비율 합 1", all(abs(sum(w["ratios"].values()) - 1) < 0.01 for w in d["weeklyEmotions"] if w["total"]) and d["weeklyEmotions"], d["weeklyEmotions"])
     check("감정 리포트: 키워드 불안2·피곤2 먼저", [(k["keyword"], k["count"]) for k in d["keywords"][:2]] in ([("불안", 2), ("피곤", 2)], [("피곤", 2), ("불안", 2)]), d["keywords"])
     check("감정 리포트: 시간대 합 6, 일별 기분 6건", sum(t["count"] for t in d["timeSlots"]) == 6 and len(d["dailyMoods"]) == 6, d["timeSlots"])
-    check("감정 리포트: patient.name 김민준", d["patient"] == {"id": p1.id, "name": "김민준"}, d.get("patient"))
+    check("감정 리포트: patient.name 김민준", (d["patient"]["id"], d["patient"]["name"]) == (p1.id, "김민준"), d.get("patient"))
 
     # 감정 그래프 보완: 정하은(P5)에게 고정 날짜 데이터를 넣는다 (월간 2026-10-15 ~ 11-11, 직전 09-17 ~ 10-14)
     kst_at = lambda m, day, hour: datetime(2026, m, day, hour, tzinfo=KST)

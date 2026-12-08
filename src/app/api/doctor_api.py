@@ -1,10 +1,12 @@
 from datetime import date
 from typing import Literal
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from app.service.doctor_service import get_doctor_service, DoctorService
 from app.schema.user_schema import UserClaimDTO
 from app.schema.doctor_schema import (
+    DoctorMeResponseDTO,
     DashboardSummaryResponseDTO,
+    DashboardStatsResponseDTO,
     RoomResponseDTO,
     DoctorPatientResponseDTO,
     DoctorPatientProfileResponseDTO,
@@ -53,6 +55,29 @@ NOT_IN_CHARGE = error_example("의사가 아니거나 담당 환자가 아님", 
 MONTH_PATTERN = r"^\d{4}-(0[1-9]|1[0-2])$"
 
 
+# 0. 내 정보 (사이드바)
+@router.get(
+    "/me",
+    summary="내 정보 (사이드바: 이름·진료과·병원)",
+    response_model=ApiResponseDTO[DoctorMeResponseDTO],
+    responses={
+        403: NOT_DOCTOR,
+        404: error_example("의사 프로필 없음", "의사 프로필이 없습니다.")
+    }
+)
+async def get_me(
+    current_doctor: UserClaimDTO = Depends(get_current_doctor),
+    doctor_service: DoctorService = Depends(get_doctor_service)
+):
+    me = await doctor_service.get_me(current_doctor.id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="내 정보 조회 완료",
+        data=me
+    )
+
+
 # 1. 상단 요약 바
 @router.get(
     "/dashboard/summary",
@@ -71,6 +96,26 @@ async def get_dashboard_summary(
         success=True,
         message="오늘 요약 조회 완료",
         data=summary
+    )
+
+
+# 1-1. 의사 메인 통계
+@router.get(
+    "/dashboard/stats",
+    summary="의사 메인 통계 (담당 환자 수·성별·연령대·주간 진료·위험도 분포·PHQ-9 변화·중증도)",
+    response_model=ApiResponseDTO[DashboardStatsResponseDTO],
+    responses={403: NOT_DOCTOR}
+)
+async def get_dashboard_stats(
+    current_doctor: UserClaimDTO = Depends(get_current_doctor),
+    doctor_service: DoctorService = Depends(get_doctor_service)
+):
+    stats = await doctor_service.get_dashboard_stats(current_doctor.id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="의사 메인 통계 조회 완료",
+        data=stats
     )
 
 
@@ -147,19 +192,29 @@ async def get_patient_profile(
     )
 
 
-# 4. 오늘 예약 일정
+# 4. 오늘 예약 일정 / 월 예약 목록 (month, 취소 포함)
 @router.get(
     "/appointments",
-    summary="오늘 예약 일정",
+    summary="예약 일정 (date: 그날, 취소 제외 / month: 그 달, 취소 포함)",
     response_model=ApiResponseDTO[list[DoctorAppointmentResponseDTO]],
-    responses={403: NOT_DOCTOR}
+    responses={
+        403: NOT_DOCTOR,
+        422: error_example("date와 month를 같이 보냄", "date와 month는 같이 보낼 수 없습니다.")
+    }
 )
 async def get_appointments(
     date: date | None = Query(default=None, description="날짜 (없으면 오늘, KST)"),
+    month: str | None = Query(default=None, pattern=MONTH_PATTERN, description="YYYY-MM (주면 그 달 전체, 취소 포함)"),
     current_doctor: UserClaimDTO = Depends(get_current_doctor),
     doctor_service: DoctorService = Depends(get_doctor_service)
 ):
-    appointments = await doctor_service.get_appointments(current_doctor.id, date)
+    if date and month:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="date와 month는 같이 보낼 수 없습니다."
+        )
+
+    appointments = await doctor_service.get_appointments(current_doctor.id, date, month)
 
     return ApiResponseDTO(
         success=True,
@@ -202,7 +257,9 @@ async def get_appointments_in_range(
     responses={403: NOT_DOCTOR}
 )
 async def get_risk_events(
-    status: RiskEventStatus = Query(default=RiskEventStatus.OPEN, description="open: 확인 전 / on_hold: 보류 / reviewed: 확인함 / escalated: 상향"),
+    status: RiskEventStatus | Literal["all"] = Query(
+        default=RiskEventStatus.OPEN, description="open: 확인 전 / on_hold: 보류 / reviewed: 확인함 / escalated: 상향 / all: 전체"
+    ),
     current_doctor: UserClaimDTO = Depends(get_current_doctor),
     doctor_service: DoctorService = Depends(get_doctor_service)
 ):
@@ -517,30 +574,6 @@ async def get_patient_appointments(
     )
 
 
-# 17-1. 예약 1건 상세
-@router.get(
-    "/appointments/{appointment_id}",
-    summary="예약 1건 상세 (검사·환자 메모·변경 이력)",
-    response_model=ApiResponseDTO[AppointmentDetailResponseDTO],
-    responses={
-        403: NOT_MINE,
-        404: APPOINTMENT_NOT_FOUND
-    }
-)
-async def get_appointment(
-    appointment_id: int,
-    current_doctor: UserClaimDTO = Depends(get_current_doctor),
-    doctor_service: DoctorService = Depends(get_doctor_service)
-):
-    appointment = await doctor_service.get_appointment(current_doctor.id, appointment_id)
-
-    return ApiResponseDTO(
-        success=True,
-        message="예약 조회 완료",
-        data=appointment
-    )
-
-
 # 18. 예약 추가
 @router.post(
     "/appointments",
@@ -564,6 +597,30 @@ async def create_appointment(
     return ApiResponseDTO(
         success=True,
         message="예약 추가 완료",
+        data=appointment
+    )
+
+
+# 18-1. 예약 1건 (변경 이력 포함)
+@router.get(
+    "/appointments/{appointment_id}",
+    summary="예약 1건 조회 (변경 이력 포함)",
+    response_model=ApiResponseDTO[AppointmentDetailResponseDTO],
+    responses={
+        403: NOT_MINE,
+        404: APPOINTMENT_NOT_FOUND
+    }
+)
+async def get_appointment(
+    appointment_id: int,
+    current_doctor: UserClaimDTO = Depends(get_current_doctor),
+    doctor_service: DoctorService = Depends(get_doctor_service)
+):
+    appointment = await doctor_service.get_appointment(current_doctor.id, appointment_id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="예약 조회 완료",
         data=appointment
     )
 
