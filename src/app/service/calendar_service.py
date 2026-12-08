@@ -79,9 +79,15 @@ class CalendarService:
         for log in await self.repo.find_mission_logs(user_id, [g.mission_id for g in goals], first_day, next_day):
             data.logs.setdefault(log.log_date, {})[log.mission_id] = log
 
-        # 일정은 시작 날짜에만 표시 (임의 결정 D-34)
+        # 일정은 걸쳐 있는 모든 날짜에 표시 (임의 결정 D-34 변경: 시작 날짜만 → 여러 날 일정은 끝 날짜까지)
         for schedule in await self.repo.find_schedules(user_id, start_at, end_at):
-            data.schedules.setdefault(schedule.start_at.astimezone(KST).date(), []).append(schedule)
+            # 조회 기간 밖의 날은 자른다 (지난달에 시작했으면 이번 달 1일부터)
+            first = max(schedule.start_at.astimezone(KST).date(), first_day)
+            last = min((schedule.end_at or schedule.start_at).astimezone(KST).date(), next_day - timedelta(days=1))
+            day = first
+            while day <= last:
+                data.schedules.setdefault(day, []).append(schedule)
+                day += timedelta(days=1)
 
         return data
 
