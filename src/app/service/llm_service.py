@@ -66,6 +66,8 @@ from app.enums.message_enum import MessageInputType, MessageRole, MessageSystemR
 from app.enums.llm_call_enum import LlmCallParseStatus
 from app.enums.common_enum import ChecklistStatus
 from app.enums.checklist_item_enum import ChecklistItemAnswerType
+from app.enums.common_enum import Instrument
+from app.enums.assessment_result_enum import AssessmentResultSource
 from app.enums.session_checklist_enum import SessionChecklistSkipReason
 from app.schema.llm_schema import (
     KST,
@@ -178,6 +180,33 @@ STALE_ACTIVE_GRACE = timedelta(hours=1)
 DAILY_SESSION_INTERVAL_SECONDS = 600
 
 logger = logging.getLogger(__name__)
+
+# PHQ-9 총점 -> 중증도 (표준 절단점, 각 구간의 상한)
+PHQ9_SEVERITY = [(4, "minimal"), (9, "mild"), (14, "moderate"), (19, "moderately_severe"), (27, "severe")]
+PHQ9_ITEM_COUNT = 9
+PHQ9_MAX_SKIPPED = 1  # 임의: 답하지 않은 문항 1개까지 평균으로 환산, 2개 이상이면 저장하지 않는다
+
+
+# PHQ-9 총점 -> 중증도 (순수 함수)
+def phq9_severity(total: int) -> str:
+    return next(label for upper, label in PHQ9_SEVERITY if total <= upper)
+
+
+# 세션 체크리스트 -> PHQ-9 총점 (순수 함수, 없거나 응답 부족이면 None)
+# - done 값: 상담 저장 형식 {"answer": n} 또는 시드 형식 n
+# - 답하지 않은 문항이 있으면 답한 문항 평균 * 9로 환산
+def phq9_total(checklists) -> int | None:
+    phq = [c for c in checklists if c.item.instrument == Instrument.PHQ9]
+    if not phq:
+        return None
+    answers = [c.value.get("answer") if isinstance(c.value, dict) else c.value
+               for c in phq if c.status == ChecklistStatus.DONE]
+    answers = [a for a in answers if isinstance(a, int)]
+    skipped = PHQ9_ITEM_COUNT - len(answers)
+    if skipped > PHQ9_MAX_SKIPPED:
+        logger.info("PHQ-9 응답이 부족해 척도 결과를 저장하지 않습니다. (답하지 않은 문항 %s개)", skipped)
+        return None
+    return round(sum(answers) / len(answers) * PHQ9_ITEM_COUNT) if skipped else sum(answers)
 
 
 # 예외처리
@@ -1374,6 +1403,19 @@ class LlmService:
                     ended_at=datetime.now(KST),
                     summary_status=ChatSessionSummaryStatus.PENDING,
                 )
+                # 4-1. PHQ-9 문항이 있으면 척도 결과 저장 (assessment 세션은 자가검사, 그 밖은 AI 문진)
+                total = phq9_total(fresh_checklists)
+                if total is not None:
+                    await self.repo.create_assessment_result(
+                        user_id=session.user_id,
+                        session_id=session.id,
+                        instrument=Instrument.PHQ9,
+                        total_score=total,
+                        severity=phq9_severity(total),
+                        source=AssessmentResultSource.SELF if session.session_type == ChatSessionType.ASSESSMENT
+                        else AssessmentResultSource.AI_INTAKE,
+                        assessed_at=datetime.now(KST),
+                    )
 
         await self.repo.commit()
         return reply
