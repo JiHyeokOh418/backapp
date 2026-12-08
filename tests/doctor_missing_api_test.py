@@ -167,6 +167,28 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
           (p2.get("careStatus"), p1.get("careStatus"), p5.get("careStatus")) == ("first_scheduled", "active", "active"),
           (p2.get("careStatus"), p1.get("careStatus"), p5.get("careStatus")))
 
+    # ===== 8·9. F: 예약 월 목록·단건 =====
+    month = today.strftime("%Y-%m")
+    s, d = await get("/doctor/appointments", month=month)
+    statuses = [a["status"] for a in d or []]
+    check("8 F ?month= 취소 예약 포함", s == 200 and "cancelled" in statuses, (s, statuses))
+    s, d = await get("/doctor/appointments", date=today.isoformat())
+    check("8 F ?date= 는 그대로 취소 제외", s == 200 and "cancelled" not in [a["status"] for a in d], s)
+    s, _ = await get("/doctor/appointments", date=today.isoformat(), month=month)
+    check("8 F date와 month 같이 -> 422", s == 422, s)
+
+    rescheduled = await scalar(
+        "SELECT a.appointment_id FROM appointments a JOIN appointment_changes c ON c.appointment_id=a.appointment_id "
+        "WHERE a.patient_id=:p", p=users["p2"].id)
+    others = await scalar("SELECT appointment_id FROM appointments WHERE doctor_id=:b LIMIT 1", b=users["doctor_b"].id)
+    s, d = await get(f"/doctor/appointments/{rescheduled}")
+    check("9 F 단건 200, 변경 이력 포함",
+          s == 200 and d["appointmentId"] == rescheduled and len(d["changes"]) == 1 and d["patient"]["gender"] == "female", (s, d))
+    s, _ = await get(f"/doctor/appointments/{others}")
+    check("9 F 다른 의사 예약 403", s == 403, s)
+    s, _ = await get("/doctor/appointments/999999999")
+    check("9 F 없는 예약 404", s == 404, s)
+
 
 async def main() -> int:
     async with app.router.lifespan_context(app):

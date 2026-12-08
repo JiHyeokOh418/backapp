@@ -1,6 +1,6 @@
 from datetime import date
 from typing import Literal
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from app.service.doctor_service import get_doctor_service, DoctorService
 from app.schema.user_schema import UserClaimDTO
 from app.schema.doctor_schema import (
@@ -192,19 +192,29 @@ async def get_patient_profile(
     )
 
 
-# 4. 오늘 예약 일정
+# 4. 오늘 예약 일정 / 월 예약 목록 (month, 취소 포함)
 @router.get(
     "/appointments",
-    summary="오늘 예약 일정",
+    summary="예약 일정 (date: 그날, 취소 제외 / month: 그 달, 취소 포함)",
     response_model=ApiResponseDTO[list[DoctorAppointmentResponseDTO]],
-    responses={403: NOT_DOCTOR}
+    responses={
+        403: NOT_DOCTOR,
+        422: error_example("date와 month를 같이 보냄", "date와 month는 같이 보낼 수 없습니다.")
+    }
 )
 async def get_appointments(
     date: date | None = Query(default=None, description="날짜 (없으면 오늘, KST)"),
+    month: str | None = Query(default=None, pattern=MONTH_PATTERN, description="YYYY-MM (주면 그 달 전체, 취소 포함)"),
     current_doctor: UserClaimDTO = Depends(get_current_doctor),
     doctor_service: DoctorService = Depends(get_doctor_service)
 ):
-    appointments = await doctor_service.get_appointments(current_doctor.id, date)
+    if date and month:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="date와 month는 같이 보낼 수 없습니다."
+        )
+
+    appointments = await doctor_service.get_appointments(current_doctor.id, date, month)
 
     return ApiResponseDTO(
         success=True,
@@ -559,6 +569,30 @@ async def create_appointment(
     return ApiResponseDTO(
         success=True,
         message="예약 추가 완료",
+        data=appointment
+    )
+
+
+# 18-1. 예약 1건 (변경 이력 포함)
+@router.get(
+    "/appointments/{appointment_id}",
+    summary="예약 1건 조회 (변경 이력 포함)",
+    response_model=ApiResponseDTO[AppointmentDetailResponseDTO],
+    responses={
+        403: NOT_MINE,
+        404: APPOINTMENT_NOT_FOUND
+    }
+)
+async def get_appointment(
+    appointment_id: int,
+    current_doctor: UserClaimDTO = Depends(get_current_doctor),
+    doctor_service: DoctorService = Depends(get_doctor_service)
+):
+    appointment = await doctor_service.get_appointment(current_doctor.id, appointment_id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="예약 조회 완료",
         data=appointment
     )
 

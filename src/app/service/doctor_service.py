@@ -498,11 +498,18 @@ class DoctorService:
         return result
 
 
-    # 4. 오늘 예약 일정
+    # 4. 오늘 예약 일정 / 월 예약 목록
     # - 임의 결정 D-03 (결정-50 미정): 담당 환자의 예약만 보여 준다.
-    async def get_appointments(self, doctor_id: int, day: date | None) -> list[DoctorAppointmentResponseDTO]:
-        start, end = kst_day_range(day or today_kst())
-        appointments = await self.repo.find_appointments(doctor_id, start, end)
+    # - month("2026-12")가 오면 그 달 1일 ~ 다음 달 1일(KST), 취소 포함 (date와 같이 오는 경우는 라우터가 422)
+    async def get_appointments(
+        self, doctor_id: int, day: date | None, month: str | None = None
+    ) -> list[DoctorAppointmentResponseDTO]:
+        if month:
+            first_day = date(*map(int, month.split("-")), 1)
+            start, end = kst_day_range(first_day)[0], kst_day_range(add_months(first_day, 1))[0]
+        else:
+            start, end = kst_day_range(day or today_kst())
+        appointments = await self.repo.find_appointments(doctor_id, start, end, include_cancelled=month is not None)
         return [self._to_appointment_response(appointment) for appointment in appointments]
 
 
@@ -1064,6 +1071,11 @@ class DoctorService:
                 status_code=status.HTTP_409_CONFLICT,
                 detail="같은 시간에 다른 예약이 있습니다."
             )
+
+
+    # 17-1. 예약 1건 (변경 이력 포함) - 403·404는 일정 변경과 같은 규칙 (_get_my_appointment)
+    async def get_appointment(self, doctor_id: int, appointment_id: int) -> AppointmentDetailResponseDTO:
+        return self._to_appointment_detail(await self._get_my_appointment(doctor_id, appointment_id))
 
 
     # 17. 환자별 예약 (월) + 변경·취소·노쇼 횟수 (임의 결정 D-28)

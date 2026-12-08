@@ -226,9 +226,11 @@ class DoctorRepository:
 
     # 7. 그날 내 예약 (취소 제외, 시각순)
     # - patient_ids를 주면 그 환자들 것만
+    # - include_cancelled=True면 취소도 포함 (월 목록)
     # - 환자 이름이 필요하므로 patient 관계를 selectinload로 미리 불러온다.
     async def find_appointments(
-        self, doctor_id: int, start: datetime, end: datetime, patient_ids: list[int] | None = None
+        self, doctor_id: int, start: datetime, end: datetime, patient_ids: list[int] | None = None,
+        include_cancelled: bool = False
     ) -> list[Appointment]:
         query = (
             select(Appointment)
@@ -236,12 +238,14 @@ class DoctorRepository:
             .where(
                 Appointment.doctor_id == doctor_id,
                 Appointment.patient_id.in_(care_patient_ids(doctor_id)),
-                Appointment.status != AppointmentStatus.CANCELLED,
                 Appointment.scheduled_at >= start,
                 Appointment.scheduled_at < end
             )
             .order_by(Appointment.scheduled_at, Appointment.appointment_id)
         )
+
+        if not include_cancelled:
+            query = query.where(Appointment.status != AppointmentStatus.CANCELLED)
 
         if patient_ids is not None:
             query = query.where(Appointment.patient_id.in_(patient_ids))
