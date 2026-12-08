@@ -24,6 +24,8 @@ from app.infrastructure.postgresql import engine, AsyncSessionLocal  # noqa: E40
 from app.schema.user_schema import UserClaimDTO  # noqa: E402
 from app.util import jwt_token_util  # noqa: E402
 from app.models.user_model import User  # noqa: E402
+from app.models.care_request_model import CareRequest  # noqa: E402
+from app.models.request_contact_model import RequestContact  # noqa: E402
 import seed_doctor_test_data as seed_module  # noqa: E402
 from app.dependencie import rate_limit_dependency  # noqa: E402
 
@@ -94,6 +96,31 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
           s == 200 and d == {"name": "이은솔", "specialty": "정신건강의학과", "hospitalName": "[TEST] 마음병원"}, (s, d))
     s, _ = await get("/doctor/me", cookies={"access_token": token_for(await make_doctor_without_profile())})
     check("2 B 프로필 없는 의사 404", s == 404, s)
+
+    # ===== 3. C: 진료 요청 목록 requestMode·isNewPatient =====
+    h1 = await scalar("SELECT hospital_id FROM doctor_profiles WHERE user_id=:a", a=users["doctor_a"].id)
+    now = datetime.now(KST)
+    async with AsyncSessionLocal() as db:
+        pending = CareRequest(patient_id=users["p2"].id, request_mode="nearby", request_type="consult", status="contacting")
+        connected = CareRequest(patient_id=users["patient_x"].id, request_mode="direct", request_type="treatment",
+                                status="connected", matched_hospital_id=h1)
+        db.add_all([pending, connected])
+        await db.flush()
+        db.add_all([
+            RequestContact(request_id=pending.request_id, hospital_id=h1, status="sent", sent_at=now),
+            RequestContact(request_id=connected.request_id, hospital_id=h1, status="available", sent_at=now - timedelta(minutes=5),
+                           responded_at=now - timedelta(minutes=4)),
+        ])
+        await db.commit()
+    s, d = await get("/doctor/care-requests", tab="pending")
+    row = next((r for r in d or [] if r["requestId"] == pending.request_id), None)
+    check("3 C 연결 전: requestMode 있음, patient·isNewPatient null",
+          s == 200 and row and row["requestMode"] == "nearby" and row["patient"] is None and row["isNewPatient"] is None, (s, row))
+    s, d = await get("/doctor/care-requests", tab="connected")
+    row = next((r for r in d or [] if r["requestId"] == connected.request_id), None)
+    check("3 C 연결 후: 진료 완료 0회 -> isNewPatient True",
+          s == 200 and row and row["requestMode"] == "direct" and row["isNewPatient"] is True and row["patient"]["id"] == users["patient_x"].id,
+          (s, row))
 
 
 async def main() -> int:
