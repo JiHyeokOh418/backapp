@@ -17,6 +17,7 @@ from app.schema.s3_schema import FileUploadResponseDTO
 from app.schema.common_schema import ApiResponseDTO
 from app.dependencie.auth_dependency import get_current_user
 from app.dependencie.consent_dependency import require_signup_consents
+from app.util.api_doc_util import error_example
 
 
 # 의사 회원가입(승인 신청) - D-03, D-04
@@ -27,13 +28,6 @@ router = APIRouter()
 # 관리자 승인·반려 - main.py에서 prefix="/admin"으로 등록한다.
 admin_router = APIRouter()
 
-
-# Swagger 문서용 공통 에러 응답
-def error_example(description: str, detail: str) -> dict:
-    return {
-        "description": description,
-        "content": {"application/json": {"example": {"detail": detail}}}
-    }
 
 NOT_ADMIN = error_example("관리자가 아님", "관리자만 사용할 수 있습니다.")
 NOT_FOUND = error_example("신청이 없음", "신청이 존재하지 않습니다.")

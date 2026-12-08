@@ -33,11 +33,6 @@ def doctor_suspended(user_id_column):
     return _active_suspension(SuspensionTargetType.DOCTOR, user_id_column)
 
 
-# 활동 중인 병원: 그 병원의 진행 중 정지가 없다
-def active_hospital_condition(hospital_id_column=Hospital.hospital_id):
-    return ~hospital_suspended(hospital_id_column)
-
-
 # 활동 중인 의사: doctor_profiles가 있고, 의사 본인·소속 병원의 진행 중 정지가 없다
 # - user_id_column: 바깥 쿼리의 회원 id 칼럼 (예: User.id, HospitalOwner.user_id, DoctorProfile.user_id)
 # - 바깥 쿼리가 doctor_profiles를 직접 쓰더라도 섞이지 않게 별칭(profile)으로 조회한다.

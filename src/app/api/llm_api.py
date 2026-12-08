@@ -16,6 +16,7 @@ from app.dependencie.auth_dependency import get_current_user, get_current_doctor
 from app.dependencie.rate_limit_dependency import rate_limit, RATE_LIMITED_RESPONSE
 from app.dependencie.consent_dependency import require_consents
 from app.enums.consent_enum import ConsentType
+from app.util.api_doc_util import error_example
 
 
 # AI 상담(LLM) API
@@ -25,13 +26,6 @@ from app.enums.consent_enum import ConsentType
 router = APIRouter()
 doctor_router = APIRouter()
 
-
-# Swagger 문서용 공통 에러 응답
-def error_example(description: str, detail: str) -> dict:
-    return {
-        "description": description,
-        "content": {"application/json": {"example": {"detail": detail}}}
-    }
 
 SESSION_NOT_FOUND = error_example("세션이 없거나 본인 세션이 아님", "세션이 존재하지 않습니다.")
 NOT_STARTABLE = error_example("시작할 수 없는 상태이거나 이미 진행 중인 세션이 있음", "이미 진행 중인 세션이 있습니다.")

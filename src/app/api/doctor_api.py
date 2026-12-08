@@ -31,6 +31,7 @@ from app.schema.common_schema import ApiResponseDTO, PageRequestDTO, PageRespons
 from app.enums.risk_event_enum import RiskEventStatus
 from app.enums.common_enum import Instrument
 from app.dependencie.auth_dependency import get_current_doctor
+from app.util.api_doc_util import error_example
 
 
 # 의사 메인 (Figma: Doctormanagechart, API 명세 F-02)
@@ -40,13 +41,6 @@ from app.dependencie.auth_dependency import get_current_doctor
 #   프론트는 고른 patientId만 바꿔서 같은 API를 다시 부르면 된다.
 router = APIRouter()
 
-
-# Swagger 문서용 공통 에러 응답
-def error_example(description: str, detail: str) -> dict:
-    return {
-        "description": description,
-        "content": {"application/json": {"example": {"detail": detail}}}
-    }
 
 NOT_DOCTOR = error_example("의사가 아님", "get_current_doctor 의사만 사용할 수 있습니다.")
 NOT_IN_CHARGE = error_example("의사가 아니거나 담당 환자가 아님", "담당 환자가 아닙니다.")

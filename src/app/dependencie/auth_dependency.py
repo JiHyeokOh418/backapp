@@ -1,6 +1,4 @@
-import os
-from dotenv import load_dotenv
-from fastapi import Response, Request, HTTPException, status, Depends
+from fastapi import Request, HTTPException, status, Depends
 
 from app.schema.user_schema import UserClaimDTO
 from app.enums.user_enum import UserRole

@@ -8,7 +8,8 @@ from app.schema.doctor_schedule_schema import (
 )
 from app.schema.common_schema import ApiResponseDTO
 from app.dependencie.auth_dependency import get_current_doctor
-from app.api.doctor_api import error_example, NOT_IN_CHARGE, MONTH_PATTERN
+from app.util.api_doc_util import error_example
+from app.api.doctor_api import NOT_IN_CHARGE, MONTH_PATTERN
 
 
 # 의사가 담당 환자에게 정기 상담·병원 공지·검사 일정 등록 (일정-01·04, 결정-23)

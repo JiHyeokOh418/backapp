@@ -24,6 +24,7 @@ from app.dependencie.rate_limit_dependency import rate_limit, RATE_LIMITED_RESPO
 from app.dependencie.consent_dependency import require_consents
 from app.dependencie.patient_dependency import require_app_patient
 from app.enums.consent_enum import ConsentType
+from app.util.api_doc_util import error_example
 
 
 # 진료 연결 API (연결-01 ~ 연결-10)
@@ -32,13 +33,6 @@ from app.enums.consent_enum import ConsentType
 router = APIRouter()
 doctor_router = APIRouter()
 
-
-# Swagger 문서용 공통 에러 응답
-def error_example(description: str, detail: str) -> dict:
-    return {
-        "description": description,
-        "content": {"application/json": {"example": {"detail": detail}}}
-    }
 
 NOT_PATIENT = error_example("환자가 아님", "환자만 사용할 수 있습니다.")
 NOT_DOCTOR = error_example("의사가 아님", "get_current_doctor 의사만 사용할 수 있습니다.")

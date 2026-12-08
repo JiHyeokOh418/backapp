@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from sqlalchemy import delete, select, text  # noqa: E402
+from sqlalchemy import delete, text  # noqa: E402
 
 import app.models  # noqa: E402,F401
 from app.infrastructure.postgresql import engine, AsyncSessionLocal  # noqa: E402

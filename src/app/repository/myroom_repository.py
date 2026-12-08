@@ -52,23 +52,6 @@ class MyroomRepository:
 
     # ===== 캐릭터 =====
 
-    # 2. 내 캐릭터 조회 (위치·꽃·기분 표정 같이 로드, 잠금 없음)
-    # - 회원당 1개지만 user_id 유니크 제약이 없어서 가장 먼저 만든 캐릭터를 쓴다.
-    async def find_character(self, user_id: int) -> Character | None:
-        query = (
-            select(Character)
-            .where(Character.user_id == user_id)
-            .options(
-                selectinload(Character.position),
-                selectinload(Character.current_flower),
-                selectinload(Character.mood_expression),
-            )
-            .order_by(Character.character_id)
-            .limit(1)
-        )
-        result = await self.db.execute(query)
-        return result.scalars().first()
-
     # 3. 내 캐릭터 조회 + 잠금 (상호작용·배치 변경 동안 같은 회원의 다른 요청은 기다린다)
     # - 경험치·배고픔·꼬질함 동시 변경, 놀아주기 횟수 초과, 가구 겹침 검사 통과 후 겹침을 막는다.
     # - 응답에 바로 쓰도록 위치·꽃·기분 표정도 같이 로드한다.
@@ -110,15 +93,6 @@ class MyroomRepository:
         )
         result = await self.db.execute(query)
         return list(result.scalars().all())
-
-    # 6. 배치한 가구 1개
-    async def find_entity(self, user_id: int, item_id: int) -> MyroomEntity | None:
-        query = select(MyroomEntity).where(
-            MyroomEntity.user_id == user_id,
-            MyroomEntity.holding_item_id == item_id
-        )
-        result = await self.db.execute(query)
-        return result.scalar_one_or_none()
 
     # 7. 가구 배치 저장 (없으면 추가, 있으면 좌표만 변경)
     async def upsert_entity(self, user_id: int, item_id: int, x: float, y: float) -> None:

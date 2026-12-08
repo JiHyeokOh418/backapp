@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 import httpx  # noqa: E402
 from jose import jwt  # noqa: E402
-from sqlalchemy import select, delete  # noqa: E402
+from sqlalchemy import delete  # noqa: E402
 
 from main import app  # noqa: E402
 from app.infrastructure.postgresql import engine, AsyncSessionLocal  # noqa: E402

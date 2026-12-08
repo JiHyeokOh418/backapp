@@ -11,7 +11,8 @@ from app.schema.doctor_verification_schema import (
     VerificationDetailResponseDTO,
 )
 from app.schema.hospital_owner_schema import HospitalDoctorResponseDTO
-from app.api.doctor_verification_api import error_example, NOT_FOUND, ALREADY_REVIEWED
+from app.util.api_doc_util import error_example
+from app.api.doctor_verification_api import NOT_FOUND, ALREADY_REVIEWED
 
 
 # 병원 오너 (B1~B5) - main.py에서 prefix="/doctor", dependencies=SIGNUP_CONSENTS로 등록한다.

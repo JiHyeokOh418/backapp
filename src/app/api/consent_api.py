@@ -9,6 +9,7 @@ from app.schema.consent_schema import (
 from app.schema.common_schema import ApiResponseDTO
 from app.dependencie.auth_dependency import get_current_user
 from app.dependencie.consent_dependency import get_optional_user
+from app.util.api_doc_util import error_example
 
 
 # 회원가입 정보제공 동의 (약관·개인정보·민감정보)
@@ -17,13 +18,6 @@ from app.dependencie.consent_dependency import get_optional_user
 # - main.py에서 prefix="/consents"로 등록한다. 동의 전에도 써야 하므로 require_signup_consents를 걸지 않는다.
 router = APIRouter()
 
-
-# Swagger 문서용 공통 에러 응답
-def error_example(description: str, detail: str) -> dict:
-    return {
-        "description": description,
-        "content": {"application/json": {"example": {"detail": detail}}}
-    }
 
 UNAUTHORIZED = error_example("로그인하지 않았거나 토큰이 만료됨", "get_current_user 로그인 세션이 만료되었습니다.")
 

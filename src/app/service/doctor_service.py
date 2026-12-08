@@ -1,5 +1,5 @@
 from collections import Counter
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 from fastapi import Depends, HTTPException, status
 from app.repository.doctor_repository import DoctorRepository, get_doctor_repository
