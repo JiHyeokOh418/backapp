@@ -21,10 +21,16 @@ from app.schema.calendar_schema import (
     PersonalScheduleCreateDTO,
     PersonalScheduleUpdateDTO,
 )
-from app.util.date_util import KST, kst_day_range, today_kst, month_range
+from app.util.date_util import KST, kst_day_range, today_kst, month_range, now_kst
 
 # 병원 가는 날로 표시하는 일정 종류 (임의 결정 D-33)
 HOSPITAL_SCHEDULE_TYPES = (ScheduleType.APPOINTMENT, ScheduleType.EXAM)
+
+# 다가오는 병원 일정으로 고르는 종류 (정기 상담·진료 예약·검사)
+NEXT_VISIT_TYPES = (ScheduleType.COUNSELING, ScheduleType.APPOINTMENT, ScheduleType.EXAM)
+
+# 기간 일정 조회 최대 일수 (일정 화면: 지난 3개월 + 앞으로 3개월)
+MAX_RANGE_DAYS = 200
 
 # 일기 미리보기 길이 (임의 결정 D-37)
 DIARY_PREVIEW_LENGTH = 50
@@ -163,6 +169,25 @@ class CalendarService:
             ) if diary else None,
             schedules=[self._to_schedule(s) for s in data.schedules.get(day, [])]
         )
+
+
+    # 2-1. 기간 일정 (일정 화면 '다가오는 일정·지난 일정', 시작 시각순)
+    # - start_date ~ end_date (둘 다 포함), 최대 MAX_RANGE_DAYS일
+    async def get_schedules(self, user_id: int, start_date: date, end_date: date) -> list[CalendarScheduleDTO]:
+        if end_date < start_date or (end_date - start_date).days >= MAX_RANGE_DAYS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"기간은 시작일부터 {MAX_RANGE_DAYS}일 안이어야 합니다."
+            )
+
+        schedules = await self.repo.find_schedules(user_id, kst_day_range(start_date)[0], kst_day_range(end_date)[1])
+        return [self._to_schedule(s) for s in schedules]
+
+
+    # 2-2. 다가오는 병원 일정 1건 (홈 '다음 병원 일정' 카드, 없으면 None)
+    async def get_next_visit(self, user_id: int) -> CalendarScheduleDTO | None:
+        schedule = await self.repo.find_next_schedule(user_id, NEXT_VISIT_TYPES, now_kst())
+        return self._to_schedule(schedule) if schedule else None
 
 
     # ===== 개인 일정 (일정-05, 결정-23) =====

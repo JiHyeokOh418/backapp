@@ -71,6 +71,47 @@ async def get_day(
     )
 
 
+# 2-1. 기간 일정 (일정 화면 '다가오는 일정·지난 일정')
+@router.get(
+    "/schedules",
+    summary="기간 일정 (병원 일정 + 개인 일정, 최대 200일)",
+    response_model=ApiResponseDTO[list[CalendarScheduleDTO]],
+    responses={400: error_example("기간 오류", "기간은 시작일부터 200일 안이어야 합니다.")}
+)
+async def get_schedules(
+    start: date = Query(description="시작 날짜 (포함, KST)"),
+    end: date = Query(description="끝 날짜 (포함, KST)"),
+    current_user: UserClaimDTO = Depends(get_current_user),
+    calendar_service: CalendarService = Depends(get_calendar_service)
+):
+    schedules = await calendar_service.get_schedules(current_user.id, start, end)
+
+    return ApiResponseDTO(
+        success=True,
+        message="기간 일정 조회 완료",
+        data=schedules
+    )
+
+
+# 2-2. 다가오는 병원 일정 (홈 '다음 병원 일정' 카드)
+@router.get(
+    "/schedules/next-visit",
+    summary="다가오는 병원 일정 1건 (정기 상담·진료 예약·검사, 없으면 null)",
+    response_model=ApiResponseDTO[CalendarScheduleDTO | None]
+)
+async def get_next_visit(
+    current_user: UserClaimDTO = Depends(get_current_user),
+    calendar_service: CalendarService = Depends(get_calendar_service)
+):
+    schedule = await calendar_service.get_next_visit(current_user.id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="다가오는 병원 일정 조회 완료",
+        data=schedule
+    )
+
+
 # 3. 개인 일정 등록 (오른쪽 위 + 버튼)
 @router.post(
     "/schedules",

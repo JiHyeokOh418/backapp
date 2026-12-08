@@ -134,6 +134,16 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     s, _ = await call("DELETE", f"/calendar/schedules/{new_id}")
     check("일정 삭제: 두 번 -> 404", s == 404, s)
 
+    s, d = await call("GET", "/calendar/schedules", start=day(0), end=day(1))
+    check("기간 일정: 오늘 공지·개인 + 내일 검사, 다른 환자 일정 없음",
+          s == 200 and "notice" in [x["scheduleType"] for x in d] and d[-1]["scheduleType"] == "exam" and other_id not in [x["scheduleId"] for x in d], d)
+    s, _ = await call("GET", "/calendar/schedules", start=day(0), end=day(200))
+    check("기간 일정: 200일 넘음 -> 400", s == 400, s)
+    s, _ = await call("GET", "/calendar/schedules", start=day(1), end=day(0))
+    check("기간 일정: 끝 < 시작 -> 400", s == 400, s)
+    s, d = await call("GET", "/calendar/schedules/next-visit")
+    check("다가오는 병원 일정: 내일 검사 (공지·개인 제외)", s == 200 and d and d["scheduleType"] == "exam" and d["startAt"].startswith(day(1)), d)
+
 
 async def main() -> int:
     async with app.router.lifespan_context(app):
