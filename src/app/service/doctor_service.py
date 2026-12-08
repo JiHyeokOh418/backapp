@@ -13,6 +13,7 @@ from app.models.risk_event_model import RiskEvent
 from app.models.appointment_model import Appointment
 from app.models.message_model import Message
 from app.schema.doctor_schema import (
+    DoctorMeResponseDTO,
     DashboardSummaryResponseDTO,
     RoomResponseDTO,
     DoctorPatientResponseDTO,
@@ -269,6 +270,18 @@ class DoctorService:
             room_id=appointment.room_id,
             status=appointment.status
         )
+
+
+    # 0. 내 정보 (사이드바) - 프로필이 없으면 404 (진료실 목록과 같게)
+    async def get_me(self, doctor_id: int) -> DoctorMeResponseDTO:
+        profile = await self.repo.find_doctor_profile(doctor_id)
+        if not profile:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="의사 프로필이 없습니다."
+            )
+
+        return DoctorMeResponseDTO(name=profile.user.name, specialty=profile.specialty, hospital_name=profile.hospital.name)
 
 
     # 1. 상단 요약 바

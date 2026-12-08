@@ -23,6 +23,7 @@ from main import app  # noqa: E402
 from app.infrastructure.postgresql import engine, AsyncSessionLocal  # noqa: E402
 from app.schema.user_schema import UserClaimDTO  # noqa: E402
 from app.util import jwt_token_util  # noqa: E402
+from app.models.user_model import User  # noqa: E402
 import seed_doctor_test_data as seed_module  # noqa: E402
 from app.dependencie import rate_limit_dependency  # noqa: E402
 
@@ -62,6 +63,18 @@ async def execute(sql: str, **params) -> None:
         await db.commit()
 
 
+# 프로필 없는 의사 (seed reset이 이메일 도메인으로 같이 지운다)
+async def make_doctor_without_profile() -> User:
+    async with AsyncSessionLocal() as db:
+        user = User(email=f"noprofile{seed_module.EMAIL_DOMAIN}", name="프로필없음", role="doctor",
+                    social_provider="google", social_id="test-noprofile")
+        db.add(user)
+        await db.flush()
+        db.add_all(seed_module.consent_rows(user, datetime.now(KST)))  # 필수 동의가 없으면 403
+        await db.commit()
+        return user
+
+
 async def run(c: httpx.AsyncClient, users: dict) -> None:
     A = {"access_token": token_for(users["doctor_a"])}
     today = datetime.now(KST).date()
@@ -74,6 +87,13 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     s, d = await get("/doctor/appointments", date=today.isoformat())
     p1 = next((a["patient"] for a in d or [] if a["patient"]["id"] == users["p1"].id), None)
     check("1 A 예약 patient에 gender·birthDate", s == 200 and p1 and p1["gender"] == "male" and p1["birthDate"] == "1998-05-14", (s, p1))
+
+    # ===== 2. B: 내 정보 =====
+    s, d = await get("/doctor/me")
+    check("2 B /doctor/me 200 이름·진료과·병원",
+          s == 200 and d == {"name": "이은솔", "specialty": "정신건강의학과", "hospitalName": "[TEST] 마음병원"}, (s, d))
+    s, _ = await get("/doctor/me", cookies={"access_token": token_for(await make_doctor_without_profile())})
+    check("2 B 프로필 없는 의사 404", s == 404, s)
 
 
 async def main() -> int:

@@ -28,6 +28,13 @@ class DoctorPatientBriefDTO(BaseDTO):
     birth_date: date | None = None
 
 
+# 0. 내 정보 (사이드바)
+class DoctorMeResponseDTO(BaseDTO):
+    name: str | None = None
+    specialty: str | None = None         # doctor_profiles.specialty
+    hospital_name: str | None = None     # hospitals.name
+
+
 # 1. 상단 요약 바
 class DashboardSummaryResponseDTO(BaseDTO):
     date: date

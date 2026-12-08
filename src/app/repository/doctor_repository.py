@@ -1,6 +1,6 @@
 from datetime import date, datetime, timedelta, timezone
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import selectinload, joinedload
 from app.infrastructure.postgresql import get_postgresql_db
 from fastapi import Depends
 
@@ -83,10 +83,12 @@ class DoctorRepository:
         return result.scalar_one_or_none() is not None
 
 
-    # 2. 의사 프로필 (소속 병원 확인용)
+    # 2. 의사 프로필 (소속 병원 확인용, 사이드바용 이름·병원을 JOIN으로 같이 불러온다)
     async def find_doctor_profile(self, doctor_id: int) -> DoctorProfile | None:
         result = await self.db.execute(
-            select(DoctorProfile).where(DoctorProfile.user_id == doctor_id)
+            select(DoctorProfile)
+            .options(joinedload(DoctorProfile.user), joinedload(DoctorProfile.hospital))
+            .where(DoctorProfile.user_id == doctor_id)
         )
         return result.scalar_one_or_none()
 

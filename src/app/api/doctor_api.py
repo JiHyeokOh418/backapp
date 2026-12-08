@@ -4,6 +4,7 @@ from fastapi import APIRouter, Depends, Query, status
 from app.service.doctor_service import get_doctor_service, DoctorService
 from app.schema.user_schema import UserClaimDTO
 from app.schema.doctor_schema import (
+    DoctorMeResponseDTO,
     DashboardSummaryResponseDTO,
     RoomResponseDTO,
     DoctorPatientResponseDTO,
@@ -51,6 +52,29 @@ NOT_IN_CHARGE = error_example("의사가 아니거나 담당 환자가 아님", 
 
 # YYYY-MM (월 캘린더, 환자별 예약)
 MONTH_PATTERN = r"^\d{4}-(0[1-9]|1[0-2])$"
+
+
+# 0. 내 정보 (사이드바)
+@router.get(
+    "/me",
+    summary="내 정보 (사이드바: 이름·진료과·병원)",
+    response_model=ApiResponseDTO[DoctorMeResponseDTO],
+    responses={
+        403: NOT_DOCTOR,
+        404: error_example("의사 프로필 없음", "의사 프로필이 없습니다.")
+    }
+)
+async def get_me(
+    current_doctor: UserClaimDTO = Depends(get_current_doctor),
+    doctor_service: DoctorService = Depends(get_doctor_service)
+):
+    me = await doctor_service.get_me(current_doctor.id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="내 정보 조회 완료",
+        data=me
+    )
 
 
 # 1. 상단 요약 바
