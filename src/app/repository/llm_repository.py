@@ -21,6 +21,7 @@ from app.models.guard_check_model import GuardCheck
 from app.models.risk_event_action_model import RiskEventAction
 from app.models.notification_model import Notification
 from app.models.user_model import User
+from app.models.assessment_result_model import AssessmentResult
 from app.enums.risk_event_enum import RiskEventLevel, RiskEventOrigin
 from app.enums.risk_event_action_enum import RiskEventActionAction
 from app.enums.guard_check_enum import GuardCheckGate
@@ -838,6 +839,10 @@ class LlmRepository:
         if rows:
             self.db.add_all([Notification(**row) for row in rows])
             await self.db.flush()
+
+
+    async def create_assessment_result(self, **fields: Any) -> AssessmentResult:
+        return await self._add(AssessmentResult(**fields))
 
 
     async def _add(self, row):
