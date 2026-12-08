@@ -8,6 +8,7 @@ from fastapi import Depends
 from app.models.user_model import User
 from app.models.care_relation_model import CareRelation
 from app.models.doctor_memo_model import DoctorMemo
+from app.repository.doctor_repository import care_patient_ids
 from sqlalchemy import insert, select, update, func
 
 KST = timezone(timedelta(hours=9)) # UTC+9
@@ -90,6 +91,23 @@ class MemoRepository:
         result = await self.db.execute(query)
         total_count, pinned_count = result.one()
         return total_count, pinned_count
+
+
+    # 4-1. 담당 환자별 내 메모 수·마지막 작성 시각 (삭제 제외, 메모 없는 환자는 없음)
+    async def summarize_my_memos(self, doctor_id: int) -> list[tuple[int, int, datetime]]:
+        query = (
+            select(DoctorMemo.patient_id, func.count(DoctorMemo.id), func.max(DoctorMemo.created_at))
+            .where(
+                DoctorMemo.doctor_id == doctor_id,
+                DoctorMemo.deleted_at.is_(None),
+                DoctorMemo.patient_id.in_(care_patient_ids(doctor_id))
+            )
+            .group_by(DoctorMemo.patient_id)
+            .order_by(DoctorMemo.patient_id)
+        )
+
+        result = await self.db.execute(query)
+        return [tuple(row) for row in result.all()]
 
 
     # 5. 메모 1건 조회 (삭제 제외)

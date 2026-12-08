@@ -9,11 +9,17 @@ from app.enums.risk_event_enum import RiskEventLevel, RiskEventStatus
 from app.enums.risk_event_action_enum import RiskEventActionActorType
 from app.enums.common_enum import Instrument, EmotionType, ChecklistStatus
 from app.enums.message_enum import MessageRole, MessageInputType
+from app.enums.user_enum import UserGender
 from app.models.risk_event_model import RiskEvent
 from app.models.appointment_model import Appointment
 from app.models.message_model import Message
 from app.schema.doctor_schema import (
+    DoctorMeResponseDTO,
     DashboardSummaryResponseDTO,
+    DashboardStatsResponseDTO,
+    CountByLabelDTO,
+    WeeklyVisitDTO,
+    RiskGradeCountDTO,
     RoomResponseDTO,
     DoctorPatientResponseDTO,
     DoctorPatientProfileResponseDTO,
@@ -67,6 +73,11 @@ KST = timezone(timedelta(hours=9)) # UTC+9
 
 # 환자 정렬용 위험 등급 순위 (알림 없음 = 0)
 RISK_RANK = {RiskEventLevel.HIGH: 3, RiskEventLevel.MEDIUM: 2, RiskEventLevel.LOW: 1}
+
+# 의사 메인 통계
+STATS_WEEKS = 8
+AGE_GROUP_LABELS = ["10대", "20대", "30대", "40대", "50대", "60대+"]   # frontapp/mocks/doctor/dashboard.mock.ts와 같게
+PHQ9_SEVERITY_ORDER = ["minimal", "mild", "moderate", "moderately_severe", "severe"]
 
 # 환자 목록 탭 -> 그날 예약 상태
 TAB_STATUS = {"waiting": AppointmentStatus.WAITING, "booked": AppointmentStatus.BOOKED}
@@ -233,7 +244,12 @@ class DoctorService:
         return RiskEventResponseDTO(
             id=event.id,
             level=event.level,
-            patient=DoctorPatientBriefDTO(id=event.user_id, name=event.patient.name if event.patient else None),
+            patient=DoctorPatientBriefDTO(
+                id=event.user_id,
+                name=event.patient.name if event.patient else None,
+                gender=event.patient.gender if event.patient else None,
+                birth_date=event.patient.birth_date if event.patient else None
+            ),
             evidence=event.evidence,
             origin=event.origin,
             status=event.status,
@@ -254,7 +270,9 @@ class DoctorService:
             end_at=appointment.end_at,
             patient=DoctorPatientBriefDTO(
                 id=appointment.patient_id,
-                name=appointment.patient.name if appointment.patient else None
+                name=appointment.patient.name if appointment.patient else None,
+                gender=appointment.patient.gender if appointment.patient else None,
+                birth_date=appointment.patient.birth_date if appointment.patient else None
             ),
             visit_type=appointment.visit_type,
             kind=appointment.kind,
@@ -262,6 +280,18 @@ class DoctorService:
             room_id=appointment.room_id,
             status=appointment.status
         )
+
+
+    # 0. 내 정보 (사이드바) - 프로필이 없으면 404 (진료실 목록과 같게)
+    async def get_me(self, doctor_id: int) -> DoctorMeResponseDTO:
+        profile = await self.repo.find_doctor_profile(doctor_id)
+        if not profile:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="의사 프로필이 없습니다."
+            )
+
+        return DoctorMeResponseDTO(name=profile.user.name, specialty=profile.specialty, hospital_name=profile.hospital.name)
 
 
     # 1. 상단 요약 바
@@ -278,6 +308,57 @@ class DoctorService:
             completed_count=completed_count,
             waiting_count=waiting_count,
             open_risk_count=open_risk_count
+        )
+
+
+    # 1-1. 의사 메인 통계
+    # - 성별·연령대: 담당 환자를 파이썬에서 센다. 연령대는 만 나이 10대 미만은 10대, 60세 이상은 60대+
+    # - 위험도 분포: 환자 목록과 같은 규칙(확인 안 한 알림 중 최고 등급), 알림 없으면 none. 4등급 모두 넣는다.
+    # - PHQ-9 변화: 직전 검사 대비 (결정 1). 최근 < 직전이면 improved, 아니면 notImproved
+    async def get_dashboard_stats(self, doctor_id: int) -> DashboardStatsResponseDTO:
+        now = datetime.now(KST)
+        patients = await self.repo.find_care_patients(doctor_id, None)
+        patient_ids = [patient.id for patient in patients]
+
+        active, ended = await self.repo.count_care_relations(doctor_id)
+        risk_event_count_7d = await self.repo.count_risk_events_since(doctor_id, now - timedelta(days=7))
+
+        # 주간 진료: 이번 주 월요일부터 거꾸로 8주
+        this_monday = today_kst() - timedelta(days=today_kst().weekday())
+        weeks = [this_monday - timedelta(weeks=i) for i in range(STATS_WEEKS - 1, -1, -1)]
+        visits = dict(await self.repo.count_weekly_visits(doctor_id, kst_day_range(weeks[0])[0]))
+
+        top_risks: dict[int, RiskEvent] = {}
+        for event in await self.repo.find_risk_events(doctor_id, RiskEventStatus.OPEN, patient_ids):
+            top_risks.setdefault(event.user_id, event)
+        grades = Counter(top_risks[p].level.value if p in top_risks else "none" for p in patient_ids)
+
+        phq9 = await self.repo.find_latest_phq9(patient_ids)
+        pairs = [rows for rows in phq9.values() if len(rows) == 2]
+        improved = sum(1 for latest, previous in pairs if latest.total_score < previous.total_score)
+        severities = Counter(rows[0].severity for rows in phq9.values())
+
+        ages = Counter(
+            AGE_GROUP_LABELS[min(max(age // 10, 1), 6) - 1]
+            for age in (age_of(patient.birth_date) for patient in patients) if age is not None
+        )
+        genders = Counter(patient.gender for patient in patients)
+
+        return DashboardStatsResponseDTO(
+            patient_count={"active": active, "ended": ended},
+            risk_event_count_7d=risk_event_count_7d,
+            phq9_change={"improved": improved, "notImproved": len(pairs) - improved},
+            gender={"female": genders[UserGender.FEMALE], "male": genders[UserGender.MALE]},
+            age_groups=[CountByLabelDTO(label=label, count=ages[label]) for label in AGE_GROUP_LABELS],
+            weekly_visits=[WeeklyVisitDTO(week_start=week, count=visits.get(week, 0)) for week in weeks],
+            risk_distribution=[RiskGradeCountDTO(grade=grade, count=grades[grade]) for grade in ("high", "medium", "low", "none")],
+            phq9_severity=[
+                CountByLabelDTO(label=label, count=count)
+                for label, count in sorted(
+                    severities.items(),
+                    key=lambda item: PHQ9_SEVERITY_ORDER.index(item[0]) if item[0] in PHQ9_SEVERITY_ORDER else len(PHQ9_SEVERITY_ORDER)
+                )
+            ]
         )
 
 
@@ -357,10 +438,20 @@ class DoctorService:
         for appointment in day_appointments:
             appointments.setdefault(appointment.patient_id, appointment)
 
-        # 환자별 최고 등급 알림 (등급 높은 순 -> 최신순으로 오므로 처음 것이 대표)
+        # 환자별 최고 등급 알림 (등급 높은 순 -> 최신순으로 오므로 처음 것이 대표) + 확인 안 한 알림 수
         top_risks: dict[int, RiskEvent] = {}
+        open_risk_counts: Counter = Counter()
         for event in await self.repo.find_risk_events(doctor_id, RiskEventStatus.OPEN, patient_ids):
             top_risks.setdefault(event.user_id, event)
+            open_risk_counts[event.user_id] += 1
+
+        # 차트번호(내 병원, 프로필 없으면 모두 null)·PHQ-9·진료 이력·7일 상담 수 (환자 id 목록으로 한 번씩)
+        now = datetime.now(KST)
+        profile = await self.repo.find_doctor_profile(doctor_id)
+        chart_nos = await self.repo.find_chart_nos(patient_ids, profile.hospital_id) if profile else {}
+        phq9 = await self.repo.find_latest_phq9(patient_ids)
+        visit_times = await self.repo.find_visit_times(doctor_id, patient_ids, now)
+        chat_counts = await self.repo.count_chat_sessions_since(patient_ids, now - timedelta(days=7))
 
         # 탭 필터: 그 상태인 예약이 있는 환자만
         if tab in TAB_STATUS:
@@ -380,6 +471,8 @@ class DoctorService:
         for patient in sorted(patients, key=sort_key):
             risk = top_risks.get(patient.id)
             appointment = appointments.get(patient.id)
+            scores = [row.total_score for row in phq9.get(patient.id, [])]
+            last_visit_at, next_appointment_at = visit_times.get(patient.id, (None, None))
             result.append(DoctorPatientResponseDTO(
                 id=patient.id,
                 name=patient.name,
@@ -390,23 +483,41 @@ class DoctorService:
                     appointment_id=appointment.appointment_id,
                     scheduled_at=appointment.scheduled_at,
                     status=appointment.status
-                ) if appointment else None
+                ) if appointment else None,
+                chart_no=chart_nos.get(patient.id),
+                latest_phq9=scores[0] if scores else None,
+                phq9_change=scores[0] - scores[1] if len(scores) == 2 else None,
+                open_risk_count=open_risk_counts[patient.id],
+                last_visit_at=last_visit_at,
+                next_appointment_at=next_appointment_at,
+                chat_count_7d=chat_counts.get(patient.id, 0),
+                # 결정 2: 종결 환자는 목록에 없다. 진료 완료 0회 + 다음 예약 있음 = 초진 예정
+                care_status="first_scheduled" if last_visit_at is None and next_appointment_at else "active"
             ))
 
         return result
 
 
-    # 4. 오늘 예약 일정
+    # 4. 오늘 예약 일정 / 월 예약 목록
     # - 임의 결정 D-03 (결정-50 미정): 담당 환자의 예약만 보여 준다.
-    async def get_appointments(self, doctor_id: int, day: date | None) -> list[DoctorAppointmentResponseDTO]:
-        start, end = kst_day_range(day or today_kst())
-        appointments = await self.repo.find_appointments(doctor_id, start, end)
+    # - month("2026-12")가 오면 그 달 1일 ~ 다음 달 1일(KST), 취소 포함 (date와 같이 오는 경우는 라우터가 422)
+    async def get_appointments(
+        self, doctor_id: int, day: date | None, month: str | None = None
+    ) -> list[DoctorAppointmentResponseDTO]:
+        if month:
+            first_day = date(*map(int, month.split("-")), 1)
+            start, end = kst_day_range(first_day)[0], kst_day_range(add_months(first_day, 1))[0]
+        else:
+            start, end = kst_day_range(day or today_kst())
+        appointments = await self.repo.find_appointments(doctor_id, start, end, include_cancelled=month is not None)
         return [self._to_appointment_response(appointment) for appointment in appointments]
 
 
-    # 5. 위험 환자 알림 목록
-    async def get_risk_events(self, doctor_id: int, risk_status: RiskEventStatus) -> list[RiskEventResponseDTO]:
-        events = await self.repo.find_risk_events(doctor_id, risk_status)
+    # 5. 위험 환자 알림 목록 (all이면 모든 상태)
+    async def get_risk_events(
+        self, doctor_id: int, risk_status: RiskEventStatus | Literal["all"]
+    ) -> list[RiskEventResponseDTO]:
+        events = await self.repo.find_risk_events(doctor_id, None if risk_status == "all" else risk_status)
         return [self._to_risk_response(event) for event in events]
 
 
@@ -559,7 +670,12 @@ class DoctorService:
 
         return ChatSessionDetailResponseDTO(
             id=session.id,
-            patient=DoctorPatientBriefDTO(id=session.user_id, name=session.user.name if session.user else None),
+            patient=DoctorPatientBriefDTO(
+                id=session.user_id,
+                name=session.user.name if session.user else None,
+                gender=session.user.gender if session.user else None,
+                birth_date=session.user.birth_date if session.user else None
+            ),
             session_type=session.session_type,
             status=session.status,
             end_reason=session.end_reason,
@@ -637,7 +753,12 @@ class DoctorService:
 
         return RiskEventDetailResponseDTO(
             id=event.id,
-            patient=DoctorPatientBriefDTO(id=event.user_id, name=event.patient.name if event.patient else None),
+            patient=DoctorPatientBriefDTO(
+                id=event.user_id,
+                name=event.patient.name if event.patient else None,
+                gender=event.patient.gender if event.patient else None,
+                birth_date=event.patient.birth_date if event.patient else None
+            ),
             level=event.level,
             status=event.status,
             source=event.source,
@@ -756,12 +877,17 @@ class DoctorService:
                 phq9_severity=phq9.severity if phq9 else None
             ))
 
-        names = await self.repo.find_user_names({patient_id})
+        user = await self.repo.find_patient_info(patient_id)
 
         # TODO: 하루에 감정 기록이 여러 건이면 일별 그래프 값을 어떻게 할지 미정 -> 지금처럼 기록을 그대로 내려 준다.
         return EmotionReportResponseDTO(
             patient_id=patient_id,
-            patient=DoctorPatientBriefDTO(id=patient_id, name=names.get(patient_id)),
+            patient=DoctorPatientBriefDTO(
+                id=patient_id,
+                name=user.name if user else None,
+                gender=user.gender if user else None,
+                birth_date=user.birth_date if user else None
+            ),
             period=period,
             start_date=first_day,
             end_date=next_day - timedelta(days=1),
@@ -863,7 +989,12 @@ class DoctorService:
         history = await self.repo.find_intake_sessions(patient_id, INTAKE_HISTORY_LIMIT)
 
         return IntakeResultResponseDTO(
-            patient=DoctorPatientBriefDTO(id=patient_id, name=user.name if user else None),
+            patient=DoctorPatientBriefDTO(
+                id=patient_id,
+                name=user.name if user else None,
+                gender=user.gender if user else None,
+                birth_date=user.birth_date if user else None
+            ),
             session_id=session.id,
             status=session.status,
             started_at=session.started_at,
@@ -949,6 +1080,11 @@ class DoctorService:
             )
 
 
+    # 17-1. 예약 1건 (변경 이력 포함) - 403·404는 일정 변경과 같은 규칙 (_get_my_appointment)
+    async def get_appointment(self, doctor_id: int, appointment_id: int) -> AppointmentDetailResponseDTO:
+        return self._to_appointment_detail(await self._get_my_appointment(doctor_id, appointment_id))
+
+
     # 17. 환자별 예약 (월) + 변경·취소·노쇼 횟수 (임의 결정 D-28)
     async def get_patient_appointments(
         self, doctor_id: int, patient_id: int, month: str | None
@@ -961,13 +1097,18 @@ class DoctorService:
 
         appointments = await self.repo.find_patient_appointments(doctor_id, patient_id, start, end)
         reschedule_count, cancel_count, no_show_count = await self.repo.count_patient_appointment_stats(doctor_id, patient_id)
-        names = await self.repo.find_user_names({patient_id})
+        user = await self.repo.find_patient_info(patient_id)
 
         # 다음 예약 (month와 상관없이 지금 이후 가장 이른 1건)
         next_appointment = await self.repo.find_next_appointment(doctor_id, patient_id, datetime.now(KST))
 
         return PatientAppointmentsResponseDTO(
-            patient=DoctorPatientBriefDTO(id=patient_id, name=names.get(patient_id)),
+            patient=DoctorPatientBriefDTO(
+                id=patient_id,
+                name=user.name if user else None,
+                gender=user.gender if user else None,
+                birth_date=user.birth_date if user else None
+            ),
             month=month,
             reschedule_count=reschedule_count,
             cancel_count=cancel_count,

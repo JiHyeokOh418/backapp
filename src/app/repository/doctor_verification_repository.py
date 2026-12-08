@@ -123,6 +123,36 @@ class DoctorVerificationRepository:
             raise
 
 
+    # 4-1. 대기 중 신청 수정 -> 바뀌었으면 True (그사이 승인·반려됐으면 False)
+    # - status='pending'일 때만 UPDATE. 오너 신청이면 재직증명서(owner_applications)도 같은 트랜잭션으로 바꾼다.
+    async def update_pending_verification(
+        self, verification_id: int, verification_data: dict, employment_file_url: str | None = None
+    ) -> bool:
+        try:
+            result = await self.db.execute(
+                update(DoctorVerification)
+                .where(DoctorVerification.id == verification_id, DoctorVerification.status == DoctorVerificationStatus.PENDING)
+                .values(**verification_data)
+            )
+            if result.rowcount == 0:
+                await self.db.rollback()
+                return False
+
+            if employment_file_url is not None:
+                await self.db.execute(
+                    update(OwnerApplication)
+                    .where(OwnerApplication.verification_id == verification_id)
+                    .values(employment_file_url=employment_file_url)
+                )
+
+            await self.db.commit()
+            return True
+
+        except Exception:
+            await self.db.rollback()
+            raise
+
+
     # 5. 신청 1건 조회 (신청자·병원 이름 포함)
     # - populate_existing: 승인·반려 직후 다시 조회할 때 세션에 남은 옛 값 대신 DB 값으로 덮어쓴다.
     async def find_verification_by_id(self, verification_id: int) -> VerificationRow | None:

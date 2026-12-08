@@ -260,6 +260,19 @@ class CareRequestRepository:
             .execution_options(populate_existing=True)
         )
 
+    # 환자들 중 우리 병원에서 진료 완료(completed) 예약이 있는 환자 id (doctor_repository.has_completed_visit의 여러 명 버전)
+    async def find_completed_patient_ids(self, hospital_id: int, patient_ids: list[int]) -> set[int]:
+        if not patient_ids:
+            return set()
+        result = await self.db.execute(
+            select(Appointment.patient_id).distinct().where(
+                Appointment.patient_id.in_(patient_ids),
+                Appointment.hospital_id == hospital_id,
+                Appointment.status == AppointmentStatus.COMPLETED,
+            )
+        )
+        return set(result.scalars().all())
+
     async def find_hospital_contact(self, request_id: int, hospital_id: int) -> RequestContact | None:
         result = await self.db.execute(
             self._contact_query().where(
