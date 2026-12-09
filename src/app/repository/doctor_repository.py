@@ -904,6 +904,18 @@ class DoctorRepository:
         return result.scalar_one_or_none() is not None
 
 
+    # 31-1. 환자에게 우리 병원과 연결된(connected) 진료 요청이 있는지 (12-09 결정 D6)
+    async def has_connected_request(self, patient_id: int, hospital_id: int) -> bool:
+        result = await self.db.execute(
+            select(exists().where(
+                CareRequest.patient_id == patient_id,
+                CareRequest.matched_hospital_id == hospital_id,
+                CareRequest.status == CareRequestStatus.CONNECTED,
+            ))
+        )
+        return bool(result.scalar())
+
+
     # 32. 진료실 1건
     async def find_room(self, room_id: int) -> Room | None:
         result = await self.db.execute(select(Room).where(Room.id == room_id))

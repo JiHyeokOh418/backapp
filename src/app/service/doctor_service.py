@@ -1143,6 +1143,13 @@ class DoctorService:
                 detail="의사 프로필이 없습니다."
             )
 
+        # 우리 병원과 연결된 진료 요청이 있으면 진료 요청 화면에서 확정하게 막는다 (12-09 결정 D6)
+        if await self.repo.has_connected_request(request.patient_id, profile.hospital_id):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="진료 요청이 연결된 환자예요. 진료 요청 화면에서 예약을 확정해 주세요."
+            )
+
         # 진료실은 내 병원의 사용 중인 방만
         if request.room_id is not None:
             room = await self.repo.find_room(request.room_id)
