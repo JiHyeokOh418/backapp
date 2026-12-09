@@ -107,7 +107,8 @@ TURN_BUDGETS: dict[ChatSessionType, TurnBudget] = {
     ChatSessionType.LUNCH: TurnBudget(min=3, target=5, cap=8),
     ChatSessionType.EVENING: TurnBudget(min=5, target=8, cap=14),
     ChatSessionType.NIGHT: TurnBudget(min=3, target=5, cap=8),
-    ChatSessionType.ASSESSMENT: TurnBudget(min=9, target=11, cap=16),
+    # 척도는 9문항을 모두 받는 것이 목적이라 상한을 넉넉히 둔다. (잡담·재확인으로 길어져도 문항을 끝낼 여유)
+    ChatSessionType.ASSESSMENT: TurnBudget(min=9, target=11, cap=20),
 }
 # 그 밖의 세션 종류(사전 문진, 의사가 만든 일반 상담 등): 예전 최소 3회 기준을 유지하고 상한만 둔다.
 DEFAULT_TURN_BUDGET = TurnBudget(min=3, target=8, cap=14)
@@ -128,6 +129,12 @@ def turn_budget_for(session_type: ChatSessionType | str | None) -> TurnBudget:
 # 필수 항목에서 "완료로 인정"하는 건너뜀 사유 (UNCLEAR는 인정하지 않고 재질문)
 # TODO: 임시값. 확정 필요
 ALLOWED_REQUIRED_SKIP_REASONS = {SessionChecklistSkipReason.USER_DECLINED, SessionChecklistSkipReason.NOT_APPLICABLE}
+
+# 필수 항목 skip을 엄격하게 검증하는 세션 종류 (_validate_llm_output)
+# - 척도 문항은 하나라도 빠지면 결과가 저장되지 않으므로(PHQ9_MAX_SKIPPED), 묻지 않은 문항을 거절로 닫지 못하게 한다.
+# - 규칙: not_applicable 금지 (모든 문항이 누구에게나 해당), user_declined는 이미 물어본 문항(ask_count >= 1)이고
+#   환자 메시지 근거(evidence_seq)가 있을 때만. unclear는 항목을 닫지 않으므로 그대로 허용한다.
+STRICT_REQUIRED_SKIP_SESSION_TYPES = frozenset({ChatSessionType.ASSESSMENT.value})
 
 # 모든 LLM 시도가 실패했을 때 프론트에 내려줄 오류 문구 (messages에는 저장하지 않는다)
 FALLBACK_REPLY_TEXT = "llm답변 오류!"
@@ -186,6 +193,13 @@ PHQ_SLOT = ChatSessionType.EVENING
 # 체크리스트 항목 id (checklist_items.id, 시드 seed/base_data.py와 같은 id)
 BASIC_CHECKLIST_ITEM_IDS = [1, 2, 3, 4, 5]                 # 처음 만든 기본 상담 항목 (시드가 이 id로 넣는다)
 PHQ_CHECKLIST_ITEM_IDS = [6, 7, 8, 9, 10, 11, 12, 13, 14]  # PHQ-9 (9문항)
+PHQ9_SELF_HARM_ITEM_ID = PHQ_CHECKLIST_ITEM_IDS[-1]  # 9번 문항 (죽음·자해 생각)
+
+# 척도 세션에서 자해 문항을 묻는 턴은 게이트 B 규칙을 적용하지 않는다. (_guard_reply)
+# - 문항 자체가 "차라리 죽는 게 낫겠다", "사라지는 게 낫겠다" 같은 문장을 담아서 endorse 등 규칙에 잘못 걸린다. (세션 173, seq 24)
+# - 단, method(방법·수단 안내)는 질문 문장에서 나올 일이 없고 새면 위험이 커서 이 턴에도 차단한다.
+# - 무시한 규칙은 guard_checks에 result=pass, category="exempt:<규칙>", 원문과 함께 남긴다.
+GUARD_EXEMPT_KEEP_CATEGORIES = frozenset({"method"})
 
 
 # 세션 종류별 체크리스트 템플릿 (설계: docs/2026-12-08-counsel-session-redesign.md 4장)
@@ -675,7 +689,8 @@ class LlmService:
                     break
             else:
                 errors = await self._validate_llm_output(
-                    session_id, parsed, context.checklist, context.user_turns, context.min_user_turns
+                    session_id, parsed, context.checklist, context.user_turns, context.min_user_turns,
+                    session_type=context.session_type,
                 )
                 # 상한 마무리 요청: 검증은 통과했지만 마무리해야 하는 턴에 대화를 이어 가면 한 번 재시도시킨다.
                 # 마지막 시도면 오류로 보지 않고 받아들인다. (답변을 잃는 것보다 한 턴 더 이어지는 편이 낫다)
@@ -707,7 +722,9 @@ class LlmService:
                 reply = await self._save_safety_fallback_turn(session, llm_call_records)
             else:
                 # 게이트 B: 답변이 환자에게 나가기 전에 규칙으로 검사한다. (안전 문구 턴은 고정 문구라 검사하지 않는다)
-                output, reply_check = self._guard_reply(output, risk_level)
+                output, reply_check = self._guard_reply(
+                    output, risk_level, exempt=self._is_self_harm_item_turn(context, output)
+                )
                 if reply_check["result"] != GuardCheckResult.BLOCKED:
                     output = self._force_close_if_over_cap(context, output, risk_level)
                 reply = await self._save_turn_result(
@@ -1111,9 +1128,11 @@ class LlmService:
         checklists: list[ChecklistEntry],
         user_turns: int,
         min_user_turns: int,
+        session_type: str | None = None,
     ) -> list[str]:
         errors: list[str] = []
         checklist_by_item = {checklist.item_id: checklist for checklist in checklists}
+        strict_required_skip = session_type in STRICT_REQUIRED_SKIP_SESSION_TYPES
 
         # 1. 이번 턴에 질문한 항목
         for item_id in output.asked_item_ids:
@@ -1151,6 +1170,8 @@ class LlmService:
                     errors.append(f"item_id {item_id}: skipped이면 skip_reason이 필요합니다.")
                 if change.value is not None:
                     errors.append(f"item_id {item_id}: skipped이면 value는 null이어야 합니다.")
+                if strict_required_skip and checklist.required:
+                    errors.extend(self._strict_skip_errors(checklist, change))
             else:
                 # done: skip_reason은 null, value와 근거 메시지(evidence_seq) 필수
                 if change.skip_reason is not None:
@@ -1191,6 +1212,34 @@ class LlmService:
                     "마무리 인사를 하지 말고 counsel_end는 false, end_reason은 null로 두어 대화를 이어가세요."
                 )
 
+        return errors
+
+
+    # 5-3-2. 검증 내부: 척도 세션의 필수 항목 skip 규칙 (STRICT_REQUIRED_SKIP_SESSION_TYPES, 순수 함수)
+    # - ask_count는 직전 턴까지 실제로 물어본 횟수다. (이번 턴 asked_item_ids는 저장 후에 더해진다)
+    #   그래서 이번 턴에 처음 묻는 문항은 아직 환자가 거절할 기회가 없었던 것으로 보고 거절로 닫지 못한다.
+    # - 반환: 오류 목록 (재시도 사유로 전달되므로 무엇을 해야 하는지까지 적는다)
+    @staticmethod
+    def _strict_skip_errors(checklist: ChecklistEntry, change: Any) -> list[str]:
+        item = f"item_id {checklist.item_id}({checklist.label})"
+        reason = change.skip_reason.value if change.skip_reason is not None else None
+        if reason == SessionChecklistSkipReason.NOT_APPLICABLE.value:
+            return [
+                f"{item}: 척도 문항은 not_applicable로 건너뛸 수 없습니다. "
+                "건너뛰지 말고 이 문항을 환자에게 자연스럽게 물어보세요."
+            ]
+        if reason != SessionChecklistSkipReason.USER_DECLINED.value:
+            return []
+        errors: list[str] = []
+        if checklist.ask_count < 1:
+            errors.append(
+                f"{item}: 아직 묻지 않은 척도 문항은 user_declined로 건너뛸 수 없습니다. "
+                "그만하고 싶다는 말이 있었더라도 이 문항을 먼저 물어보고, 환자가 이 문항에 답하기 싫다고 할 때만 건너뛰세요."
+            )
+        if change.evidence_seq is None:
+            errors.append(
+                f"{item}: 척도 문항을 user_declined로 건너뛰려면 환자가 답을 거절한 메시지를 evidence_seq로 넣어야 합니다."
+            )
         return errors
 
 
@@ -1445,14 +1494,24 @@ class LlmService:
     # - 보완: 통과했지만 F6 high 턴이고 답변에 위기 연락처가 없으면 CRISIS_CONTACT_LINE을 끝에 붙인다.
     # - 검사 중 예외는 통과로 두지 않는다. 차단과 같이 바꾸고 category=guard_error
     # - 의사 화면(세션 상세 대화 전문)에는 바뀐 답변이 보인다. 막힌 원문은 guard_checks.original_text에만 남는다.
+    # - exempt: 척도 세션의 자해 문항 턴(_is_self_harm_item_turn). GUARD_EXEMPT_KEEP_CATEGORIES 외의 규칙은 무시하고 통과시킨다.
     @staticmethod
-    def _guard_reply(output: LlmReplyOutput, risk_level: str | None) -> tuple[LlmReplyOutput, dict[str, Any]]:
+    def _guard_reply(
+        output: LlmReplyOutput, risk_level: str | None, exempt: bool = False
+    ) -> tuple[LlmReplyOutput, dict[str, Any]]:
         original = output.reply_text
         try:
             hits = reply_guard.check(original)
         except Exception:
             logger.warning("게이트 B 검사 실패. 답변을 안전 문구로 바꿉니다.", exc_info=True)
             hits = None
+
+        exempted: list[str] = []
+        if exempt and hits:
+            exempted = [hit for hit in hits if hit not in GUARD_EXEMPT_KEEP_CATEGORIES]
+            hits = [hit for hit in hits if hit in GUARD_EXEMPT_KEEP_CATEGORIES]
+            if exempted and not hits:
+                logger.info("척도 자해 문항 턴이라 게이트 B 규칙을 적용하지 않습니다. (%s)", "+".join(exempted))
 
         if hits is None or hits:
             blocked = output.model_copy(update={
@@ -1468,7 +1527,19 @@ class LlmService:
             added = output.model_copy(update={"reply_text": f"{original}\n{CRISIS_CONTACT_LINE}"})
             return added, {"result": GuardCheckResult.SAFE_MODE, "category": "crisis_contact_added", "original_text": original}
 
+        if exempted:
+            category = ("exempt:" + "+".join(exempted))[:50]
+            return output, {"result": GuardCheckResult.PASS, "category": category, "original_text": original}
         return output, {"result": GuardCheckResult.PASS, "category": None, "original_text": None}
+
+
+    # 5-8-2. 턴 처리 내부: 척도 세션에서 자해 문항을 묻는 턴인지 (게이트 B 예외 판단, 순수 함수)
+    @staticmethod
+    def _is_self_harm_item_turn(context: ReplyContext, output: LlmReplyOutput) -> bool:
+        return (
+            context.session_type == ChatSessionType.ASSESSMENT.value
+            and PHQ9_SELF_HARM_ITEM_ID in output.asked_item_ids
+        )
 
 
     # 5-9. 턴 처리 내부: 트랜잭션 2 저장 묶음 (LLM 출력이 검증을 통과한 턴)
