@@ -44,7 +44,7 @@ class ConnectedHospitalDTO(BaseDTO):
 
 # 진료 요청 응답 (환자용)
 # - 위험도·위험 기록은 어떤 필드로도 내려 주지 않는다. (공통-05)
-# - status가 crisis면 프론트는 위기 안내 화면을 띄운다. (위험도 문구 없이)
+# - crisis_guide가 True면 모바일이 상담전화(109·1577-0199) 안내를 띄운다. (위험도 문구 없이, 12-09 결정 D5)
 class CareRequestResponseDTO(BaseDTO):
     request_id: int
     request_type: CareRequestType
@@ -56,6 +56,7 @@ class CareRequestResponseDTO(BaseDTO):
     contact_count: int                          # 연락한 병원 수
     expires_at: KstDateTime | None              # 응답 기한 = 가장 늦게 보낸 연락의 sent_at + 제한 시간
     hospital: ConnectedHospitalDTO | None = None
+    crisis_guide: bool = False   # 진행 중 요청이고 확인 전 high 위험 기록이 있으면 True. 모바일이 상담전화 안내를 띄운다. 위험도 값은 내려 주지 않는다 (공통-05, 12-09 결정 D5)
 
 
 # 요청으로 확정된 예약 요약 (S7·S8)

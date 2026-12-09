@@ -101,7 +101,7 @@ class CareRequestRepository:
             select(func.pg_advisory_xact_lock(CARE_REQUEST_CREATE_LOCK_KEY, patient_id % 2_147_483_647))
         )
 
-    # 확인 전(open) high 위험 기록이 있는지 (있으면 병원 연락 대신 crisis)
+    # 확인 전(open) high 위험 기록이 있는지 (있으면 응답에 crisis_guide, 병원 연락은 그대로 12-09 결정 D5)
     async def has_open_high_risk(self, patient_id: int) -> bool:
         result = await self.db.execute(
             select(exists().where(
