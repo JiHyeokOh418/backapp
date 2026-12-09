@@ -218,7 +218,92 @@ BASIC_CHECKLIST_ITEMS = [
     ], strict=True)
 ]
 
-CHECKLIST_ITEMS = BASIC_CHECKLIST_ITEMS + PHQ9_CHECKLIST_ITEMS
+# 시간대별 체크리스트 (설계: docs/2026-12-08-counsel-session-redesign.md 4장)
+# - 시간대마다 필수 항목(직접 묻는다) + 후보 묶음에서 뽑는 기록 항목(말하면 기록, 대화가 끊길 때만 묻는다)으로 쓴다.
+#   어느 시간대에 어떤 역할로 붙는지는 서비스의 템플릿이 정한다. 여기서는 항목 정의만 둔다.
+# - 기존 1~5번은 문구를 바꾸지 않는다. (세션 체크리스트는 id만 가리켜서, 고치면 과거 기록의 뜻이 바뀐다)
+# - "직접 묻지 않는다"가 들어간 항목은 기록 전용이다. (캐묻는 느낌을 줄 수 있는 주제)
+# - 답 형식: 보기형·점수형은 직접 묻는 필수 항목에만 쓴다. 기록 항목은 예/아니오 또는 서술형이다.
+#   (지나가듯 한 말을 보기에 끼워 맞추거나 점수를 짐작하면 정확도가 떨어진다)
+#   종류가 정해지지 않는 서술형(일정, 하는 일)은 value에 키워드만 넣게 한다.
+SLOT_CHECKLIST_START_ID = 15
+SLOT_CHECKLIST_ITEMS = [
+    dict(id=item_id, item_key=key, label=label, instruction=instruction, answer_type=answer_type,
+         options=options, is_active=True, instrument=None, item_no=None)
+    for item_id, (key, label, instruction, answer_type, options) in enumerate([
+        # 15 아침 필수
+        ("sleep_quality", "수면의 질", "지난밤 잠을 얼마나 편하게 잤는지 물어본다.",
+         ChecklistItemAnswerType.CHOICE, {"label": ["푹 잤다", "자다 깼다", "거의 못 잤다"]}),
+        # 16 아침 후보
+        ("today_concern", "오늘 신경 쓰이는 일", "오늘 신경 쓰이거나 걱정되는 일이 있는지 기록한다.",
+         ChecklistItemAnswerType.TEXT, None),
+        # 17~18 점심 필수
+        ("meal_today", "끼니 챙김", "오늘 아침과 점심을 챙겨 먹었는지 일상적인 말로 물어본다.",
+         ChecklistItemAnswerType.CHOICE, {"label": ["잘 챙겼다", "한 끼 이상 걸렀다", "거의 못 먹었다"]}),
+        ("energy_level", "지금 기운",
+         "지금 몸과 마음의 기운이 어느 정도인지 묻는다. 숫자로 답하기 어려워하면 "
+         "\"많이 지친 편인지, 괜찮은 편인지\"로 묻고 0~10으로 환산한다.",
+         ChecklistItemAnswerType.SCALE, {"min": 0, "max": 10}),
+        # 19 저녁 필수
+        ("day_highlight", "오늘 기억에 남는 일",
+         "오늘 있었던 일 중 기억에 남는 일을 물어본다. 좋은 일이든 힘든 일이든 괜찮다.",
+         ChecklistItemAnswerType.TEXT, None),
+        # 20 밤 필수
+        ("sleep_difficulty", "잠들기 어려움", "지금 잠들기 어려운 상태인지 조용히 물어본다.",
+         ChecklistItemAnswerType.BOOLEAN, None),
+        # 21 밤 후보
+        ("night_thoughts", "잠 못 들게 하는 마음",
+         "잠을 방해하는 생각이나 마음이 있는지 기록한다. 말하고 싶지 않아 하면 넘어간다.",
+         ChecklistItemAnswerType.TEXT, None),
+        # 22~25 아침 후보
+        ("morning_body", "아침 몸 상태", "아침에 몸이 무겁거나 피곤했다고 하는지 기록한다.",
+         ChecklistItemAnswerType.BOOLEAN, None),
+        ("today_plan", "오늘 일정",
+         "오늘 어떤 하루를 보낼 예정인지 기록한다. "
+         "value에는 문장으로 쓰지 말고 핵심 키워드만 쉼표로 구분해 넣는다. (예: \"학교 갔다가 조퇴하고 병원 가요\" -> \"학교, 조퇴, 병원\")",
+         ChecklistItemAnswerType.TEXT, None),
+        ("breakfast", "아침 식사", "아침을 먹었는지 기록한다.",
+         ChecklistItemAnswerType.BOOLEAN, None),
+        ("bad_dream", "악몽", "지난밤 악몽을 꾸거나 꿈 때문에 깼는지 기록한다.",
+         ChecklistItemAnswerType.BOOLEAN, None),
+        # 26~28 점심 후보
+        ("morning_activity", "오전에 한 일", "오전에 무엇을 하며 보냈는지 기록한다.",
+         ChecklistItemAnswerType.TEXT, None),
+        ("focus_level", "집중 정도", "일이나 공부, 하던 일에 집중이 잘 안 된다고 하는지 기록한다.",
+         ChecklistItemAnswerType.BOOLEAN, None),
+        ("stress_level", "스트레스 정도", "스트레스를 크게 느끼고 있다고 하는지 기록한다.",
+         ChecklistItemAnswerType.BOOLEAN, None),
+        # 29~33 저녁 후보 (33은 밤 후보와 공용)
+        ("social_contact", "사람과의 교류", "오늘 누군가와 만나거나 연락하며 이야기를 나눴는지 기록한다.",
+         ChecklistItemAnswerType.BOOLEAN, None),
+        ("physical_activity", "몸 움직이기", "산책이나 운동처럼 몸을 움직였는지 기록한다.",
+         ChecklistItemAnswerType.BOOLEAN, None),
+        ("hard_moment", "힘들었던 순간", "오늘 힘들거나 속상했던 순간이 있었는지 기록한다.",
+         ChecklistItemAnswerType.TEXT, None),
+        ("self_care_time", "나를 위한 시간", "쉬거나 좋아하는 일을 하며 자신을 위한 시간을 가졌는지 기록한다.",
+         ChecklistItemAnswerType.BOOLEAN, None),
+        ("tomorrow_worry", "내일 걱정", "내일 일로 걱정되는 것이 있는지 기록한다.",
+         ChecklistItemAnswerType.TEXT, None),
+        # 34~36 밤 후보
+        ("body_tension", "몸의 긴장", "몸이 긴장되거나 불편해서 쉬기 어려운지 기록한다.",
+         ChecklistItemAnswerType.BOOLEAN, None),
+        ("pre_sleep_activity", "잠들기 전 하는 일",
+         "지금 무엇을 하며 시간을 보내고 있는지 기록한다. "
+         "value에는 문장으로 쓰지 말고 핵심 키워드만 쉼표로 구분해 넣는다. (예: \"유튜브 보다가 지금은 누워서 음악 듣고 있어\" -> \"유튜브, 음악\")",
+         ChecklistItemAnswerType.TEXT, None),
+        ("loneliness", "외로움", "직접 묻지 않는다. 환자가 외로움을 말하면 기록한다.",
+         ChecklistItemAnswerType.BOOLEAN, None),
+        # 37~39 공통 후보
+        ("went_outside", "바깥에 나감", "오늘 집 밖에 나갔는지 기록한다.",
+         ChecklistItemAnswerType.BOOLEAN, None),
+        ("alcohol", "음주", "직접 묻지 않는다. 환자가 술 이야기를 하면 기록한다.",
+         ChecklistItemAnswerType.BOOLEAN, None),
+        ("body_pain", "몸이 아픈 곳", "아프거나 불편한 곳이 있는지 기록한다.",
+         ChecklistItemAnswerType.TEXT, None),
+    ], start=SLOT_CHECKLIST_START_ID)
+]
+
+CHECKLIST_ITEMS = BASIC_CHECKLIST_ITEMS + PHQ9_CHECKLIST_ITEMS + SLOT_CHECKLIST_ITEMS
 
 
 # ===== 시드 함수 =====
