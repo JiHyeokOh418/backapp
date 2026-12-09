@@ -238,6 +238,22 @@ class CareRequestRepository:
         result = await self.db.execute(stmt)
         return [(rid, patient_id) for rid, patient_id in result.all()]
 
+    # 4. connected인데 '가능' 응답 뒤 기한이 지나도록 예약이 없는 요청 -> expired, (request_id, patient_id) 목록 (12-09 결정 D2)
+    # - booked로 바뀌면 status 조건에서 빠지므로 예약 여부는 따로 보지 않는다.
+    async def expire_unbooked_requests(self, deadline: datetime) -> list[tuple[int, int]]:
+        accepted_before = exists().where(
+            RequestContact.request_id == CareRequest.request_id,
+            RequestContact.status == RequestContactStatus.AVAILABLE,
+            RequestContact.responded_at <= deadline,
+        )
+        result = await self.db.execute(
+            update(CareRequest)
+            .where(CareRequest.status == CareRequestStatus.CONNECTED, accepted_before)
+            .values(status=CareRequestStatus.EXPIRED)
+            .returning(CareRequest.request_id, CareRequest.patient_id)
+        )
+        return [(rid, pid) for rid, pid in result.all()]
+
     # 3. 알림 여러 건을 한 번에 넣고 commit (알림이 없어도 앞의 변경을 commit한다)
     # - 스케줄러와 병원 응답(respond)이 마지막에 같이 쓴다.
     async def create_notifications(self, rows: list[dict]) -> int:

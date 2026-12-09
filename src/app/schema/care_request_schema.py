@@ -207,3 +207,4 @@ class CareRequestExpireRunResultDTO(BaseDTO):
     lock_acquired: bool          # 다른 워커가 실행 중이라 건너뛰었으면 False
     expired_contact_count: int   # 이번에 no_response로 바꾼 연락 수
     expired_request_count: int   # 이번에 expired로 바꾼 요청 수
+    unbooked_request_count: int  # 이번에 연결 후 예약 없이 expired로 바꾼 요청 수 (12-09 결정 D2)

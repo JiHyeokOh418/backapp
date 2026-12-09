@@ -59,6 +59,8 @@ logger = logging.getLogger(__name__)
 CARE_REQUEST_RADIUS_KM = float(os.getenv("CARE_REQUEST_RADIUS_KM", "10"))
 CARE_REQUEST_TIMEOUT_SECONDS = int(os.getenv("CARE_REQUEST_TIMEOUT_SECONDS", "60"))
 CARE_REQUEST_MAX_HOSPITALS = int(os.getenv("CARE_REQUEST_MAX_HOSPITALS", "3"))
+# 연결(가능 응답) 뒤 예약 확정까지 기다리는 시간, 지나면 요청 마감 (12-09 결정 D2)
+CARE_REQUEST_CONNECTED_HOURS = int(os.getenv("CARE_REQUEST_CONNECTED_HOURS", "24"))
 
 REQUEST_TYPE_LABEL = {
     CareRequestType.CONSULT: "상담",
@@ -129,6 +131,14 @@ def _expired_notification(patient_id: int, request_id: int, now: datetime) -> di
     return _build_notification(
         patient_id, "연락 가능한 병원을 찾지 못했어요",
         "병원이 응답하지 않았어요. 잠시 후 다시 요청해 주세요.", now, request_id
+    )
+
+
+# 연결된 병원과 기한 안에 예약이 확정되지 않아 요청이 마감됐을 때 (스케줄러, 12-09 결정 D2)
+def _unbooked_notification(patient_id: int, request_id: int, now: datetime) -> dict:
+    return _build_notification(
+        patient_id, "예약이 잡히지 않아 요청이 마감됐어요",
+        f"연결된 병원과 {CARE_REQUEST_CONNECTED_HOURS}시간 안에 예약이 확정되지 않았어요. 다시 요청해 주세요.", now, request_id
     )
 
 
@@ -791,7 +801,7 @@ class CareRequestExpireService:
 
         if not await self.repo.try_acquire_lock():
             return CareRequestExpireRunResultDTO(
-                lock_acquired=False, expired_contact_count=0, expired_request_count=0
+                lock_acquired=False, expired_contact_count=0, expired_request_count=0, unbooked_request_count=0
             )
 
         # 1. sent_at <= now - 60초 인 sent 연락 -> no_response
@@ -801,12 +811,17 @@ class CareRequestExpireService:
         # 2. 남은 sent 연락이 없는 contacting 요청 -> expired + 환자 알림
         expired = await self.repo.expire_exhausted_requests()
         rows = [_expired_notification(patient_id, request_id, now) for request_id, patient_id in expired]
-        await self.repo.create_notifications(rows)  # 1·2번 변경과 알림을 한 번에 commit
+
+        # 3. 가능 응답 뒤 24시간 안에 예약이 없는 connected 요청 -> expired + 환자 알림 (12-09 결정 D2)
+        unbooked = await self.repo.expire_unbooked_requests(now - timedelta(hours=CARE_REQUEST_CONNECTED_HOURS))
+        rows += [_unbooked_notification(patient_id, request_id, now) for request_id, patient_id in unbooked]
+        await self.repo.create_notifications(rows)  # 1~3번 변경과 알림을 한 번에 commit
 
         return CareRequestExpireRunResultDTO(
             lock_acquired=True,
             expired_contact_count=contact_count,
             expired_request_count=len(expired),
+            unbooked_request_count=len(unbooked),
         )
 
 
@@ -821,8 +836,11 @@ async def run_care_request_expire_loop(
                 service = CareRequestExpireService(CareRequestRepository(db))
                 result = await service.run_once()
 
-            if result.expired_contact_count > 0 or result.expired_request_count > 0:
-                logger.info("진료 요청 무응답 처리: 연락 %s건, 요청 %s건", result.expired_contact_count, result.expired_request_count)
+            if result.expired_contact_count > 0 or result.expired_request_count > 0 or result.unbooked_request_count > 0:
+                logger.info(
+                    "진료 요청 무응답 처리: 연락 %s건, 요청 %s건, 예약 없이 마감 %s건",
+                    result.expired_contact_count, result.expired_request_count, result.unbooked_request_count
+                )
 
         except Exception:
             logger.exception("진료 요청 무응답 스케줄러 실행 중 오류")
