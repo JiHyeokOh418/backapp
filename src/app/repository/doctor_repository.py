@@ -829,17 +829,16 @@ class DoctorRepository:
 
     # 29. 환자별 내 예약 (기간 안, 취소 포함, 시각순)
     async def find_patient_appointments(
-        self, doctor_id: int, patient_id: int, start: datetime, end: datetime
+        self, doctor_id: int, patient_id: int, start: datetime | None, end: datetime | None
     ) -> list[Appointment]:
+        # start·end가 None이면 기간 조건 없이 전체 (12-09 결정 E1)
+        conds = [Appointment.doctor_id == doctor_id, Appointment.patient_id == patient_id]
+        if start is not None:
+            conds += [Appointment.scheduled_at >= start, Appointment.scheduled_at < end]
         query = (
             select(Appointment)
             .options(selectinload(Appointment.patient), selectinload(Appointment.changes))
-            .where(
-                Appointment.doctor_id == doctor_id,
-                Appointment.patient_id == patient_id,
-                Appointment.scheduled_at >= start,
-                Appointment.scheduled_at < end
-            )
+            .where(*conds)
             .order_by(Appointment.scheduled_at, Appointment.appointment_id)
         )
 
