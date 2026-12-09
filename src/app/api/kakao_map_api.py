@@ -12,6 +12,7 @@ from app.dependencie.auth_dependency import get_current_user
 from app.dependencie.rate_limit_dependency import rate_limit, RATE_LIMITED_RESPONSE
 from app.dependencie.consent_dependency import require_consents
 from app.enums.consent_enum import ConsentType
+from app.util.api_doc_util import error_example
 
 
 # 카카오맵(로컬 API) 프록시 API
@@ -24,13 +25,6 @@ router = APIRouter(
     responses={429: RATE_LIMITED_RESPONSE}
 )
 
-
-# Swagger 문서용 공통 에러 응답
-def error_example(description: str, detail: str) -> dict:
-    return {
-        "description": description,
-        "content": {"application/json": {"example": {"detail": detail}}}
-    }
 
 KAKAO_ERRORS = {
     502: error_example("카카오 API 인증·호출 실패", "지도 API 호출에 실패했습니다."),

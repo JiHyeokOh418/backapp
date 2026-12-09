@@ -13,7 +13,7 @@
 """
 import asyncio
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -200,6 +200,18 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
                        ("빈 이름", {"name": "   "})]:
         s, _ = await call("PATCH", "/mypage/profile", body)
         check(f"마이페이지: {name} -> 422", s == 422, s)
+
+    s, d = await call("GET", "/mypage")
+    check("프로필 그림: 고르기 전에는 null (기본 그림)", s == 200 and d["profile"]["profileImage"] is None, d)
+    s, d = await call("PATCH", "/mypage/profile", {"profileImage": "mascot-flower"})
+    check("프로필 그림: 수정 200, 내 정보에 반영", s == 200 and d["profileImage"] == "mascot-flower", d)
+    s, d = await call("GET", "/mypage")
+    check("프로필 그림: 마이페이지 요약에도 반영", s == 200 and d["profile"]["profileImage"] == "mascot-flower", d)
+    for name, body in [("대문자·공백", {"profileImage": "Mascot Flower"}), ("51자", {"profileImage": "a" * 51})]:
+        s, _ = await call("PATCH", "/mypage/profile", body)
+        check(f"프로필 그림: {name} -> 422", s == 422, s)
+    s, d = await call("PATCH", "/mypage/profile", {"profileImage": None})
+    check("프로필 그림: null -> 기본 그림으로 돌아감", s == 200 and d["profileImage"] is None, d)
 
     s, d = await call("GET", "/mypage/settings")
     check("설정: 행이 없으면 기본값 (hideStats=false)", s == 200 and d["hideStats"] is False, d)

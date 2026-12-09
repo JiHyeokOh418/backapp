@@ -66,7 +66,7 @@ class LlmRepository:
     # 세션
     # 1. 예정 세션 일괄 생성 (의사 등록)
     # - flush하면 각 세션의 id가 채워져서, 같은 트랜잭션 안에서 바로 체크리스트 생성에 쓸 수 있다.
-    # - prev_session_id(직전 세션)는 service가 find_latest_session_summary로 미리 찾아서 ChatSession에 넣은 뒤 넘긴다. (없으면 None)
+    # - prev_session_id는 넣지 않는다 (null). 이전 맥락은 상담 턴마다 요약 top-k로 조회한다.
     async def create_sessions(self, sessions: list[ChatSession]) -> list[ChatSession]:
         self.db.add_all(sessions)
         await self.db.flush()
@@ -285,26 +285,6 @@ class LlmRepository:
         return {user_id: started_at for user_id, started_at in result.all()}
 
 
-    # 5-5. 환자별 가장 최근 세션 요약의 session_id -> {user_id: session_id}
-    # - (미사용) prev_session_id 연결을 끊으면서 쓰지 않는다. 이전 맥락은 find_recent_session_summaries(24번)
-    #   TODO: prev_session_id 컬럼을 지울 때 함께 지운다.
-    # - find_latest_session_summary(20번)를 여러 환자에게 한 번에 하는 버전 (직전 세션 prev_session_id용)
-    # - 요약이 없는 환자는 결과에 없다.
-    async def find_latest_summary_session_ids(self, user_ids: list[int]) -> dict[int, int]:
-        if not user_ids:
-            return {}
-
-        query = (
-            select(ChatSession.user_id, SessionSummary.session_id)
-            .join(ChatSession, SessionSummary.session_id == ChatSession.id)
-            .where(ChatSession.user_id.in_(user_ids))
-            .order_by(ChatSession.user_id, SessionSummary.created_at.desc(), SessionSummary.id.desc())
-            .distinct(ChatSession.user_id) # PostgreSQL DISTINCT ON: 환자별 첫 행(가장 최근)만
-        )
-        result = await self.db.execute(query)
-        return {user_id: session_id for user_id, session_id in result.all()}
-
-
     # 5-6. 여러 세션의 체크리스트를 한 번에 생성 (생성한 행 수 반환)
     # - rows = [{"session_id": 1, "item_id": 3, "required": True, "sort_order": 1}, ...]
     # - create_session_checklist(14번)의 여러 세션 버전. status=pending, ask_count=0으로 시작
@@ -443,17 +423,6 @@ class LlmRepository:
         )
         result = await self.db.execute(query)
         return result.scalar_one_or_none()
-
-
-    # 10. 프롬프트용 세션 원문 전체 (seq 순)
-    async def find_messages_for_prompt(self, session_id: int) -> list[Message]:
-        query = (
-            select(Message)
-            .where(Message.session_id == session_id)
-            .order_by(Message.seq.asc())
-        )
-        result = await self.db.execute(query)
-        return list(result.scalars().all())
 
 
     # 11. 화면용 대화 기록 (after_seq 이후 limit개, 커서 방식)
@@ -610,24 +579,6 @@ class LlmRepository:
         await self.db.execute(query)
 
 
-    # 세션 요약
-    # 20. 유저의 가장 최근 세션 요약
-    # - (미사용) prev_session_id 연결을 끊으면서 쓰지 않는다. 이전 맥락은 find_recent_session_summaries(24번)
-    #   TODO: prev_session_id 컬럼을 지울 때 함께 지운다.
-    # - 세션 등록 때 직전 세션(prev_session_id)을 찾는 데 쓴다. 반환값의 session_id가 직전 세션 id이다.
-    # - 요약이 아직 없는 세션(진행 중, 요약 대기·실패·건너뜀)은 대상에서 빠진다. 없으면 None
-    async def find_latest_session_summary(self, user_id: int) -> SessionSummary | None:
-        query = (
-            select(SessionSummary)
-            .join(ChatSession, SessionSummary.session_id == ChatSession.id)
-            .where(ChatSession.user_id == user_id)
-            .order_by(SessionSummary.created_at.desc(), SessionSummary.id.desc())
-            .limit(1)
-        )
-        result = await self.db.execute(query)
-        return result.scalar_one_or_none()
-
-
     # 담당 관계
     # 21. 의사가 해당 환자의 담당인지 (세션 등록 때 1회 확인)
     # - memo_repository.exists_care_relation과 같은 쿼리 (종료되지 않은 관계만)
@@ -692,13 +643,6 @@ class LlmRepository:
         query = select(SessionDocument.document_id).where(SessionDocument.session_id == session_id)
         result = await self.db.execute(query)
         return list(result.scalars().all())
-
-
-    # 24. 세션 1건의 사후요약 -> 없으면 None
-    async def find_session_summary(self, session_id: int) -> SessionSummary | None:
-        query = select(SessionSummary).where(SessionSummary.session_id == session_id)
-        result = await self.db.execute(query)
-        return result.scalar_one_or_none()
 
 
     # 24-1. 이전 세션 요약 top-k (상담 턴 프롬프트의 이전 맥락용) -> [(세션, 요약), ...] 최근 순

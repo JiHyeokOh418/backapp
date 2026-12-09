@@ -11,6 +11,7 @@ from app.schema.calendar_schema import (
 )
 from app.schema.common_schema import ApiResponseDTO
 from app.dependencie.auth_dependency import get_current_user
+from app.util.api_doc_util import error_example
 
 
 # 환자 캘린더 (Figma: MyPage/Calendar, 화면-08, 기록-09, 일정-05)
@@ -18,13 +19,6 @@ from app.dependencie.auth_dependency import get_current_user
 # - 로그인한 사용자 본인의 기록·일정만 다룬다.
 router = APIRouter()
 
-
-# Swagger 문서용 공통 에러 응답
-def error_example(description: str, detail: str) -> dict:
-    return {
-        "description": description,
-        "content": {"application/json": {"example": {"detail": detail}}}
-    }
 
 SCHEDULE_NOT_FOUND = error_example("일정 없음 또는 남의 일정", "일정이 존재하지 않습니다.")
 NOT_PERSONAL = error_example("병원에서 등록한 일정", "병원에서 등록한 일정은 바꿀 수 없습니다.")
@@ -68,6 +62,47 @@ async def get_day(
         success=True,
         message="날짜 상세 조회 완료",
         data=detail
+    )
+
+
+# 2-1. 기간 일정 (일정 화면 '다가오는 일정·지난 일정')
+@router.get(
+    "/schedules",
+    summary="기간 일정 (병원 일정 + 개인 일정, 최대 200일)",
+    response_model=ApiResponseDTO[list[CalendarScheduleDTO]],
+    responses={400: error_example("기간 오류", "기간은 시작일부터 200일 안이어야 합니다.")}
+)
+async def get_schedules(
+    start: date = Query(description="시작 날짜 (포함, KST)"),
+    end: date = Query(description="끝 날짜 (포함, KST)"),
+    current_user: UserClaimDTO = Depends(get_current_user),
+    calendar_service: CalendarService = Depends(get_calendar_service)
+):
+    schedules = await calendar_service.get_schedules(current_user.id, start, end)
+
+    return ApiResponseDTO(
+        success=True,
+        message="기간 일정 조회 완료",
+        data=schedules
+    )
+
+
+# 2-2. 다가오는 병원 일정 (홈 '다음 병원 일정' 카드)
+@router.get(
+    "/schedules/next-visit",
+    summary="다가오는 병원 일정 1건 (정기 상담·진료 예약·검사, 없으면 null)",
+    response_model=ApiResponseDTO[CalendarScheduleDTO | None]
+)
+async def get_next_visit(
+    current_user: UserClaimDTO = Depends(get_current_user),
+    calendar_service: CalendarService = Depends(get_calendar_service)
+):
+    schedule = await calendar_service.get_next_visit(current_user.id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="다가오는 병원 일정 조회 완료",
+        data=schedule
     )
 
 

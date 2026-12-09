@@ -1,5 +1,5 @@
 from collections import Counter
-from datetime import date, datetime, time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 from fastapi import Depends, HTTPException, status
 from app.repository.doctor_repository import DoctorRepository, get_doctor_repository
@@ -70,6 +70,7 @@ from app.util.date_util import kst_day_range, today_kst, add_months
 from app.models.chat_session_model import ChatSession
 
 KST = timezone(timedelta(hours=9)) # UTC+9
+MAX_RANGE_DAYS = 42  # 기간 예약 조회 최대 일수 (월 달력 6주)
 
 # 환자 정렬용 위험 등급 순위 (알림 없음 = 0)
 RISK_RANK = {RiskEventLevel.HIGH: 3, RiskEventLevel.MEDIUM: 2, RiskEventLevel.LOW: 1}
@@ -270,14 +271,15 @@ class DoctorService:
             end_at=appointment.end_at,
             patient=DoctorPatientBriefDTO(
                 id=appointment.patient_id,
-                name=appointment.patient.name if appointment.patient else None,
-                gender=appointment.patient.gender if appointment.patient else None,
-                birth_date=appointment.patient.birth_date if appointment.patient else None
+                name=appointment.patient.name,
+                gender=appointment.patient.gender,
+                birth_date=appointment.patient.birth_date
             ),
             visit_type=appointment.visit_type,
             kind=appointment.kind,
             contact_method=appointment.contact_method,
             room_id=appointment.room_id,
+            room_name=appointment.room.name if appointment.room else None,
             status=appointment.status
         )
 
@@ -510,6 +512,22 @@ class DoctorService:
         else:
             start, end = kst_day_range(day or today_kst())
         appointments = await self.repo.find_appointments(doctor_id, start, end, include_cancelled=month is not None)
+        return [self._to_appointment_response(appointment) for appointment in appointments]
+
+
+    # 4-1. 기간 예약 (일정 관리 월·주 달력, 취소 포함)
+    # - start_date ~ end_date (둘 다 포함), 최대 42일(월 달력 6주)
+    async def get_appointments_in_range(
+        self, doctor_id: int, start_date: date, end_date: date
+    ) -> list[DoctorAppointmentResponseDTO]:
+        if end_date < start_date or (end_date - start_date).days >= MAX_RANGE_DAYS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"기간은 시작일부터 {MAX_RANGE_DAYS}일 안이어야 합니다."
+            )
+
+        start, end = kst_day_range(start_date)[0], kst_day_range(end_date)[1]
+        appointments = await self.repo.find_appointments(doctor_id, start, end, include_cancelled=True)
         return [self._to_appointment_response(appointment) for appointment in appointments]
 
 

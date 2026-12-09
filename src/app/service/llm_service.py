@@ -33,7 +33,7 @@ from app.service.rag_service import RagService, get_rag_service
 from app.service.care_notice_service import CareNoticeService, get_care_notice_service
 from app.service.care_task_service import CareTaskService, get_care_task_service
 from app.enums.mission_enum import CHAT_MISSION_ID
-from app.util.date_util import service_day, service_day_range
+from app.util.date_util import service_day
 from app.ml.emotion_analysis import EmotionAnalyzer, get_emotion_analyzer
 from app.ml import reply_guard
 from app.ml.risk_analysis import (

@@ -31,6 +31,7 @@ from app.schema.common_schema import ApiResponseDTO, PageRequestDTO, PageRespons
 from app.enums.risk_event_enum import RiskEventStatus
 from app.enums.common_enum import Instrument
 from app.dependencie.auth_dependency import get_current_doctor
+from app.util.api_doc_util import error_example
 
 
 # 의사 메인 (Figma: Doctormanagechart, API 명세 F-02)
@@ -40,13 +41,6 @@ from app.dependencie.auth_dependency import get_current_doctor
 #   프론트는 고른 patientId만 바꿔서 같은 API를 다시 부르면 된다.
 router = APIRouter()
 
-
-# Swagger 문서용 공통 에러 응답
-def error_example(description: str, detail: str) -> dict:
-    return {
-        "description": description,
-        "content": {"application/json": {"example": {"detail": detail}}}
-    }
 
 NOT_DOCTOR = error_example("의사가 아님", "get_current_doctor 의사만 사용할 수 있습니다.")
 NOT_IN_CHARGE = error_example("의사가 아니거나 담당 환자가 아님", "담당 환자가 아닙니다.")
@@ -219,6 +213,32 @@ async def get_appointments(
     return ApiResponseDTO(
         success=True,
         message="예약 일정 조회 완료",
+        data=appointments
+    )
+
+
+# 4-1. 기간 예약 (일정 관리 월·주 달력)
+# - 라우트 순서: "/appointments/{appointment_id}"(int)보다 먼저 등록한다.
+@router.get(
+    "/appointments/range",
+    summary="기간 예약 (취소 포함, 최대 42일)",
+    response_model=ApiResponseDTO[list[DoctorAppointmentResponseDTO]],
+    responses={
+        400: error_example("기간 오류", "기간은 시작일부터 42일 안이어야 합니다."),
+        403: NOT_DOCTOR
+    }
+)
+async def get_appointments_in_range(
+    start: date = Query(description="시작 날짜 (포함, KST)"),
+    end: date = Query(description="끝 날짜 (포함, KST)"),
+    current_doctor: UserClaimDTO = Depends(get_current_doctor),
+    doctor_service: DoctorService = Depends(get_doctor_service)
+):
+    appointments = await doctor_service.get_appointments_in_range(current_doctor.id, start, end)
+
+    return ApiResponseDTO(
+        success=True,
+        message="기간 예약 조회 완료",
         data=appointments
     )
 

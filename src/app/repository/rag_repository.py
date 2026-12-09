@@ -32,20 +32,6 @@ class RagRepository:
         await self.db.rollback()
 
 
-    # 문서
-    # 1. source로 문서 조회
-    # - 정상이면 0건 또는 1건이지만, 제약이 없어 중복이 생겼을 수 있으므로 목록으로 반환한다.
-    #   (replace 시 전부 지우면 중복도 함께 정리된다)
-    async def find_documents_by_source(self, source: str) -> list[RagDocument]:
-        query = (
-            select(RagDocument)
-            .where(RagDocument.source == source)
-            .order_by(RagDocument.id)
-        )
-        result = await self.db.execute(query)
-        return list(result.scalars().all())
-
-
     # 2. 전체 문서 조회 (prune 대상 계산용)
     # - service가 폴더의 source 목록과 비교해서, 폴더에 없는 문서의 id를 delete_documents에 넘긴다.
     async def find_all_documents(self) -> list[RagDocument]:

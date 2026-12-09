@@ -69,6 +69,15 @@ def care_patient_ids(doctor_id: int):
     )
 
 
+# 내 예약 조건: 내가 잡은 예약 중 담당 환자 예약 + 진료 연결(request_id 있음)로 잡은 첫 예약
+# - 진료 연결 첫 예약은 담당 관계가 진료 완료 후에 생기므로 따로 넣는다. (예약 목록·요약 숫자·월 건수가 같은 기준)
+def my_appointment(doctor_id: int):
+    return and_(
+        Appointment.doctor_id == doctor_id,
+        or_(Appointment.patient_id.in_(care_patient_ids(doctor_id)), Appointment.request_id.is_not(None))
+    )
+
+
 class DoctorRepository:
 
     # 생성자 주입
@@ -103,8 +112,7 @@ class DoctorRepository:
                 func.count().filter(Appointment.status == AppointmentStatus.WAITING)
             )
             .where(
-                Appointment.doctor_id == doctor_id,
-                Appointment.patient_id.in_(care_patient_ids(doctor_id)),
+                my_appointment(doctor_id),
                 Appointment.scheduled_at >= start,
                 Appointment.scheduled_at < end
             )
@@ -230,20 +238,18 @@ class DoctorRepository:
         return list(result.scalars().all())
 
 
-    # 7. 그날 내 예약 (취소 제외, 시각순)
-    # - patient_ids를 주면 그 환자들 것만
-    # - include_cancelled=True면 취소도 포함 (월 목록)
-    # - 환자 이름이 필요하므로 patient 관계를 selectinload로 미리 불러온다.
+    # 7. 기간 [start, end) 안 내 예약 (시각순, my_appointment 기준)
+    # - patient_ids를 주면 그 환자들 것만, include_cancelled가 아니면 취소 제외
+    # - 환자 이름·진료실 이름이 필요하므로 patient·room 관계를 selectinload로 미리 불러온다.
     async def find_appointments(
-        self, doctor_id: int, start: datetime, end: datetime, patient_ids: list[int] | None = None,
-        include_cancelled: bool = False
+        self, doctor_id: int, start: datetime, end: datetime,
+        patient_ids: list[int] | None = None, include_cancelled: bool = False
     ) -> list[Appointment]:
         query = (
             select(Appointment)
-            .options(selectinload(Appointment.patient))
+            .options(selectinload(Appointment.patient), selectinload(Appointment.room))
             .where(
-                Appointment.doctor_id == doctor_id,
-                Appointment.patient_id.in_(care_patient_ids(doctor_id)),
+                my_appointment(doctor_id),
                 Appointment.scheduled_at >= start,
                 Appointment.scheduled_at < end
             )
@@ -328,8 +334,7 @@ class DoctorRepository:
                 func.count().filter(Appointment.kind == AppointmentKind.PSYCH_TEST)
             )
             .where(
-                Appointment.doctor_id == doctor_id,
-                Appointment.patient_id.in_(care_patient_ids(doctor_id)),
+                my_appointment(doctor_id),
                 Appointment.status != AppointmentStatus.CANCELLED,
                 Appointment.scheduled_at >= start,
                 Appointment.scheduled_at < end
@@ -818,7 +823,7 @@ class DoctorRepository:
     async def find_appointment(self, appointment_id: int) -> Appointment | None:
         query = (
             select(Appointment)
-            .options(selectinload(Appointment.patient), selectinload(Appointment.changes))
+            .options(selectinload(Appointment.patient), selectinload(Appointment.room), selectinload(Appointment.changes))
             .where(Appointment.appointment_id == appointment_id)
             .execution_options(populate_existing=True)
         )
@@ -837,7 +842,7 @@ class DoctorRepository:
             conds += [Appointment.scheduled_at >= start, Appointment.scheduled_at < end]
         query = (
             select(Appointment)
-            .options(selectinload(Appointment.patient), selectinload(Appointment.changes))
+            .options(selectinload(Appointment.patient), selectinload(Appointment.room), selectinload(Appointment.changes))
             .where(*conds)
             .order_by(Appointment.scheduled_at, Appointment.appointment_id)
         )

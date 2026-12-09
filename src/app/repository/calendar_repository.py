@@ -110,6 +110,25 @@ class CalendarRepository:
         return list(result.scalars().all())
 
 
+    # 5-1. 지금 이후 가장 이른 일정 1건 (종류가 types 중 하나)
+    async def find_next_schedule(
+        self, user_id: int, types: tuple[ScheduleType, ...], now: datetime
+    ) -> Schedule | None:
+        query = (
+            select(Schedule)
+            .where(
+                Schedule.user_id == user_id,
+                Schedule.schedule_type.in_(types),
+                Schedule.start_at >= now
+            )
+            .order_by(Schedule.start_at, Schedule.schedule_id)
+            .limit(1)
+        )
+
+        result = await self.db.execute(query)
+        return result.scalar_one_or_none()
+
+
     # 6. 일정 1건
     # - populate_existing: 수정 직후 다시 조회할 때 DB 값으로 덮어쓴다.
     async def find_schedule(self, schedule_id: int) -> Schedule | None:

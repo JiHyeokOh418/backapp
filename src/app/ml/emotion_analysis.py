@@ -117,9 +117,6 @@ class EmotionAnalyzer:
         results = await asyncio.to_thread(self.predict, [text])
         return results[0]
 
-    async def analyze_batch(self, texts: list[str]) -> list[EmotionResult]:
-        return await asyncio.to_thread(self.predict, texts)
-
     def _to_result(self, probs: list[float]) -> EmotionResult:
         scores = {emotion.value: prob for emotion, prob in zip(self.index_to_emotion, probs)}
         dominant = self.index_to_emotion[max(range(len(probs)), key=probs.__getitem__)]

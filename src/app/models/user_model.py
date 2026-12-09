@@ -74,6 +74,7 @@ class User(Base):
         SQLEnum(UserGender, native_enum=False, values_callable=lambda e: [m.value for m in e])
     )  # 성별
     birth_date: Mapped[date | None] = mapped_column(Date)  # 생년월일
+    profile_image: Mapped[str | None] = mapped_column(String(50))  # 프로필 그림 키 (앱 그림 목록의 key). 없으면 기본 그림
     point_balance: Mapped[int] = mapped_column(Integer, nullable=False, default=0)  # 현재 포인트
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),

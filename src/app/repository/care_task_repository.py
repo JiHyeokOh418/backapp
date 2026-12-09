@@ -2,7 +2,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import Depends
 from app.infrastructure.postgresql import get_postgresql_db
 from datetime import date
-from sqlalchemy import select, func
+from sqlalchemy import select
 # 모델, ORM
 from app.models.mission_model import Mission
 from app.models.user_mission_log_model import UserMissionLog
@@ -73,28 +73,5 @@ class CareTaskRepository:
          await self.db.flush()
          return log
     
-    #7. 기간 [start,end] 날짜별 완료 개수 - 취소한 것 제외, mission_ids 안의 목표만(이번주 돌아보기)
-    async def count_completed_by_day(
-              self, user_id: int, mission_ids: list[int], start:date, end:date
-    ) -> dict[date,int]:
-         if not mission_ids:
-              return{}
-         query = (
-              select(UserMissionLog.log_date, func.count())
-              .where(
-                   UserMissionLog.user_id == user_id,
-                   UserMissionLog.mission_id.in_(mission_ids),
-                   UserMissionLog.log_date>=start,
-                   UserMissionLog.log_date<end,
-                   UserMissionLog.completed_at.is_not(None),
-                   UserMissionLog.canceled_at.is_(None)
-              )
-              .group_by(UserMissionLog.log_date)
-         )
-         result = await self.db.execute(query)
-         return {log_date: count for log_date, count in result.all()}
-        
-
-
 def get_care_task_repository(db: AsyncSession = Depends(get_postgresql_db)) -> CareTaskRepository:
     return CareTaskRepository(db)

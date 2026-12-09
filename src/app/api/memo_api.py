@@ -11,19 +11,13 @@ from app.schema.memo_schema import (
 )
 from app.schema.common_schema import ApiResponseDTO
 from app.dependencie.auth_dependency import get_current_doctor
+from app.util.api_doc_util import error_example
 
 
 # 의사 메모 서브페이지 (Doctor_DetailMemo 팝업)
 # - main.py에서 prefix="/doctor"로 등록한다.
 router = APIRouter()
 
-
-# Swagger 문서용 공통 에러 응답
-def error_example(description: str, detail: str) -> dict:
-    return {
-        "description": description,
-        "content": {"application/json": {"example": {"detail": detail}}}
-    }
 
 NOT_IN_CHARGE = error_example("의사가 아니거나 담당 환자가 아님", "담당 환자가 아닙니다.")
 NOT_WRITER = error_example("의사가 아니거나 작성자가 아님", "작성자만 수정·삭제할 수 있습니다.")

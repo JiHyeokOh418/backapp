@@ -16,7 +16,7 @@ from app.ml.emotion_analysis import EmotionAnalyzer
 from app.ml.risk_analysis import F6_LEXICON, RiskAnalyzer
 import app.models
 from app.api import doctor_schedule_api
-from app.api import default_api, auth_api, user_api, memo_api, doctor_verification_api, doctor_api, mypage_api, mood_record_api, reflection_api, diary_api, calendar_api, care_task_api, point_api, llm_api, care_request_api, sleep_record_api, myroom_api, consent_api, admin_api, hospital_owner_api, kakao_map_api
+from app.api import auth_api, user_api, memo_api, doctor_verification_api, doctor_api, mypage_api, mood_record_api, reflection_api, diary_api, calendar_api, care_task_api, point_api, llm_api, care_request_api, sleep_record_api, myroom_api, consent_api, admin_api, hospital_owner_api, kakao_map_api
 from app.api import notification_api
 from app.dependencie.consent_dependency import require_signup_consents
 from app.dependencie.patient_dependency import require_app_patient
@@ -127,12 +127,11 @@ def health_check():
 
 
 # 가입 필수 동의(약관·개인정보·건강정보 등)를 마치지 않은 회원은 회원 기능 API를 쓸 수 없다. (403 CONSENT_REQUIRED)
-# - 적용하지 않음: auth, users(내 정보 조회·수정·탈퇴는 동의 전에도 가능), consents, defaults,
+# - 적용하지 않음: auth, users(내 정보 조회·수정·탈퇴는 동의 전에도 가능), consents,
 #   admin, doctor_verification_api.router(의사 승인 신청은 엔드포인트에서 따로 검사)
 APP_PATIENT_ONLY = [Depends(require_app_patient)]
 SIGNUP_CONSENTS = [Depends(require_signup_consents)]
 
-app.include_router(default_api.router, prefix="/defaults", tags=["defaults"])
 app.include_router(auth_api.router, prefix="/auth", tags=["auth"])
 app.include_router(user_api.router, prefix="/users", tags=["users"])
 app.include_router(consent_api.router, prefix="/consents", tags=["consents"])

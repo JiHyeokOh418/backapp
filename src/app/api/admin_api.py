@@ -14,7 +14,8 @@ from app.schema.admin_schema import (
     OwnerAssignResponseDTO,
 )
 from app.schema.hospital_owner_schema import HospitalDoctorResponseDTO
-from app.api.doctor_verification_api import error_example, NOT_ADMIN
+from app.util.api_doc_util import error_example
+from app.api.doctor_verification_api import NOT_ADMIN
 
 
 # 플랫폼 관리자 (C1, C6~C13) - main.py에서 prefix="/admin"으로 등록한다.

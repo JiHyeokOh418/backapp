@@ -131,6 +131,7 @@ class DoctorAppointmentResponseDTO(BaseDTO):
     kind: AppointmentKind
     contact_method: AppointmentContactMethod   # phone: 전화 / chat: 채팅
     room_id: int | None = None
+    room_name: str | None = None               # 진료실 이름 (진료실이 없으면 null)
     status: AppointmentStatus
 
 

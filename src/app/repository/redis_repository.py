@@ -1,7 +1,6 @@
 from app.infrastructure.redis import get_redis_db
 from redis.asyncio import Redis
 from fastapi import Depends
-from sqlalchemy import insert, select, update, delete, func, exists
 
 class RedisRepository:
 
