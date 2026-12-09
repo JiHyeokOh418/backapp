@@ -288,6 +288,38 @@ class LlmRepository:
     # 5-6. 여러 세션의 체크리스트를 한 번에 생성 (생성한 행 수 반환)
     # - rows = [{"session_id": 1, "item_id": 3, "required": True, "sort_order": 1}, ...]
     # - create_session_checklist(14번)의 여러 세션 버전. status=pending, ask_count=0으로 시작
+    # 환자마다 직전 같은 종류 세션에 들어간 체크리스트 항목 id -> {user_id: {item_id, ...}}
+    # - 일일 세션 생성 때 기록 항목을 뽑으면서 직전 항목을 빼기 위해 쓴다.
+    # - 직전 = 같은 session_type 중 scheduled_at이 가장 늦은 세션 (상태와 관계없이. 놓친 세션도 포함)
+    # - 같은 종류 세션이 없는 환자는 결과에 없다.
+    async def find_last_session_item_ids_by_user(
+        self, user_ids: list[int], session_type: ChatSessionType
+    ) -> dict[int, set[int]]:
+        if not user_ids:
+            return {}
+
+        last_sessions = (
+            select(ChatSession.id, ChatSession.user_id)
+            .where(
+                ChatSession.user_id.in_(user_ids),
+                ChatSession.session_type == session_type,
+                ChatSession.scheduled_at.is_not(None),
+            )
+            .distinct(ChatSession.user_id)
+            .order_by(ChatSession.user_id, ChatSession.scheduled_at.desc(), ChatSession.id.desc())
+            .subquery()
+        )
+        query = (
+            select(last_sessions.c.user_id, SessionChecklist.item_id)
+            .join(SessionChecklist, SessionChecklist.session_id == last_sessions.c.id)
+        )
+        result = await self.db.execute(query)
+        item_ids_by_user: dict[int, set[int]] = {}
+        for user_id, item_id in result.all():
+            item_ids_by_user.setdefault(user_id, set()).add(item_id)
+        return item_ids_by_user
+
+
     async def bulk_create_session_checklist(self, rows: list[dict]) -> int:
         if not rows:
             return 0

@@ -42,7 +42,19 @@ class LlmReplyOutput(BaseModel):
     checklist_changes: list[ChecklistChangeOutput] = Field(description="이번 턴에 상태가 바뀐 항목. 없으면 빈 배열")
     asked_item_ids: list[int] = Field(description="이번 답변에서 질문한 체크리스트 항목 id. 없으면 빈 배열")
     counsel_end: bool = Field(description="체크리스트를 모두 채웠다고 판단하면 true. 최종 판단은 서버가 DB로 확인한다")
-    end_reason: Literal["completed", "safety"] | None = Field(description="종료 요청일 때만 사유, 아니면 null")
+    end_reason: Literal["completed", "user_request", "safety"] | None = Field(
+        description="종료 요청일 때만 사유, 아니면 null. completed: 상담 단계에 따른 마무리, "
+                    "user_request: 환자가 그만하고 싶다는 뜻을 밝혀 일찍 마무리"
+    )
+
+
+# 세션 첫 인사 LLM 출력 (POST /sessions/{id}/opening)
+# - 인사에서는 체크리스트를 다루지 않으므로 체크리스트 변경·질문 항목·종료 요청 필드가 없다.
+class LlmOpeningOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reply_text: str = Field(description="환자에게 보여줄 첫 인사 (1~2문장)")
+    expression: ChatExpression = Field(description="캐릭터 표정. 특별한 감정이 없으면 default")
 
 
 # 세션 사후요약 LLM 출력 (session_summaries 1건)

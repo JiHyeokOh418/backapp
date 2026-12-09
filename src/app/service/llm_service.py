@@ -2,7 +2,8 @@ import asyncio
 import json
 import logging
 import os
-from dataclasses import replace
+import random
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any, NoReturn
@@ -16,11 +17,14 @@ from app.llm_call.llm_call import (
     ChecklistEntry,
     ConversationMessage,
     EmotionScores,
+    OpeningContext,
     PreviousSummary,
     ReferenceChunk,
+    PHASE_MUST_END,
     ReplyContext,
     RiskSignal,
     SummaryContext,
+    session_phase,
 )
 from app.infrastructure.postgresql import AsyncSessionLocal
 from app.repository.llm_repository import LlmRepository, get_llm_repository
@@ -71,6 +75,7 @@ from app.enums.assessment_result_enum import AssessmentResultSource
 from app.enums.session_checklist_enum import SessionChecklistSkipReason
 from app.schema.llm_schema import (
     KST,
+    LlmOpeningOutput,
     LlmReplyOutput,
     LlmSummaryOutput,
     ScheduledSessionCreateDTO,
@@ -86,13 +91,52 @@ from app.schema.llm_schema import (
 # LLM 호출 + 검증을 반복하는 최대 횟수 (첫 호출 1회 + 재시도 1회)
 MAX_LLM_ATTEMPTS = 2
 
-# 세션 종료 판정에 필요한 최소 사용자 메시지 수
-# TODO: 임시값. 확정 필요
-MIN_USER_TURNS = 3
+# 턴 예산: 세션 종류별 상담 길이 (사용자 발화 수 기준, 설계: docs/2026-12-08-counsel-session-redesign.md 5장)
+# - min: 이보다 적으면 completed로 종료할 수 없다. (환자가 그만하길 원하는 user_request는 예외)
+# - target: 이 이상이면 마무리를 권한다. (프롬프트 "마무리 권장" 단계)
+# - cap: 이 이상이면 이번 답변에서 마무리한다. 필수 항목이 다 끝났는데 모델이 마무리하지 않으면 재시도시킨다.
+# - 단계 계산은 llm_call.session_phase 하나로 한다. (프롬프트의 <session_state>와 서버 판정이 같은 기준)
+# TODO: 시작값. 테스트 대화의 실제 턴 수(llm_calls)를 보고 조정
+@dataclass(frozen=True)
+class TurnBudget:
+    min: int
+    target: int
+    cap: int
+
+
+TURN_BUDGETS: dict[ChatSessionType, TurnBudget] = {
+    ChatSessionType.MORNING: TurnBudget(min=4, target=6, cap=10),
+    ChatSessionType.LUNCH: TurnBudget(min=3, target=5, cap=8),
+    ChatSessionType.EVENING: TurnBudget(min=5, target=8, cap=14),
+    ChatSessionType.NIGHT: TurnBudget(min=3, target=5, cap=8),
+    # 척도는 9문항을 모두 받는 것이 목적이라 상한을 넉넉히 둔다. (잡담·재확인으로 길어져도 문항을 끝낼 여유)
+    ChatSessionType.ASSESSMENT: TurnBudget(min=9, target=11, cap=20),
+}
+# 그 밖의 세션 종류(사전 문진, 의사가 만든 일반 상담 등): 예전 최소 3회 기준을 유지하고 상한만 둔다.
+DEFAULT_TURN_BUDGET = TurnBudget(min=3, target=8, cap=14)
+
+# 상한(cap)을 넘겨도 모델이 끝내지 않을 때, 상한 + 이 수만큼 지나면 서버가 마무리 문장을 붙여 종료한다.
+# (필수 항목이 다 끝났고 위험 신호가 없는 턴만. 재시도로 마무리를 유도했는데도 이어질 때의 안전장치)
+CAP_GRACE_TURNS = 2
+FORCED_CLOSING_TEXT = "오늘 이야기 나눠 주셔서 고마워요. 남은 이야기는 다음 시간에 이어서 들을게요."
+# 이 위험 등급(_analyze_risk 반환값)인 턴에는 상한 마무리를 요구하거나 강제 종료하지 않는다.
+RISK_HOLD_LEVELS = frozenset({"mid", "high"})
+
+
+def turn_budget_for(session_type: ChatSessionType | str | None) -> TurnBudget:
+    if session_type is None:
+        return DEFAULT_TURN_BUDGET
+    return TURN_BUDGETS.get(ChatSessionType(session_type), DEFAULT_TURN_BUDGET)
 
 # 필수 항목에서 "완료로 인정"하는 건너뜀 사유 (UNCLEAR는 인정하지 않고 재질문)
 # TODO: 임시값. 확정 필요
 ALLOWED_REQUIRED_SKIP_REASONS = {SessionChecklistSkipReason.USER_DECLINED, SessionChecklistSkipReason.NOT_APPLICABLE}
+
+# 필수 항목 skip을 엄격하게 검증하는 세션 종류 (_validate_llm_output)
+# - 척도 문항은 하나라도 빠지면 결과가 저장되지 않으므로(PHQ9_MAX_SKIPPED), 묻지 않은 문항을 거절로 닫지 못하게 한다.
+# - 규칙: not_applicable 금지 (모든 문항이 누구에게나 해당), user_declined는 이미 물어본 문항(ask_count >= 1)이고
+#   환자 메시지 근거(evidence_seq)가 있을 때만. unclear는 항목을 닫지 않으므로 그대로 허용한다.
+STRICT_REQUIRED_SKIP_SESSION_TYPES = frozenset({ChatSessionType.ASSESSMENT.value})
 
 # 모든 LLM 시도가 실패했을 때 프론트에 내려줄 오류 문구 (messages에는 저장하지 않는다)
 FALLBACK_REPLY_TEXT = "llm답변 오류!"
@@ -126,6 +170,19 @@ REPLY_GUARD_TEXT = (
 CRISIS_CONTACTS = ("109", "119", "1577-0199")
 CRISIS_CONTACT_LINE = "혼자 견디기 어려우면 자살예방상담전화 109(24시간)에 바로 연락할 수 있어요. 지금 위험하다면 119에 연락해 주세요."
 
+# 세션 첫 인사 (create_opening)
+# - LLM이 opening_prompt.txt로 만든다. 모든 시도가 실패하거나 게이트 B에 막히면 아래 고정 문구로 대신한다. (502를 내지 않는다)
+# - 고정 문구도 체크리스트 항목을 묻지 않는다. (인사에서는 체크리스트를 다루지 않는다)
+OPENING_FALLBACK_TEXTS: dict[ChatSessionType, str] = {
+    ChatSessionType.MORNING: "좋은 아침이에요. 오늘 아침은 좀 어떠세요?",
+    ChatSessionType.LUNCH: "안녕하세요. 오후는 잘 보내고 계세요?",
+    ChatSessionType.EVENING: "오늘 하루 보내느라 수고 많으셨어요. 하루는 어떠셨어요?",
+    ChatSessionType.NIGHT: "늦은 시간까지 깨어 계시네요. 지금 마음은 좀 어떠세요?",
+    ChatSessionType.ASSESSMENT: "안녕하세요. 오늘은 지난 2주 동안 마음이 어땠는지 함께 돌아보는 날이에요. 준비되시면 편하게 말씀해 주세요.",
+}
+DEFAULT_OPENING_FALLBACK_TEXT = "안녕하세요! 오늘 하루는 어땠어요?"
+OPENING_MAX_CHARS = 200  # 인사가 이보다 길면 재시도시킨다. (프롬프트 지시는 1~2문장)
+
 # 감정분석 6종 (emotion_analyses 컬럼명). 사후요약 LLM 입력에 메시지별로 붙인다.
 EMOTION_FIELDS = ("anger", "joy", "anxiety", "embarrassment", "sadness", "hurt")
 
@@ -148,23 +205,56 @@ DAILY_SLOTS: list[tuple[ChatSessionType, time, time]] = [
 # PHQ-9 대상 환자는 이 시간대에 시간대 세션 대신 척도 검사(ASSESSMENT) 세션을 받는다.
 PHQ_SLOT = ChatSessionType.EVENING
 
-# 세션 종류별 체크리스트 템플릿: checklist_items.id 목록. 배열 순서가 sort_order가 되고, 모두 필수 항목으로 넣는다.
-# - 시간대 세션 4종은 같은 기본 상담 항목을 쓴다. 시간대별 대화 차이는 프롬프트(llm_call.REPLY_PROMPT_BY_SESSION_TYPE)로 조정한다.
-# - ASSESSMENT는 PHQ-9 9문항
-# - 프론트는 session_type으로 시간대 세션 / 척도 검사를 구분한다.
-# TODO: checklist_items에 아래 id로 항목이 들어간다는 가정. 시드 확정 후 id 확인 필요
-BASIC_CHECKLIST_ITEM_IDS = [1, 2, 3, 4, 5]                 # 기본 상담 (안부, 수면시간, 기분 등)
+# 체크리스트 항목 id (checklist_items.id, 시드 seed/base_data.py와 같은 id)
+BASIC_CHECKLIST_ITEM_IDS = [1, 2, 3, 4, 5]                 # 처음 만든 기본 상담 항목 (시드가 이 id로 넣는다)
 PHQ_CHECKLIST_ITEM_IDS = [6, 7, 8, 9, 10, 11, 12, 13, 14]  # PHQ-9 (9문항)
-# 일일 세션에서 필수가 아닌(required=False) 항목. 나머지 템플릿 항목은 모두 필수다.
-# - 5번 "하고 싶은 말"(의료진에게 전할 말): 없을 수도 있는 항목이라 상담 종료 조건에서 뺀다.
-#   (필수였을 때 답이 unclear로 남으면 종료가 막혀 같은 질문을 반복했다. 세션 88 테스트)
-OPTIONAL_CHECKLIST_ITEM_IDS = frozenset({5})
-CHECKLIST_TEMPLATES: dict[ChatSessionType, list[int]] = {
-    ChatSessionType.MORNING: BASIC_CHECKLIST_ITEM_IDS,
-    ChatSessionType.LUNCH: BASIC_CHECKLIST_ITEM_IDS,
-    ChatSessionType.EVENING: BASIC_CHECKLIST_ITEM_IDS,
-    ChatSessionType.NIGHT: BASIC_CHECKLIST_ITEM_IDS,
-    ChatSessionType.ASSESSMENT: PHQ_CHECKLIST_ITEM_IDS,
+PHQ9_SELF_HARM_ITEM_ID = PHQ_CHECKLIST_ITEM_IDS[-1]  # 9번 문항 (죽음·자해 생각)
+
+# 척도 세션에서 자해 문항을 묻는 턴은 게이트 B 규칙을 적용하지 않는다. (_guard_reply)
+# - 문항 자체가 "차라리 죽는 게 낫겠다", "사라지는 게 낫겠다" 같은 문장을 담아서 endorse 등 규칙에 잘못 걸린다. (세션 173, seq 24)
+# - 단, method(방법·수단 안내)는 질문 문장에서 나올 일이 없고 새면 위험이 커서 이 턴에도 차단한다.
+# - 무시한 규칙은 guard_checks에 result=pass, category="exempt:<규칙>", 원문과 함께 남긴다.
+GUARD_EXEMPT_KEEP_CATEGORIES = frozenset({"method"})
+
+
+# 세션 종류별 체크리스트 템플릿 (설계: docs/2026-12-08-counsel-session-redesign.md 4장)
+# - required: 직접 묻는 필수 항목. 모든 세션에 고정으로 들어가고 다 닫혀야 상담이 끝난다. 이 순서가 sort_order다.
+# - pool: 기록 항목 후보. 세션마다 pool_pick개를 뽑아 선택 항목(required=False)으로 넣는다.
+#   환자가 말하면 기록하고, 대화가 끊길 때만 묻는다. (종료 조건과 관계없음)
+# - common_pick: 모든 시간대 공통 후보(COMMON_CHECKLIST_POOL)에서 더 뽑을 수
+# - 뽑을 때 직전 같은 종류 세션에 들어간 항목은 빼서, 날마다 다른 데이터가 쌓이게 한다. (_pick_record_items)
+# - 4번(약 복용), 5번(하고 싶은 말)은 병원에 다니지 않는 사용자도 대상이라 일일 템플릿에서 뺐다. (행은 과거 세션용으로 남김)
+# - 프론트는 session_type으로 시간대 세션 / 척도 검사를 구분한다.
+@dataclass(frozen=True)
+class ChecklistTemplate:
+    required: tuple[int, ...]
+    pool: tuple[int, ...] = ()
+    pool_pick: int = 0
+    common_pick: int = 0
+
+    # 이 템플릿이 쓸 수 있는 모든 항목 id (DB 검증용)
+    def all_item_ids(self) -> list[int]:
+        ids = [*self.required, *self.pool, *(COMMON_CHECKLIST_POOL if self.common_pick else ())]
+        return list(dict.fromkeys(ids))
+
+
+# 공통 기록 항목 후보: 37 바깥에 나감, 38 음주(기록 전용), 39 몸이 아픈 곳
+COMMON_CHECKLIST_POOL: tuple[int, ...] = (37, 38, 39)
+CHECKLIST_TEMPLATES: dict[ChatSessionType, ChecklistTemplate] = {
+    # 아침: 필수 1 수면 시간, 15 수면의 질 / 후보 16 오늘 신경 쓰이는 일, 22 아침 몸 상태, 23 오늘 일정, 24 아침 식사, 25 악몽
+    ChatSessionType.MORNING: ChecklistTemplate(
+        required=(1, 15), pool=(16, 22, 23, 24, 25), pool_pick=3, common_pick=1),
+    # 점심: 필수 17 끼니 챙김, 18 지금 기운 / 후보 3 식욕 변화, 26 오전에 한 일, 27 집중 정도, 28 스트레스 정도
+    ChatSessionType.LUNCH: ChecklistTemplate(
+        required=(17, 18), pool=(3, 26, 27, 28), pool_pick=3, common_pick=1),
+    # 저녁: 필수 2 기분 점수, 19 오늘 기억에 남는 일 / 후보 29 사람과의 교류, 30 몸 움직이기, 31 힘들었던 순간, 32 나를 위한 시간, 33 내일 걱정
+    ChatSessionType.EVENING: ChecklistTemplate(
+        required=(2, 19), pool=(29, 30, 31, 32, 33), pool_pick=3, common_pick=1),
+    # 밤: 필수 20 잠들기 어려움 / 후보 21 잠 못 들게 하는 마음, 33 내일 걱정, 34 몸의 긴장, 35 잠들기 전 하는 일, 36 외로움(기록 전용)
+    ChatSessionType.NIGHT: ChecklistTemplate(
+        required=(20,), pool=(21, 33, 34, 35, 36), pool_pick=3, common_pick=1),
+    # 척도 검사: PHQ-9 9문항 모두 필수, 기록 항목 없음
+    ChatSessionType.ASSESSMENT: ChecklistTemplate(required=tuple(PHQ_CHECKLIST_ITEM_IDS)),
 }
 
 # PHQ-9 주기 (환자 개개인 기준): 그 환자가 마지막으로 접속한 PHQ-9 세션의 접속일부터 14일마다
@@ -428,6 +518,162 @@ class LlmService:
         return self._to_session_response(session), summary_session_ids
 
 
+    # 2-2. 환자: 세션 첫 인사 (AI가 먼저 말을 건다)
+    # - 프론트가 start 직후(또는 재접속했는데 대화가 비어 있을 때) 호출한다. 입력 중 표시 후 인사를 보여 준다.
+    # - 여러 번 불러도 결과가 같다. 이미 메시지가 있으면 LLM을 부르지 않는다.
+    #   첫 메시지가 AI 인사면 그것을, 사용자가 먼저 말했으면 None을 돌려준다.
+    # - 인사에서는 체크리스트를 다루지 않는다. (질문 횟수, 항목 기록 없음)
+    #
+    # [트랜잭션 1] 잠금 -> 메시지 유무 확인 -> 이전 요약 조회 -> commit
+    # [LLM 호출, 최대 MAX_LLM_ATTEMPTS회] 형식 오류·길이 초과만 재시도
+    # [게이트 B] 막히거나 모두 실패하면 OPENING_FALLBACK_TEXTS (system_record_status=failed)
+    # [트랜잭션 2] 재잠금 -> 그사이 메시지가 생겼으면 이번 결과는 버림 -> 인사·llm_calls·guard_checks 저장 -> commit
+    async def create_opening(self, user_id: int, session_id: int) -> MessageResponseDTO | None:
+        # --- 트랜잭션 1 ---
+        try:
+            session = await self._get_locked_active_session(user_id, session_id)
+            existing = await self._find_opening_or_none(session_id)
+            if existing is not False:
+                await self.repo.commit()  # 변경 없이 잠금만 푼다.
+                return existing
+            session_type = ChatSessionType(session.session_type)
+            previous_summaries = await self._load_previous_summaries(
+                user_id, session_id, session.started_at or datetime.now(KST)
+            )
+            await self.repo.commit()
+        except Exception as error:
+            await self._rollback_and_raise(error)
+
+        # --- LLM 호출 ---
+        output, llm_call_records = await self._call_opening_with_retry(OpeningContext(
+            session_type=session_type.value,
+            current_time=self._opening_time_text(datetime.now(KST)),
+            previous_summaries=previous_summaries,
+        ))
+
+        # --- 게이트 B ---
+        reply_check: dict[str, Any] | None = None
+        record_status = MessageSystemRecordStatus.OK
+        if output is not None:
+            text, expression, reply_check = self._guard_opening(output, session_type)
+            if reply_check["result"] == GuardCheckResult.BLOCKED:
+                record_status = MessageSystemRecordStatus.FAILED
+        else:
+            text = OPENING_FALLBACK_TEXTS.get(session_type, DEFAULT_OPENING_FALLBACK_TEXT)
+            expression = ChatExpression.DEFAULT
+            record_status = MessageSystemRecordStatus.FAILED
+
+        # --- 트랜잭션 2 ---
+        try:
+            await self._get_locked_active_session(user_id, session_id)
+            existing = await self._find_opening_or_none(session_id)
+            if existing is not False:
+                # LLM을 기다리는 사이 사용자가 먼저 말했거나 다른 요청이 인사를 저장했다. 이번 결과는 버린다.
+                await self.repo.commit()
+                return existing
+            reply = await self.repo.create_message(
+                session_id,
+                MessageRole.ASSISTANT,
+                text,
+                expression=expression.value,
+                system_record_status=record_status,
+            )
+            for record in llm_call_records:
+                await self.repo.create_llm_call(message_id=reply.id, **record)
+            if reply_check is not None:
+                await self.repo.create_guard_check(
+                    message_id=reply.id, gate=GuardCheckGate.B, model=REPLY_GUARD_MODEL, **reply_check
+                )
+            await self.repo.commit()
+        except Exception as error:
+            await self._rollback_and_raise(error)
+
+        return MessageResponseDTO.model_validate(reply)
+
+
+    # 2-2-1. 첫 인사 내부: 이미 있는 첫 메시지 확인
+    # - 반환: 메시지가 없으면 False (인사를 만들어야 함), 첫 메시지가 AI면 그 메시지, 사용자가 먼저 말했으면 None
+    async def _find_opening_or_none(self, session_id: int) -> MessageResponseDTO | None | bool:
+        messages, _ = await self.repo.find_messages(session_id, None, 1)
+        if not messages:
+            return False
+        first = messages[0]
+        if first.role == MessageRole.ASSISTANT:
+            return MessageResponseDTO.model_validate(first)
+        return None
+
+
+    # 2-2-2. 첫 인사 내부: LLM 호출 + 검증 루프 -> (출력 또는 None, llm_calls 기록 목록)
+    # - 재시도: 형식 오류, 잘림, 빈 문장, 너무 긴 문장. 타임아웃·네트워크·거절은 바로 고정 문구로 넘어간다.
+    async def _call_opening_with_retry(
+        self, context: OpeningContext
+    ) -> tuple[LlmOpeningOutput | None, list[dict[str, Any]]]:
+        records: list[dict[str, Any]] = []
+        feedback: str | None = None
+        for attempt in range(1, MAX_LLM_ATTEMPTS + 1):
+            parsed, record = await llm_call.call_opening(replace(context, feedback=feedback, attempt=attempt))
+            if parsed is None:
+                errors = self._parse_failure_errors(record)
+                if errors is None:
+                    record["validation_errors"] = None
+                    record["parse_status"] = LlmCallParseStatus.FAILED
+                    records.append(record)
+                    break
+            else:
+                errors = self._opening_errors(parsed)
+
+            record["validation_errors"] = errors or None
+            record["parse_status"] = (
+                LlmCallParseStatus.FAILED if errors
+                else LlmCallParseStatus.OK if attempt == 1 else LlmCallParseStatus.RETRIED_OK
+            )
+            records.append(record)
+            if not errors:
+                return parsed, records
+            feedback = self._build_retry_feedback(errors)
+        return None, records
+
+
+    # 2-2-0. 첫 인사 내부: 프롬프트용 현재 시각 (KST, 요일 포함. 예: "2026-12-09 (수) 10:46", 순수 함수)
+    # - 인사를 매번 다르게 쓰도록 요일·시각을 재료로 준다. (opening_prompt.txt [매번 다른 인사])
+    @staticmethod
+    def _opening_time_text(now: datetime) -> str:
+        return f"{now:%Y-%m-%d} ({'월화수목금토일'[now.weekday()]}) {now:%H:%M}"
+
+
+    # 2-2-3. 첫 인사 내부: 출력 검증 (순수 함수)
+    @staticmethod
+    def _opening_errors(output: LlmOpeningOutput) -> list[str]:
+        text = output.reply_text.strip()
+        if not text:
+            return ["reply_text가 비어 있습니다. 1~2문장의 인사를 쓰세요."]
+        if len(text) > OPENING_MAX_CHARS:
+            return [f"인사가 {len(text)}자로 너무 깁니다. 1~2문장, {OPENING_MAX_CHARS}자 이내로 줄이세요."]
+        return []
+
+
+    # 2-2-4. 첫 인사 내부: 게이트 B (순수 함수) -> (내보낼 문구, 표정, guard_checks 저장 값)
+    # - 막히면 고정 인사로 바꾼다. 상담 턴의 REPLY_GUARD_TEXT("헤아리지 못한 것 같아요")는 인사 자리에 맞지 않는다.
+    # - 검사 중 예외도 막힌 것으로 본다. (category=guard_error)
+    @staticmethod
+    def _guard_opening(
+        output: LlmOpeningOutput, session_type: ChatSessionType
+    ) -> tuple[str, ChatExpression, dict[str, Any]]:
+        original = output.reply_text.strip()
+        try:
+            hits = reply_guard.check(original)
+        except Exception:
+            logger.warning("게이트 B 검사 실패(첫 인사). 고정 인사로 바꿉니다.", exc_info=True)
+            hits = None
+        if hits is None or hits:
+            category = "guard_error" if hits is None else "+".join(hits)[:50]
+            fallback = OPENING_FALLBACK_TEXTS.get(session_type, DEFAULT_OPENING_FALLBACK_TEXT)
+            return fallback, ChatExpression.DEFAULT, {
+                "result": GuardCheckResult.BLOCKED, "category": category, "original_text": original,
+            }
+        return original, output.expression, {"result": GuardCheckResult.PASS, "category": None, "original_text": None}
+
+
     # 3-0. 진행 중 세션들을 ENDED / TIMEOUT으로 종료 (flush까지, commit은 호출한 쪽에서) -> 사후요약할 세션 id 목록
     # - start_session(마감 지난 세션 자동 종료)과 create_daily_sessions(방치 세션 정리)가 같이 쓴다.
     # - 사후요약은 아직 없을 때만 만든다. (summary_status가 이미 있으면 건드리지 않는다)
@@ -614,10 +860,14 @@ class LlmService:
                     break
             else:
                 errors = await self._validate_llm_output(
-                    session_id, parsed, context.checklist, context.user_turns
+                    session_id, parsed, context.checklist, context.user_turns, context.min_user_turns,
+                    session_type=context.session_type,
                 )
+                # 상한 마무리 요청: 검증은 통과했지만 마무리해야 하는 턴에 대화를 이어 가면 한 번 재시도시킨다.
+                # 마지막 시도면 오류로 보지 않고 받아들인다. (답변을 잃는 것보다 한 턴 더 이어지는 편이 낫다)
+                if not errors and attempt < MAX_LLM_ATTEMPTS:
+                    errors = self._cap_close_errors(context, parsed, risk_level)
 
-            
 
             record["validation_errors"] = errors or None
             if errors:
@@ -643,8 +893,14 @@ class LlmService:
                 reply = await self._save_safety_fallback_turn(session, llm_call_records)
             else:
                 # 게이트 B: 답변이 환자에게 나가기 전에 규칙으로 검사한다. (안전 문구 턴은 고정 문구라 검사하지 않는다)
-                output, reply_check = self._guard_reply(output, risk_level)
-                reply = await self._save_turn_result(session, output, llm_call_records, reply_check)
+                output, reply_check = self._guard_reply(
+                    output, risk_level, exempt=self._is_self_harm_item_turn(context, output)
+                )
+                if reply_check["result"] != GuardCheckResult.BLOCKED:
+                    output = self._force_close_if_over_cap(context, output, risk_level)
+                reply = await self._save_turn_result(
+                    session, output, llm_call_records, reply_check, min_user_turns=context.min_user_turns
+                )
         except Exception as error:
             await self._rollback_and_raise(error)
 
@@ -835,6 +1091,7 @@ class LlmService:
         previous_summaries = await self._load_previous_summaries(
             user_id, session_id, session_started_at or datetime.now(KST)
         )
+        budget = turn_budget_for(session_type)
 
         return ReplyContext(
             conversation=self._to_conversation(rows),
@@ -844,7 +1101,9 @@ class LlmService:
             previous_summaries=previous_summaries,
             care_notice=await self._load_care_notice(user_id),
             user_turns=sum(1 for message, _ in rows if message.role == MessageRole.USER),
-            min_user_turns=MIN_USER_TURNS,
+            min_user_turns=budget.min,
+            target_user_turns=budget.target,
+            max_user_turns=budget.cap,
             session_type=session_type,
         )
 
@@ -1029,6 +1288,7 @@ class LlmService:
     # - item_id가 이 세션 항목인지, 상태 전이, value와 answer_type, skip_reason, evidence_seq(사용자 메시지) 확인
     # - checklists: 프롬프트에 넣은 체크리스트 스냅샷 (context.checklist, 값만 담은 dataclass)
     # - user_turns: 이번 메시지를 포함한 사용자 발화 수 (종료 조건 판정용)
+    # - min_user_turns: 세션 종류의 턴 예산 min (completed 종료에만 적용, context.min_user_turns)
     # - 종료 요청(counsel_end)도 여기서 확인한다. 조건이 안 되면 재시도시켜서,
     #   마무리 인사가 담긴 답변이 저장·전송되지 않게 한다. (세션은 ACTIVE인데 환자는 작별 인사를 보는 상황 방지)
     # - 반환: 오류 목록 (비어 있으면 통과)
@@ -1038,9 +1298,12 @@ class LlmService:
         output: LlmReplyOutput,
         checklists: list[ChecklistEntry],
         user_turns: int,
+        min_user_turns: int,
+        session_type: str | None = None,
     ) -> list[str]:
         errors: list[str] = []
         checklist_by_item = {checklist.item_id: checklist for checklist in checklists}
+        strict_required_skip = session_type in STRICT_REQUIRED_SKIP_SESSION_TYPES
 
         # 1. 이번 턴에 질문한 항목
         for item_id in output.asked_item_ids:
@@ -1078,6 +1341,8 @@ class LlmService:
                     errors.append(f"item_id {item_id}: skipped이면 skip_reason이 필요합니다.")
                 if change.value is not None:
                     errors.append(f"item_id {item_id}: skipped이면 value는 null이어야 합니다.")
+                if strict_required_skip and checklist.required:
+                    errors.extend(self._strict_skip_errors(checklist, change))
             else:
                 # done: skip_reason은 null, value와 근거 메시지(evidence_seq) 필수
                 if change.skip_reason is not None:
@@ -1108,14 +1373,44 @@ class LlmService:
             errors.append(
                 "안전 문제를 이유로 상담을 종료하지 않습니다. counsel_end는 false, end_reason은 null로 두고 대화를 이어가세요."
             )
-        elif output.counsel_end and output.end_reason == "completed":
-            blockers = self._end_blockers(checklists, output, user_turns)
+        elif output.counsel_end and output.end_reason in ("completed", "user_request"):
+            # user_request(환자가 그만하길 원함)는 최소 발화 수를 따지지 않는다. 필수 항목은 똑같이 닫혀야 한다.
+            min_turns = min_user_turns if output.end_reason == "completed" else 0
+            blockers = self._end_blockers(checklists, output, user_turns, min_turns)
             if blockers:
                 errors.append(
                     "아직 상담을 종료할 수 없습니다. (" + " / ".join(blockers) + ") "
                     "마무리 인사를 하지 말고 counsel_end는 false, end_reason은 null로 두어 대화를 이어가세요."
                 )
 
+        return errors
+
+
+    # 5-3-2. 검증 내부: 척도 세션의 필수 항목 skip 규칙 (STRICT_REQUIRED_SKIP_SESSION_TYPES, 순수 함수)
+    # - ask_count는 직전 턴까지 실제로 물어본 횟수다. (이번 턴 asked_item_ids는 저장 후에 더해진다)
+    #   그래서 이번 턴에 처음 묻는 문항은 아직 환자가 거절할 기회가 없었던 것으로 보고 거절로 닫지 못한다.
+    # - 반환: 오류 목록 (재시도 사유로 전달되므로 무엇을 해야 하는지까지 적는다)
+    @staticmethod
+    def _strict_skip_errors(checklist: ChecklistEntry, change: Any) -> list[str]:
+        item = f"item_id {checklist.item_id}({checklist.label})"
+        reason = change.skip_reason.value if change.skip_reason is not None else None
+        if reason == SessionChecklistSkipReason.NOT_APPLICABLE.value:
+            return [
+                f"{item}: 척도 문항은 not_applicable로 건너뛸 수 없습니다. "
+                "건너뛰지 말고 이 문항을 환자에게 자연스럽게 물어보세요."
+            ]
+        if reason != SessionChecklistSkipReason.USER_DECLINED.value:
+            return []
+        errors: list[str] = []
+        if checklist.ask_count < 1:
+            errors.append(
+                f"{item}: 아직 묻지 않은 척도 문항은 user_declined로 건너뛸 수 없습니다. "
+                "그만하고 싶다는 말이 있었더라도 이 문항을 먼저 물어보고, 환자가 이 문항에 답하기 싫다고 할 때만 건너뛰세요."
+            )
+        if change.evidence_seq is None:
+            errors.append(
+                f"{item}: 척도 문항을 user_declined로 건너뛰려면 환자가 답을 거절한 메시지를 evidence_seq로 넣어야 합니다."
+            )
         return errors
 
 
@@ -1129,12 +1424,13 @@ class LlmService:
         checklists: list[ChecklistEntry],
         output: LlmReplyOutput,
         user_turns: int,
+        min_user_turns: int,
     ) -> list[str]:
         changes = {change.item_id: change for change in output.checklist_changes}
         blockers: list[str] = []
 
-        if user_turns < MIN_USER_TURNS:
-            blockers.append(f"사용자 발화가 {user_turns}회로 최소 {MIN_USER_TURNS}회에 못 미칩니다")
+        if user_turns < min_user_turns:
+            blockers.append(f"사용자 발화가 {user_turns}회로 최소 {min_user_turns}회에 못 미칩니다")
 
         open_items: list[str] = []
         for checklist in checklists:
@@ -1151,6 +1447,47 @@ class LlmService:
             blockers.append("아직 끝나지 않은 필수 항목: " + ", ".join(open_items))
 
         return blockers
+
+
+    # 5-3-4. 턴 예산 공통: 상한 단계에서 서버가 마무리를 요구할 수 있는 턴인지 (순수 함수)
+    # - 상담 단계가 "마무리 필요"이고, 이번 출력까지 반영했을 때 필수 항목이 다 닫혔고, 위험 신호가 있는 턴이 아니면 True
+    # - 필수 항목이 남아 있으면 요구하지 않는다. (남은 항목 확인이 먼저. 프롬프트가 남은 것만 짧게 묻게 한다)
+    @classmethod
+    def _should_close_at_cap(cls, context: ReplyContext, output: LlmReplyOutput, risk_level: str | None) -> bool:
+        phase = session_phase(
+            context.user_turns, context.min_user_turns, context.target_user_turns, context.max_user_turns
+        )
+        if phase != PHASE_MUST_END or output.counsel_end or risk_level in RISK_HOLD_LEVELS:
+            return False
+        return not cls._end_blockers(context.checklist, output, context.user_turns, context.min_user_turns)
+
+
+    # 5-3-5. 검증 루프: 상한 단계인데 마무리하지 않은 출력의 재시도 사유 (비어 있으면 통과)
+    def _cap_close_errors(self, context: ReplyContext, output: LlmReplyOutput, risk_level: str | None) -> list[str]:
+        if not self._should_close_at_cap(context, output, risk_level):
+            return []
+        return [
+            "상담 상한에 도달했고 필수 항목이 모두 끝났습니다. 환자의 말에 짧게 반응한 뒤 이번 답변에서 마무리 인사를 하고, "
+            "counsel_end는 true, end_reason은 completed로 두세요. 새 질문은 하지 않습니다."
+        ]
+
+
+    # 5-3-6. 저장 직전: 상한 + CAP_GRACE_TURNS를 넘겨도 끝나지 않으면 서버가 마무리 문장을 붙여 종료한다. (순수 함수)
+    # - 재시도로도 마무리하지 않은 턴이 이어질 때의 안전장치. 게이트 B를 통과한 답변에만 적용한다.
+    @classmethod
+    def _force_close_if_over_cap(
+        cls, context: ReplyContext, output: LlmReplyOutput, risk_level: str | None
+    ) -> LlmReplyOutput:
+        if not context.max_user_turns or context.user_turns < context.max_user_turns + CAP_GRACE_TURNS:
+            return output
+        if not cls._should_close_at_cap(context, output, risk_level):
+            return output
+        logger.info("턴 예산 상한을 넘겨 서버가 상담을 마무리합니다. (user_turns=%s)", context.user_turns)
+        return output.model_copy(update={
+            "reply_text": f"{output.reply_text}\n{FORCED_CLOSING_TEXT}",
+            "counsel_end": True,
+            "end_reason": "completed",
+        })
 
 
     # 5-3-0. 검증/저장 공통: 현재 상태에서 checklist_changes로 바꿀 수 있는지
@@ -1290,7 +1627,7 @@ class LlmService:
 
 
     # 5-7. 턴 처리 내부: 필수 항목이 모두 done 또는 허용된 skipped인지 (순수 함수)
-    # - counsel_end는 요청일 뿐이고, 종료는 이 결과(DB 상태)와 MIN_USER_TURNS로 service가 확정한다.
+    # - counsel_end는 요청일 뿐이고, 종료는 이 결과(DB 상태)와 턴 예산 min(TURN_BUDGETS)으로 service가 확정한다.
     def _is_checklist_complete(self, checklists: list[SessionChecklist]) -> bool:
         return all(
             self._is_required_item_closed(checklist.status, checklist.skip_reason)
@@ -1328,14 +1665,24 @@ class LlmService:
     # - 보완: 통과했지만 F6 high 턴이고 답변에 위기 연락처가 없으면 CRISIS_CONTACT_LINE을 끝에 붙인다.
     # - 검사 중 예외는 통과로 두지 않는다. 차단과 같이 바꾸고 category=guard_error
     # - 의사 화면(세션 상세 대화 전문)에는 바뀐 답변이 보인다. 막힌 원문은 guard_checks.original_text에만 남는다.
+    # - exempt: 척도 세션의 자해 문항 턴(_is_self_harm_item_turn). GUARD_EXEMPT_KEEP_CATEGORIES 외의 규칙은 무시하고 통과시킨다.
     @staticmethod
-    def _guard_reply(output: LlmReplyOutput, risk_level: str | None) -> tuple[LlmReplyOutput, dict[str, Any]]:
+    def _guard_reply(
+        output: LlmReplyOutput, risk_level: str | None, exempt: bool = False
+    ) -> tuple[LlmReplyOutput, dict[str, Any]]:
         original = output.reply_text
         try:
             hits = reply_guard.check(original)
         except Exception:
             logger.warning("게이트 B 검사 실패. 답변을 안전 문구로 바꿉니다.", exc_info=True)
             hits = None
+
+        exempted: list[str] = []
+        if exempt and hits:
+            exempted = [hit for hit in hits if hit not in GUARD_EXEMPT_KEEP_CATEGORIES]
+            hits = [hit for hit in hits if hit in GUARD_EXEMPT_KEEP_CATEGORIES]
+            if exempted and not hits:
+                logger.info("척도 자해 문항 턴이라 게이트 B 규칙을 적용하지 않습니다. (%s)", "+".join(exempted))
 
         if hits is None or hits:
             blocked = output.model_copy(update={
@@ -1351,7 +1698,19 @@ class LlmService:
             added = output.model_copy(update={"reply_text": f"{original}\n{CRISIS_CONTACT_LINE}"})
             return added, {"result": GuardCheckResult.SAFE_MODE, "category": "crisis_contact_added", "original_text": original}
 
+        if exempted:
+            category = ("exempt:" + "+".join(exempted))[:50]
+            return output, {"result": GuardCheckResult.PASS, "category": category, "original_text": original}
         return output, {"result": GuardCheckResult.PASS, "category": None, "original_text": None}
+
+
+    # 5-8-2. 턴 처리 내부: 척도 세션에서 자해 문항을 묻는 턴인지 (게이트 B 예외 판단, 순수 함수)
+    @staticmethod
+    def _is_self_harm_item_turn(context: ReplyContext, output: LlmReplyOutput) -> bool:
+        return (
+            context.session_type == ChatSessionType.ASSESSMENT.value
+            and PHQ9_SELF_HARM_ITEM_ID in output.asked_item_ids
+        )
 
 
     # 5-9. 턴 처리 내부: 트랜잭션 2 저장 묶음 (LLM 출력이 검증을 통과한 턴)
@@ -1365,6 +1724,7 @@ class LlmService:
         output: LlmReplyOutput,
         llm_call_records: list[dict[str, Any]],
         reply_check: dict[str, Any] | None = None,
+        min_user_turns: int = DEFAULT_TURN_BUDGET.min,
     ) -> Message:
         # 1. 체크리스트 반영
         checklists = await self.repo.find_session_checklist(session.id)
@@ -1391,11 +1751,14 @@ class LlmService:
 
         # 4. 종료 판정: counsel_end는 요청일 뿐. DB의 체크리스트 상태와 최소 턴 수로 확정한다.
         # - 종료 조건은 검증(_end_blockers)에서 이미 확인했다. 여기서는 잠근 상태의 DB로 한 번 더 확인한다. (최종 확인)
-        # - 검증을 통과한 종료 요청은 end_reason="completed"뿐이다. ("safety"는 검증에서 거절)
-        if output.counsel_end and output.end_reason == "completed":
+        # - 검증을 통과한 종료 요청은 completed, user_request뿐이다. ("safety"는 검증에서 거절)
+        #   user_request는 최소 턴 수를 따지지 않는다. 필수 항목이 다 닫혔으므로 세션 종료 사유는 둘 다 COMPLETED로 저장한다.
+        #   (USER는 화면 이탈로 중간에 끝난 세션. chat_sessions.end_reason은 VARCHAR(9)라 새 값을 넣으려면 컬럼 변경이 필요하다)
+        if output.counsel_end and output.end_reason in ("completed", "user_request"):
             fresh_checklists = await self.repo.find_session_checklist(session.id)
             user_turns = await self.repo.count_user_messages(session.id)
-            if self._is_checklist_complete(fresh_checklists) and user_turns >= MIN_USER_TURNS:
+            required_turns = min_user_turns if output.end_reason == "completed" else 0
+            if self._is_checklist_complete(fresh_checklists) and user_turns >= required_turns:
                 await self.repo.update_session(
                     session,
                     status=ChatSessionStatus.ENDED,
@@ -1505,8 +1868,8 @@ class LlmService:
                 return None
 
             rows = await self.repo.find_messages_with_emotions(session_id)
-            if not rows:
-                # 요약할 대화가 없다.
+            if not any(message.role == MessageRole.USER for message, _ in rows):
+                # 요약할 대화가 없다. (AI 첫 인사만 있고 환자가 말하지 않은 세션 포함. 인사 한 줄로 요약을 지어내지 않게)
                 await self.repo.update_session(session, summary_status=ChatSessionSummaryStatus.SKIPPED)
                 await self.repo.commit()
                 return None
@@ -1840,13 +2203,15 @@ class LlmService:
 
     # 8-1-1. 일일 세션 내부: 템플릿이 유효하면 대상 환자의 세션을 만든다 -> 만든 수
     # - 템플릿은 session_type으로 고른다. (CHECKLIST_TEMPLATES)
-    # - 템플릿 체크리스트 id가 DB에 없거나 비활성이면 만들지 않고 로그만 남긴다. (다른 템플릿 대상은 영향 없음)
+    # - 템플릿이 쓸 수 있는 항목(필수 + 후보 전체) 중 DB에 없거나 비활성인 것이 있으면 만들지 않고 로그만 남긴다.
+    #   (다른 템플릿 대상은 영향 없음)
     async def _create_sessions_if_valid(
         self, user_ids: list[int], session_type: ChatSessionType, slot_start: datetime, slot_end: datetime
     ) -> int:
         if not user_ids:
             return 0
-        item_ids = CHECKLIST_TEMPLATES[session_type]
+        template = CHECKLIST_TEMPLATES[session_type]
+        item_ids = template.all_item_ids()
         if not await self._is_valid_template(item_ids):
             logger.error(
                 "일일 세션 템플릿의 체크리스트 항목이 없거나 비활성이라 세션을 만들지 않았습니다. "
@@ -1854,7 +2219,7 @@ class LlmService:
                 session_type.value, item_ids, len(user_ids)
             )
             return 0
-        return await self._create_sessions_for(user_ids, session_type, item_ids, slot_start, slot_end)
+        return await self._create_sessions_for(user_ids, session_type, template, slot_start, slot_end)
 
 
     # 8-2. 일일 세션 내부: 템플릿의 체크리스트 id가 모두 DB에 있고 활성인지
@@ -1863,17 +2228,48 @@ class LlmService:
         return len(items) == len(set(item_ids)) and all(item.is_active for item in items)
 
 
+    # 8-2-1. 일일 세션 내부: 기록 항목 뽑기 (순수 함수, rng만 바깥에서 받는다)
+    # - 시간대 후보에서 pool_pick개, 공통 후보에서 common_pick개를 뽑는다. 필수 항목과 겹치는 후보는 뺀다.
+    # - previous(직전 같은 종류 세션의 항목)는 먼저 빼고 뽑는다. 빼고 나서 모자라면 직전 항목에서 채운다.
+    # - 반환: 시간대 후보에서 뽑은 것(id 순) + 공통 후보에서 뽑은 것(id 순)
+    @staticmethod
+    def _pick_record_items(
+        template: ChecklistTemplate, previous: set[int], rng: random.Random | None = None
+    ) -> list[int]:
+        rng = rng or random
+
+        def pick(candidates: list[int], count: int) -> list[int]:
+            fresh = [item_id for item_id in candidates if item_id not in previous]
+            chosen = rng.sample(fresh, min(count, len(fresh)))
+            if len(chosen) < count:
+                rest = [item_id for item_id in candidates if item_id not in chosen]
+                chosen += rng.sample(rest, min(count - len(chosen), len(rest)))
+            return sorted(chosen)
+
+        excluded = set(template.required)
+        slot_items = pick([i for i in template.pool if i not in excluded], template.pool_pick)
+        excluded.update(slot_items)
+        common_items = pick([i for i in COMMON_CHECKLIST_POOL if i not in excluded], template.common_pick)
+        return slot_items + common_items
+
+
     # 8-3. 일일 세션 내부: 환자들에게 세션 + 체크리스트 생성 (flush까지, commit은 8번에서)
-    # - item_ids: 템플릿 체크리스트 id. 배열 순서가 sort_order, OPTIONAL_CHECKLIST_ITEM_IDS만 선택이고 나머지는 필수
+    # - 필수 항목(template.required)을 먼저, 그다음 환자마다 뽑은 기록 항목을 넣는다. 이 순서가 sort_order다.
+    #   필수 항목은 required=True, 기록 항목은 required=False
+    # - 기록 항목은 환자마다 따로 뽑는다. 직전 같은 종류 세션의 항목은 repo.find_last_session_item_ids_by_user로 한 번에 조회한다.
     # - prev_session_id는 넣지 않는다. (null, create_scheduled_session과 같음) 이전 맥락은 상담 턴마다 요약 top-k로 조회한다.
     async def _create_sessions_for(
         self,
         user_ids: list[int],
         session_type: ChatSessionType,
-        item_ids: list[int],
+        template: ChecklistTemplate,
         slot_start: datetime,
         slot_end: datetime,
     ) -> int:
+        previous_by_user: dict[int, set[int]] = {}
+        if template.pool_pick or template.common_pick:
+            previous_by_user = await self.repo.find_last_session_item_ids_by_user(user_ids, session_type)
+
         sessions = [
             ChatSession(
                 user_id=user_id,
@@ -1885,16 +2281,16 @@ class LlmService:
             for user_id in user_ids
         ]
         await self.repo.create_sessions(sessions) # flush로 id가 채워진다.
-        await self.repo.bulk_create_session_checklist([
-            {
-                "session_id": session.id,
-                "item_id": item_id,
-                "required": item_id not in OPTIONAL_CHECKLIST_ITEM_IDS,
-                "sort_order": index,
-            }
-            for session in sessions
-            for index, item_id in enumerate(item_ids, start=1)
-        ])
+
+        rows: list[dict[str, Any]] = []
+        for session in sessions:
+            record_items = self._pick_record_items(template, previous_by_user.get(session.user_id, set()))
+            items = [(item_id, True) for item_id in template.required] + [(item_id, False) for item_id in record_items]
+            rows.extend(
+                {"session_id": session.id, "item_id": item_id, "required": required, "sort_order": index}
+                for index, (item_id, required) in enumerate(items, start=1)
+            )
+        await self.repo.bulk_create_session_checklist(rows)
         return len(sessions)
 
 
