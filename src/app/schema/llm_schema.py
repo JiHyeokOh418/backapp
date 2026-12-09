@@ -48,6 +48,15 @@ class LlmReplyOutput(BaseModel):
     )
 
 
+# 세션 첫 인사 LLM 출력 (POST /sessions/{id}/opening)
+# - 인사에서는 체크리스트를 다루지 않으므로 체크리스트 변경·질문 항목·종료 요청 필드가 없다.
+class LlmOpeningOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reply_text: str = Field(description="환자에게 보여줄 첫 인사 (1~2문장)")
+    expression: ChatExpression = Field(description="캐릭터 표정. 특별한 감정이 없으면 default")
+
+
 # 세션 사후요약 LLM 출력 (session_summaries 1건)
 # - 컬럼 형식은 session_summaries 모델을 따른다.
 #   context_summary(text, 필수), mood_summary(JSONB, 필수), topics(JSONB), chief_complaint(text), findings(JSONB [{label, evidence}])

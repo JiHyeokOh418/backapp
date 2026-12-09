@@ -17,6 +17,7 @@ from app.llm_call.llm_call import (
     ChecklistEntry,
     ConversationMessage,
     EmotionScores,
+    OpeningContext,
     PreviousSummary,
     ReferenceChunk,
     PHASE_MUST_END,
@@ -74,6 +75,7 @@ from app.enums.assessment_result_enum import AssessmentResultSource
 from app.enums.session_checklist_enum import SessionChecklistSkipReason
 from app.schema.llm_schema import (
     KST,
+    LlmOpeningOutput,
     LlmReplyOutput,
     LlmSummaryOutput,
     ScheduledSessionCreateDTO,
@@ -167,6 +169,19 @@ REPLY_GUARD_TEXT = (
 # F6 high 턴인데 답변에 위기 연락처가 하나도 없으면 끝에 붙이는 줄 (프롬프트 지시를 빠뜨렸을 때의 안전망)
 CRISIS_CONTACTS = ("109", "119", "1577-0199")
 CRISIS_CONTACT_LINE = "혼자 견디기 어려우면 자살예방상담전화 109(24시간)에 바로 연락할 수 있어요. 지금 위험하다면 119에 연락해 주세요."
+
+# 세션 첫 인사 (create_opening)
+# - LLM이 opening_prompt.txt로 만든다. 모든 시도가 실패하거나 게이트 B에 막히면 아래 고정 문구로 대신한다. (502를 내지 않는다)
+# - 고정 문구도 체크리스트 항목을 묻지 않는다. (인사에서는 체크리스트를 다루지 않는다)
+OPENING_FALLBACK_TEXTS: dict[ChatSessionType, str] = {
+    ChatSessionType.MORNING: "좋은 아침이에요. 오늘 아침은 좀 어떠세요?",
+    ChatSessionType.LUNCH: "안녕하세요. 오후는 잘 보내고 계세요?",
+    ChatSessionType.EVENING: "오늘 하루 보내느라 수고 많으셨어요. 하루는 어떠셨어요?",
+    ChatSessionType.NIGHT: "늦은 시간까지 깨어 계시네요. 지금 마음은 좀 어떠세요?",
+    ChatSessionType.ASSESSMENT: "안녕하세요. 오늘은 지난 2주 동안 마음이 어땠는지 함께 돌아보는 날이에요. 준비되시면 편하게 말씀해 주세요.",
+}
+DEFAULT_OPENING_FALLBACK_TEXT = "안녕하세요! 오늘 하루는 어땠어요?"
+OPENING_MAX_CHARS = 200  # 인사가 이보다 길면 재시도시킨다. (프롬프트 지시는 1~2문장)
 
 # 감정분석 6종 (emotion_analyses 컬럼명). 사후요약 LLM 입력에 메시지별로 붙인다.
 EMOTION_FIELDS = ("anger", "joy", "anxiety", "embarrassment", "sadness", "hurt")
@@ -501,6 +516,162 @@ class LlmService:
             await self._rollback_and_raise(error)
 
         return self._to_session_response(session), summary_session_ids
+
+
+    # 2-2. 환자: 세션 첫 인사 (AI가 먼저 말을 건다)
+    # - 프론트가 start 직후(또는 재접속했는데 대화가 비어 있을 때) 호출한다. 입력 중 표시 후 인사를 보여 준다.
+    # - 여러 번 불러도 결과가 같다. 이미 메시지가 있으면 LLM을 부르지 않는다.
+    #   첫 메시지가 AI 인사면 그것을, 사용자가 먼저 말했으면 None을 돌려준다.
+    # - 인사에서는 체크리스트를 다루지 않는다. (질문 횟수, 항목 기록 없음)
+    #
+    # [트랜잭션 1] 잠금 -> 메시지 유무 확인 -> 이전 요약 조회 -> commit
+    # [LLM 호출, 최대 MAX_LLM_ATTEMPTS회] 형식 오류·길이 초과만 재시도
+    # [게이트 B] 막히거나 모두 실패하면 OPENING_FALLBACK_TEXTS (system_record_status=failed)
+    # [트랜잭션 2] 재잠금 -> 그사이 메시지가 생겼으면 이번 결과는 버림 -> 인사·llm_calls·guard_checks 저장 -> commit
+    async def create_opening(self, user_id: int, session_id: int) -> MessageResponseDTO | None:
+        # --- 트랜잭션 1 ---
+        try:
+            session = await self._get_locked_active_session(user_id, session_id)
+            existing = await self._find_opening_or_none(session_id)
+            if existing is not False:
+                await self.repo.commit()  # 변경 없이 잠금만 푼다.
+                return existing
+            session_type = ChatSessionType(session.session_type)
+            previous_summaries = await self._load_previous_summaries(
+                user_id, session_id, session.started_at or datetime.now(KST)
+            )
+            await self.repo.commit()
+        except Exception as error:
+            await self._rollback_and_raise(error)
+
+        # --- LLM 호출 ---
+        output, llm_call_records = await self._call_opening_with_retry(OpeningContext(
+            session_type=session_type.value,
+            current_time=self._opening_time_text(datetime.now(KST)),
+            previous_summaries=previous_summaries,
+        ))
+
+        # --- 게이트 B ---
+        reply_check: dict[str, Any] | None = None
+        record_status = MessageSystemRecordStatus.OK
+        if output is not None:
+            text, expression, reply_check = self._guard_opening(output, session_type)
+            if reply_check["result"] == GuardCheckResult.BLOCKED:
+                record_status = MessageSystemRecordStatus.FAILED
+        else:
+            text = OPENING_FALLBACK_TEXTS.get(session_type, DEFAULT_OPENING_FALLBACK_TEXT)
+            expression = ChatExpression.DEFAULT
+            record_status = MessageSystemRecordStatus.FAILED
+
+        # --- 트랜잭션 2 ---
+        try:
+            await self._get_locked_active_session(user_id, session_id)
+            existing = await self._find_opening_or_none(session_id)
+            if existing is not False:
+                # LLM을 기다리는 사이 사용자가 먼저 말했거나 다른 요청이 인사를 저장했다. 이번 결과는 버린다.
+                await self.repo.commit()
+                return existing
+            reply = await self.repo.create_message(
+                session_id,
+                MessageRole.ASSISTANT,
+                text,
+                expression=expression.value,
+                system_record_status=record_status,
+            )
+            for record in llm_call_records:
+                await self.repo.create_llm_call(message_id=reply.id, **record)
+            if reply_check is not None:
+                await self.repo.create_guard_check(
+                    message_id=reply.id, gate=GuardCheckGate.B, model=REPLY_GUARD_MODEL, **reply_check
+                )
+            await self.repo.commit()
+        except Exception as error:
+            await self._rollback_and_raise(error)
+
+        return MessageResponseDTO.model_validate(reply)
+
+
+    # 2-2-1. 첫 인사 내부: 이미 있는 첫 메시지 확인
+    # - 반환: 메시지가 없으면 False (인사를 만들어야 함), 첫 메시지가 AI면 그 메시지, 사용자가 먼저 말했으면 None
+    async def _find_opening_or_none(self, session_id: int) -> MessageResponseDTO | None | bool:
+        messages, _ = await self.repo.find_messages(session_id, None, 1)
+        if not messages:
+            return False
+        first = messages[0]
+        if first.role == MessageRole.ASSISTANT:
+            return MessageResponseDTO.model_validate(first)
+        return None
+
+
+    # 2-2-2. 첫 인사 내부: LLM 호출 + 검증 루프 -> (출력 또는 None, llm_calls 기록 목록)
+    # - 재시도: 형식 오류, 잘림, 빈 문장, 너무 긴 문장. 타임아웃·네트워크·거절은 바로 고정 문구로 넘어간다.
+    async def _call_opening_with_retry(
+        self, context: OpeningContext
+    ) -> tuple[LlmOpeningOutput | None, list[dict[str, Any]]]:
+        records: list[dict[str, Any]] = []
+        feedback: str | None = None
+        for attempt in range(1, MAX_LLM_ATTEMPTS + 1):
+            parsed, record = await llm_call.call_opening(replace(context, feedback=feedback, attempt=attempt))
+            if parsed is None:
+                errors = self._parse_failure_errors(record)
+                if errors is None:
+                    record["validation_errors"] = None
+                    record["parse_status"] = LlmCallParseStatus.FAILED
+                    records.append(record)
+                    break
+            else:
+                errors = self._opening_errors(parsed)
+
+            record["validation_errors"] = errors or None
+            record["parse_status"] = (
+                LlmCallParseStatus.FAILED if errors
+                else LlmCallParseStatus.OK if attempt == 1 else LlmCallParseStatus.RETRIED_OK
+            )
+            records.append(record)
+            if not errors:
+                return parsed, records
+            feedback = self._build_retry_feedback(errors)
+        return None, records
+
+
+    # 2-2-0. 첫 인사 내부: 프롬프트용 현재 시각 (KST, 요일 포함. 예: "2026-12-09 (수) 10:46", 순수 함수)
+    # - 인사를 매번 다르게 쓰도록 요일·시각을 재료로 준다. (opening_prompt.txt [매번 다른 인사])
+    @staticmethod
+    def _opening_time_text(now: datetime) -> str:
+        return f"{now:%Y-%m-%d} ({'월화수목금토일'[now.weekday()]}) {now:%H:%M}"
+
+
+    # 2-2-3. 첫 인사 내부: 출력 검증 (순수 함수)
+    @staticmethod
+    def _opening_errors(output: LlmOpeningOutput) -> list[str]:
+        text = output.reply_text.strip()
+        if not text:
+            return ["reply_text가 비어 있습니다. 1~2문장의 인사를 쓰세요."]
+        if len(text) > OPENING_MAX_CHARS:
+            return [f"인사가 {len(text)}자로 너무 깁니다. 1~2문장, {OPENING_MAX_CHARS}자 이내로 줄이세요."]
+        return []
+
+
+    # 2-2-4. 첫 인사 내부: 게이트 B (순수 함수) -> (내보낼 문구, 표정, guard_checks 저장 값)
+    # - 막히면 고정 인사로 바꾼다. 상담 턴의 REPLY_GUARD_TEXT("헤아리지 못한 것 같아요")는 인사 자리에 맞지 않는다.
+    # - 검사 중 예외도 막힌 것으로 본다. (category=guard_error)
+    @staticmethod
+    def _guard_opening(
+        output: LlmOpeningOutput, session_type: ChatSessionType
+    ) -> tuple[str, ChatExpression, dict[str, Any]]:
+        original = output.reply_text.strip()
+        try:
+            hits = reply_guard.check(original)
+        except Exception:
+            logger.warning("게이트 B 검사 실패(첫 인사). 고정 인사로 바꿉니다.", exc_info=True)
+            hits = None
+        if hits is None or hits:
+            category = "guard_error" if hits is None else "+".join(hits)[:50]
+            fallback = OPENING_FALLBACK_TEXTS.get(session_type, DEFAULT_OPENING_FALLBACK_TEXT)
+            return fallback, ChatExpression.DEFAULT, {
+                "result": GuardCheckResult.BLOCKED, "category": category, "original_text": original,
+            }
+        return original, output.expression, {"result": GuardCheckResult.PASS, "category": None, "original_text": None}
 
 
     # 3-0. 진행 중 세션들을 ENDED / TIMEOUT으로 종료 (flush까지, commit은 호출한 쪽에서) -> 사후요약할 세션 id 목록
@@ -1697,8 +1868,8 @@ class LlmService:
                 return None
 
             rows = await self.repo.find_messages_with_emotions(session_id)
-            if not rows:
-                # 요약할 대화가 없다.
+            if not any(message.role == MessageRole.USER for message, _ in rows):
+                # 요약할 대화가 없다. (AI 첫 인사만 있고 환자가 말하지 않은 세션 포함. 인사 한 줄로 요약을 지어내지 않게)
                 await self.repo.update_session(session, summary_status=ChatSessionSummaryStatus.SKIPPED)
                 await self.repo.commit()
                 return None

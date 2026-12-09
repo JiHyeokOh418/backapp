@@ -14,7 +14,7 @@ from pydantic import BaseModel, ValidationError
 
 from app.enums.chat_session_enum import ChatSessionType
 from app.enums.llm_call_enum import LlmCallPurpose
-from app.schema.llm_schema import LlmReplyOutput, LlmSummaryOutput
+from app.schema.llm_schema import LlmOpeningOutput, LlmReplyOutput, LlmSummaryOutput
 
 logger = logging.getLogger(__name__)
 
@@ -51,17 +51,24 @@ PROMPT_DIR = Path(__file__).parent / "prompts"
 REPLY_PROMPT_FILE = "rag_counseling_system_prompt.txt"
 REPLY_PROMPT_PREFIX = "counsel"
 SUMMARY_PROMPT_FILE = "session_summary_system_prompt.txt"
+OPENING_PROMPT_FILE = "opening_prompt.txt"  # 세션 첫 인사 (모든 세션 종류 공용, 종류는 user 메시지로 넘긴다)
 
-# 세션 종류(session_type 값) -> 상담 턴 system prompt (파일명, 버전 접두사)
-# - 시간대 세션은 시간대 파일, 척도 검사(PHQ-9)는 assessment 파일
-# - 목록에 없는 종류(INTAKE, 기존 COUNSELING)는 REPLY_PROMPT_FILE을 쓴다.
-# - 버전 접두사가 llm_calls.prompt_version에 남는다. (예: morning-0.1)
-REPLY_PROMPT_BY_SESSION_TYPE: dict[str, tuple[str, str]] = {
-    ChatSessionType.MORNING.value: ("morning_prompt.txt", "morning"),
-    ChatSessionType.LUNCH.value: ("lunch_prompt.txt", "lunch"),
-    ChatSessionType.EVENING.value: ("evening_prompt.txt", "evening"),
-    ChatSessionType.NIGHT.value: ("night_prompt.txt", "night"),
-    ChatSessionType.ASSESSMENT.value: ("assessment_prompt.txt", "assessment"),
+# 세션 종류(session_type 값) -> 상담 턴 system prompt (파일명, 버전 접두사, 합치는 방식)
+# - append : 기본 상담 프롬프트(REPLY_PROMPT_FILE) 뒤에 이 파일의 본문을 덧붙인다. 시간대 세션 4종
+#            (시간대 파일에는 시간 인지에 필요한 차이만 쓴다. 기본을 고치면 4종에 함께 반영된다)
+#            버전 예: counsel-1.4+morning-1.0
+# - replace: 이 파일 하나로 기본 프롬프트를 대신한다. 척도 검사(PHQ-9)
+#            (진행·마무리·체크리스트 규칙이 크게 달라 기본 전체를 복사해 고친 독립 파일. 기본을 고치면 손으로 맞춘다)
+# - 목록에 없는 종류(INTAKE, 기존 COUNSELING)는 REPLY_PROMPT_FILE만 쓴다.
+# - 버전이 llm_calls.prompt_version(VARCHAR 50)에 남는다.
+PROMPT_APPEND = "append"
+PROMPT_REPLACE = "replace"
+REPLY_PROMPT_BY_SESSION_TYPE: dict[str, tuple[str, str, str]] = {
+    ChatSessionType.MORNING.value: ("morning_prompt.txt", "morning", PROMPT_APPEND),
+    ChatSessionType.LUNCH.value: ("lunch_prompt.txt", "lunch", PROMPT_APPEND),
+    ChatSessionType.EVENING.value: ("evening_prompt.txt", "evening", PROMPT_APPEND),
+    ChatSessionType.NIGHT.value: ("night_prompt.txt", "night", PROMPT_APPEND),
+    ChatSessionType.ASSESSMENT.value: ("assessment_prompt.txt", "assessment", PROMPT_REPLACE),
 }
 
 # RAG 문서 source -> 프롬프트 태그. 목록에 없는 문서는 reference_qna로 넣는다.
@@ -186,6 +193,16 @@ class SummaryContext:
     attempt: int = 1
 
 
+# 세션 첫 인사 입력
+# - 체크리스트, 위험·감정 분석, RAG는 넣지 않는다. 인사는 가볍게 문을 여는 역할만 한다.
+@dataclass(frozen=True)
+class OpeningContext:
+    session_type: str  # morning / assessment 등
+    current_time: str  # 현재 시각 (KST, "2026-12-09 09:12")
+    previous_summaries: list[PreviousSummary] = field(default_factory=list)
+    feedback: str | None = None
+    attempt: int = 1
+
 # 3. 클라이언트 / 프롬프트 (프로세스당 1번만 만든다)
 @lru_cache(maxsize=1)
 def get_client() -> AsyncAnthropic:
@@ -208,23 +225,39 @@ def load_prompt(file_name: str, prefix: str) -> PromptFile:
     return PromptFile(text=text, version=f"{prefix}-{version}")
 
 
+# 덧붙이는 파일의 본문: 머리(문서명·버전·상태 줄)를 빼고 첫 [섹션]부터 (순수 함수)
+def _prompt_body(text: str) -> str:
+    match = re.search(r"^\[", text, re.MULTILINE)
+    return text[match.start():].strip() if match else text
+
+
 # 세션 종류에 맞는 상담 턴 system prompt
-# - 매핑된 파일이 비어 있으면(아직 작성 전) 기본 상담 프롬프트로 대신하고 경고를 남긴다.
+# - append: 기본 + 시간대 본문. replace: 그 파일 하나
+# - 매핑된 파일이 비어 있으면(아직 작성 전) 기본 상담 프롬프트만 쓰고 경고를 남긴다.
 #   빈 system prompt로 호출하면 출력 규칙이 빠져 검증 실패가 반복되기 때문이다.
+# - 세션 종류마다 내용이 고정이라 prompt caching이 유지된다.
 # - 결과를 캐시하므로 경고는 프로세스당 종류별 1번만 남는다. (프롬프트 파일을 고치면 서버 재시작 필요, load_prompt와 같다)
 @lru_cache(maxsize=None)
 def get_reply_prompt(session_type: str | None) -> PromptFile:
+    base = load_prompt(REPLY_PROMPT_FILE, REPLY_PROMPT_PREFIX)
     mapped = REPLY_PROMPT_BY_SESSION_TYPE.get(session_type) if session_type else None
-    if mapped is not None:
-        file_name, prefix = mapped
-        prompt = load_prompt(file_name, prefix)
-        if prompt.text:
-            return prompt
+    if mapped is None:
+        return base
+
+    file_name, prefix, mode = mapped
+    prompt = load_prompt(file_name, prefix)
+    if not prompt.text:
         logger.warning(
-            "세션 종류 %s의 프롬프트 파일(%s)이 비어 있어 기본 상담 프롬프트(%s)로 대신합니다.",
+            "세션 종류 %s의 프롬프트 파일(%s)이 비어 있어 기본 상담 프롬프트(%s)만 씁니다.",
             session_type, file_name, REPLY_PROMPT_FILE
         )
-    return load_prompt(REPLY_PROMPT_FILE, REPLY_PROMPT_PREFIX)
+        return base
+    if mode == PROMPT_REPLACE:
+        return prompt
+    return PromptFile(
+        text=f"{base.text}\n\n{_prompt_body(prompt.text)}",
+        version=f"{base.version}+{prompt.version}",
+    )
 
 
 @lru_cache(maxsize=None)
@@ -411,6 +444,17 @@ def build_reply_user_content(context: ReplyContext) -> str:
     return "\n\n".join(sections)
 
 
+# 세션 첫 인사 user 메시지
+def build_opening_user_content(context: OpeningContext) -> str:
+    session_info = f"session_type={context.session_type}\n현재 시각: {context.current_time}"
+    sections = [
+        _tag("session_info", session_info),
+        _tag("previous_session_summary", _render_previous_summaries(context.previous_summaries)),
+    ]
+    if context.feedback:
+        sections.append(_tag("retry_feedback", _escape(context.feedback)))
+    return "\n\n".join(sections)
+
 # 사후 요약 user 메시지
 def build_summary_user_content(context: SummaryContext) -> str:
     session_info = (
@@ -567,5 +611,20 @@ async def call_summary(context: SummaryContext) -> tuple[LlmSummaryOutput | None
         prompt=load_prompt(SUMMARY_PROMPT_FILE, "summary"),
         user_content=build_summary_user_content(context),
         output_model=LlmSummaryOutput,
+        attempt=context.attempt,
+    )
+
+
+# 8. 세션 첫 인사 1회
+# - 상담 턴과 같은 모델·effort를 쓴다. (환자가 입장해서 기다리는 응답이라 속도가 중요하다)
+async def call_opening(context: OpeningContext) -> tuple[LlmOpeningOutput | None, dict[str, Any]]:
+    return await _call(
+        purpose=LlmCallPurpose.OPENING,
+        model=LLM_MODEL,
+        effort=LLM_EFFORT,
+        max_tokens=LLM_MAX_TOKENS,
+        prompt=load_prompt(OPENING_PROMPT_FILE, "opening"),
+        user_content=build_opening_user_content(context),
+        output_model=LlmOpeningOutput,
         attempt=context.attempt,
     )
