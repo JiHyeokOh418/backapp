@@ -66,7 +66,19 @@ class DiaryRepository:
         return result.scalar_one_or_none()
 
 
-    # 4. 해당 날짜들의 내 감정 기록 (삭제 제외)
+    # 4. 일기 본문 수정 (updated_at은 모델의 onupdate가 채운다)
+    async def update_content(self, diary: Diary, content: str) -> Diary:
+        diary.content = content
+        try:
+            await self.db.commit()
+        except Exception:
+            await self.db.rollback()
+            raise
+        await self.db.refresh(diary)
+        return diary
+
+
+    # 5. 해당 날짜들의 내 감정 기록 (삭제 제외)
     # - 환자 본인 화면이라 is_shared(의사 공유 여부)는 보지 않는다.
     async def find_emotion_records(self, user_id: int, dates: list[date]) -> list[EmotionRecord]:
         if not dates:
@@ -81,11 +93,11 @@ class DiaryRepository:
         return list(result.scalars().all())
 
 
-    # 5. 닉네임 조회
+    # 6. 닉네임 조회
     async def find_nickname(self, user_id: int) -> str | None:
         return await self.db.scalar(select(User.nickname).where(User.id == user_id))
 
-    # 6. 일기 수 (= 도장 수) - 삭제한 일기 제외, 기간(start 이상 end 미만) 선택
+    # 7. 일기 수 (= 도장 수) - 삭제한 일기 제외, 기간(start 이상 end 미만) 선택
     async def count_diaries(
         self, user_id: int, start: datetime | None = None, end: datetime | None = None
     ) -> int:

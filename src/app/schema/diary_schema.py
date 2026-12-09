@@ -35,6 +35,13 @@ class DiaryCreateDTO(BaseDTO):
     content: DiaryContent
 
 
+# 일기 수정 요청 (내용만 바뀐다. 날짜는 바꿀 수 없다.)
+class DiaryUpdateDTO(BaseDTO):
+    model_config = ConfigDict(extra="forbid")    # 모르는 필드(오타)는 422
+
+    content: DiaryContent
+
+
 # 일기 응답 (AI 분석 결과는 환자에게 노출하지 않는다.)
 class DiaryResponseDTO(BaseDTO):
     diary_id: int

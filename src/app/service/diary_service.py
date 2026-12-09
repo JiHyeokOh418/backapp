@@ -10,6 +10,7 @@ from app.models.diary_model import Diary
 from app.schema.common_schema import PageRequestDTO, PageResponseDTO
 from app.schema.diary_schema import (
     DiaryCreateDTO,
+    DiaryUpdateDTO,
     DiaryResponseDTO,
     DiaryCreateResponseDTO,
     DiaryStampDTO,
@@ -24,7 +25,10 @@ from app.service.calendar_service import mood_level
 KST = timezone(timedelta(hours=9)) # UTC+9
 
 # 일기 화면의 "지난 일기"에 보여 줄 개수
-RECENT_DIARY_LIMIT = 5
+RECENT_DIARY_LIMIT = 7
+
+# 일기는 쓴 날(일기 날짜)로부터 이 날수까지만 고칠 수 있다 (마음 기록의 PAST_DAYS_LIMIT와 같은 7일)
+EDIT_DAYS_LIMIT = 7
 
 # DB가 받을 수 있는 offset 최댓값 (BigInteger)
 MAX_OFFSET = 2**63 - 1
@@ -78,7 +82,7 @@ class DiaryService:
 
 
     # 도장 정보 (일기 1개 = 도장 1개)
-    # - 따로 저장하지 않고 일기 수를 세어서 구한다. (일기는 수정·삭제할 수 없다.)
+    # - 따로 저장하지 않고 일기 수를 세어서 구한다. (일기는 삭제할 수 없고, 고쳐도 수는 그대로다.)
     async def _get_stamp(self, user_id: int, day: date) -> DiaryStampDTO:
         monday = self._monday_of(day)
         week_count = await self.repo.count_diaries(
@@ -193,6 +197,22 @@ class DiaryService:
         if not diary:
             raise self._not_found()
         return self._to_response(diary)
+
+
+    # 일기 수정 (내용만, 일기 날짜로부터 7일까지)
+    async def update_diary(self, user_id: int, diary_id: int, dto: DiaryUpdateDTO) -> DiaryResponseDTO:
+        diary = await self.repo.find_diary(user_id, diary_id)
+        if not diary:
+            raise self._not_found()
+
+        today = datetime.now(KST).date()
+        if diary.diary_date.astimezone(KST).date() < today - timedelta(days=EDIT_DAYS_LIMIT):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"작성한 지 {EDIT_DAYS_LIMIT}일이 지난 일기는 수정할 수 없습니다."
+            )
+
+        return self._to_response(await self.repo.update_content(diary, dto.content))
 
 
     # 같은 날짜에 이미 일기가 있을 때 (하루 1개: DB의 부분 UNIQUE 인덱스 위반) - 409
