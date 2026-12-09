@@ -59,6 +59,8 @@ logger = logging.getLogger(__name__)
 CARE_REQUEST_RADIUS_KM = float(os.getenv("CARE_REQUEST_RADIUS_KM", "10"))
 CARE_REQUEST_TIMEOUT_SECONDS = int(os.getenv("CARE_REQUEST_TIMEOUT_SECONDS", "60"))
 CARE_REQUEST_MAX_HOSPITALS = int(os.getenv("CARE_REQUEST_MAX_HOSPITALS", "3"))
+# 연결(가능 응답) 뒤 예약 확정까지 기다리는 시간, 지나면 요청 마감 (12-09 결정 D2)
+CARE_REQUEST_CONNECTED_HOURS = int(os.getenv("CARE_REQUEST_CONNECTED_HOURS", "24"))
 
 REQUEST_TYPE_LABEL = {
     CareRequestType.CONSULT: "상담",
@@ -132,6 +134,14 @@ def _expired_notification(patient_id: int, request_id: int, now: datetime) -> di
     )
 
 
+# 연결된 병원과 기한 안에 예약이 확정되지 않아 요청이 마감됐을 때 (스케줄러, 12-09 결정 D2)
+def _unbooked_notification(patient_id: int, request_id: int, now: datetime) -> dict:
+    return _build_notification(
+        patient_id, "예약이 잡히지 않아 요청이 마감됐어요",
+        f"연결된 병원과 {CARE_REQUEST_CONNECTED_HOURS}시간 안에 예약이 확정되지 않았어요. 다시 요청해 주세요.", now, request_id
+    )
+
+
 class CareRequestService:
 
     # doctor_repo: 예약 확정(4단계)에서 F-07의 예약 생성·시간 검증을 그대로 쓰기 위해 받는다.
@@ -150,8 +160,9 @@ class CareRequestService:
             )
 
     # ORM -> 응답 DTO (위험 정보는 넣지 않는다, 공통-05)
+    # - crisis_guide: 상담전화 안내를 띄울지 (has_open_high_risk 결과, 12-09 결정 D5)
     @staticmethod
-    def _to_response(request: CareRequest) -> CareRequestResponseDTO:
+    def _to_response(request: CareRequest, crisis_guide: bool = False) -> CareRequestResponseDTO:
         latest_sent_at = max((c.sent_at for c in request.contacts), default=None)
         expires_at = (
             latest_sent_at + timedelta(seconds=CARE_REQUEST_TIMEOUT_SECONDS) if latest_sent_at else None
@@ -171,6 +182,7 @@ class CareRequestService:
             contact_count=len(request.contacts),
             expires_at=expires_at,
             hospital=hospital,
+            crisis_guide=crisis_guide,
         )
 
     async def _ensure_no_active_request(self, patient_id: int) -> None:
@@ -187,14 +199,6 @@ class CareRequestService:
         await self.repo.lock_patient(current_user.id)
         await self._ensure_no_active_request(current_user.id)
         return current_user.id
-
-    # 확인 전 high 위험 기록이 있으면 병원 연락 없이 crisis로 저장하고 응답, 없으면 None
-    # TODO: crisis로 넘어간 요청의 위기 대응(판단-07) 연결 방식은 미정
-    async def _save_crisis_if_needed(self, values: dict, now: datetime) -> CareRequestResponseDTO | None:
-        if not await self.repo.has_open_high_risk(values["patient_id"]):
-            return None
-        request_id = await self.repo.save_request({**values, "status": CareRequestStatus.CRISIS}, [], [], now)
-        return self._to_response(await self.repo.find_request(request_id))
 
     # 반경 안 병원을 가까운 순으로 최대 N곳
     # - SQL로 위도·경도 사각형 안 후보를 가져오고, 파이썬에서 실제 거리(원)로 다시 거른다.
@@ -214,7 +218,9 @@ class CareRequestService:
 
     # POST /care-requests (연결-01·02)
     # - 처리 순서: 진행 중 요청 확인 -> 위기 확인 -> 주변 병원 고르기 -> 요청·연락·알림 저장 (한 트랜잭션)
-    # - 명세의 "requested로 저장 -> crisis/expired/contacting으로 변경"은 한 트랜잭션 안의 일이라
+    # - 명세 연결-01은 '위험도 높음이면 연결을 멈춘다'인데 12-09 결정 D5로 연락을 계속한다.
+    #   확인 전 high 위험 기록이 있으면 응답에 crisis_guide=True만 넣는다 (병원 쪽에는 알리지 않는다, 결정-50 미정).
+    # - 명세의 "requested로 저장 -> expired/contacting으로 변경"은 한 트랜잭션 안의 일이라
     #   밖에서는 최종 상태만 보인다. 그래서 최종 상태로 한 번에 저장한다.
     async def create_request(
         self, current_user: UserClaimDTO, dto: CareRequestCreateDTO
@@ -236,10 +242,8 @@ class CareRequestService:
             "created_at": now,
         }
 
-        # 1. 확인 전 high 위험 기록이 있으면 병원 연락 없이 crisis
-        crisis = await self._save_crisis_if_needed(values, now)
-        if crisis:
-            return crisis
+        # 1. 확인 전 high 위험 기록이 있으면 상담전화 안내 (병원 연락은 그대로, 12-09 결정 D5)
+        crisis_guide = await self.repo.has_open_high_risk(patient_id)
 
         # 2. 주변 병원 (반경 10km, 가까운 순 최대 3곳)
         hospitals = await self._find_nearby_hospitals(float(dto.latitude), float(dto.longitude))
@@ -249,7 +253,7 @@ class CareRequestService:
             request_id = await self.repo.save_request(
                 {**values, "status": CareRequestStatus.EXPIRED}, [], [_no_hospital_notification(patient_id, now)], now
             )
-            return self._to_response(await self.repo.find_request(request_id))
+            return self._to_response(await self.repo.find_request(request_id), crisis_guide)  # 병원이 없어도 상담전화 안내는 필요
 
         # 4. 병원마다 연락 1건 + 소속 의사 전원에게 알림, contacting
         # - 병원 이름·환자 이름은 알림에 넣지 않는다. 지역과 요청 종류만 (결정-41·50)
@@ -263,13 +267,15 @@ class CareRequestService:
         request_id = await self.repo.save_request(
             {**values, "status": CareRequestStatus.CONTACTING}, hospital_ids, notifications, now
         )
-        return self._to_response(await self.repo.find_request(request_id))
+        return self._to_response(await self.repo.find_request(request_id), crisis_guide)
 
     # GET /care-requests/me: 진행 중 요청, 없으면 None
     async def get_my_active_request(self, current_user: UserClaimDTO) -> CareRequestResponseDTO | None:
         self._ensure_patient(current_user)
         request = await self.repo.find_active_request(current_user.id)
-        return self._to_response(request) if request else None
+        if not request:
+            return None
+        return self._to_response(request, await self.repo.has_open_high_risk(current_user.id))
 
     # GET /care-requests/me/latest: 가장 최근 요청 1건 (상태 무관), 없으면 None
     # - [가정] 끝난 요청을 며칠 전 것까지 보여 줄지는 제한하지 않는다.
@@ -279,12 +285,16 @@ class CareRequestService:
         if not request:
             return None
         appointment = await self.repo.find_latest_request_appointment(request.request_id)
+        # 상담전화 안내는 진행 중 요청에만 (끝난 요청에는 띄우지 않는다, 12-09 결정 D5)
+        crisis_guide = request.status in ACTIVE_STATUSES and await self.repo.has_open_high_risk(current_user.id)
         return CareRequestLatestResponseDTO(
-            **self._to_response(request).model_dump(),
+            **self._to_response(request, crisis_guide).model_dump(),
             appointment=CareRequestAppointmentSummaryDTO.model_validate(appointment) if appointment else None,
         )
 
     # POST /care-requests/{request_id}/cancel
+    # - connected에서 취소하면 연결을 수락한 의사에게 알림 (12-09 결정 D2). contacting에서 취소하면 알림 없음
+    # - 알림에 환자 이름은 넣지 않는다 (잠금 화면 노출 방지)
     async def cancel_request(self, current_user: UserClaimDTO, request_id: int) -> CareRequestResponseDTO:
         self._ensure_patient(current_user)
 
@@ -296,11 +306,21 @@ class CareRequestService:
             )
 
         # 확인한 뒤 병원이 응답·만료되었을 수 있어서 UPDATE 조건으로 한 번 더 막는다.
+        # - UPDATE가 세션의 request.status도 cancelled로 바꾸므로 취소 전 상태를 먼저 담아 둔다.
+        was_connected = request.status == CareRequestStatus.CONNECTED
         if request.status not in ACTIVE_STATUSES or not await self.repo.cancel_request(request_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="취소할 수 없는 상태의 요청입니다."
             )
+
+        if was_connected:
+            doctor_id = await self.repo.find_accepted_doctor_id(request_id, request.matched_hospital_id)
+            if doctor_id is not None:
+                await self.repo.create_notifications([_build_notification(
+                    doctor_id, "환자가 진료 요청을 취소했어요",
+                    f"연결된 진료 요청(R-{request_id:06d})이 취소됐어요.", now_kst(), request_id
+                )])
 
         return self._to_response(await self.repo.find_request(request_id))
 
@@ -321,8 +341,11 @@ class CareRequestService:
     # 연락 내역 ORM -> 병원 측 DTO
     # - 환자 이름·성별·생년월일·신규 여부는 우리 병원과 연결된 뒤(connected·booked)에만 (결정-41·50) (임의 결정 D-56)
     # - completed_ids: 우리 병원 진료 완료가 있는 환자 id (find_completed_patient_ids)
+    # - appointments: 요청별 가장 최근 예약 (find_latest_request_appointments), 연결 뒤에만 채운다 (12-09 결정 D1)
     @staticmethod
-    def _to_hospital_dto(contact: RequestContact, completed_ids: set[int]) -> HospitalCareRequestDTO:
+    def _to_hospital_dto(
+        contact: RequestContact, completed_ids: set[int], appointments: dict[int, Appointment]
+    ) -> HospitalCareRequestDTO:
         request = contact.request
         is_ours = (
             request.matched_hospital_id == contact.hospital_id
@@ -351,6 +374,10 @@ class CareRequestService:
             patient=patient,
             request_mode=request.request_mode,
             is_new_patient=request.patient_id not in completed_ids if is_ours else None,
+            appointment=(
+                CareRequestAppointmentSummaryDTO.model_validate(appointments[request.request_id])
+                if is_ours and request.request_id in appointments else None
+            ),
         )
 
     # GET /doctor/care-requests?tab=
@@ -365,7 +392,8 @@ class CareRequestService:
             closed_since=now - timedelta(days=CLOSED_TAB_DAYS),
         )
         completed_ids = await self.repo.find_completed_patient_ids(hospital_id, [c.request.patient_id for c in contacts])
-        return [self._to_hospital_dto(c, completed_ids) for c in contacts]
+        appointments = await self.repo.find_latest_request_appointments([c.request_id for c in contacts])
+        return [self._to_hospital_dto(c, completed_ids, appointments) for c in contacts]
 
     # POST /doctor/care-requests/{request_id}/respond (한 트랜잭션)
     # 1. 우리 병원 연락 내역이 없으면 404
@@ -423,7 +451,8 @@ class CareRequestService:
         await self.repo.create_notifications(notifications)  # 연락·요청 변경과 알림을 한 번에 commit
 
         completed_ids = await self.repo.find_completed_patient_ids(hospital_id, [request.patient_id])
-        return self._to_hospital_dto(await self.repo.find_hospital_contact(request_id, hospital_id), completed_ids)
+        # 연결 직후라 예약이 없다
+        return self._to_hospital_dto(await self.repo.find_hospital_contact(request_id, hospital_id), completed_ids, {})
 
     # ------------------------------------------------------------
     # 예약 채팅 (3단계, 연결-05, 화면-26)
@@ -567,10 +596,10 @@ class CareRequestService:
                     detail="사용할 수 없는 진료실입니다."
                 )
 
-        # 시간 검증은 F-07 그대로: 끝 > 시작, 지난 시각 400, 같은 시간 내 예약·진료실 겹침 409 (결정-48)
+        # 시간 검증은 F-07 그대로: 끝 > 시작, 지난 시각 400, 같은 시간 내 예약·진료실·같은 환자 예약 겹침 409 (결정-48, 12-09 결정 D6)
         start = dto.scheduled_at
         end = dto.end_at or start + timedelta(minutes=DEFAULT_APPOINTMENT_MINUTES)
-        await self.doctor_service._check_time(doctor_id, dto.room_id, start, end)
+        await self.doctor_service._check_time(doctor_id, dto.room_id, start, end, patient_id=request.patient_id)
 
         visited = await self.doctor_repo.has_completed_visit(request.patient_id, hospital_id)
         schedule_type, title = SCHEDULE_BY_KIND[dto.kind]
@@ -719,7 +748,7 @@ class CareRequestService:
 
     # ------------------------------------------------------------
     # 빠른 진료 예약 (5단계, 연결-10): 담당 의사에게 직접
-    # - 진행 중 요청·위기 확인은 주변 병원 요청과 같다.
+    # - 진행 중 요청 확인·상담전화 안내(crisis_guide)는 주변 병원 요청과 같다.
     # - 주변 병원 연락 없이 담당 의사 병원에 연락 1건 + 그 의사에게만 알림. 60초 무응답 규칙도 같다. (임의 결정 D-59)
     # - 이후 응답·채팅·예약 확정은 2~4단계와 같다. (연락은 병원 단위라 같은 병원 다른 의사도 목록에서 볼 수 있다)
     # ------------------------------------------------------------
@@ -753,9 +782,8 @@ class CareRequestService:
             "created_at": now,
         }
 
-        crisis = await self._save_crisis_if_needed(values, now)
-        if crisis:
-            return crisis
+        # 확인 전 high 위험 기록이 있어도 연락은 그대로, 상담전화 안내만 (12-09 결정 D5)
+        crisis_guide = await self.repo.has_open_high_risk(patient_id)
 
         request_id = await self.repo.save_request(
             {**values, "status": CareRequestStatus.CONTACTING},
@@ -763,7 +791,7 @@ class CareRequestService:
             [_new_request_notification(relation.doctor_id, dto.request_type, "담당 환자가", now)],
             now,
         )
-        return self._to_response(await self.repo.find_request(request_id))
+        return self._to_response(await self.repo.find_request(request_id), crisis_guide)
 
 
 # ============================================================
@@ -782,7 +810,7 @@ class CareRequestExpireService:
 
         if not await self.repo.try_acquire_lock():
             return CareRequestExpireRunResultDTO(
-                lock_acquired=False, expired_contact_count=0, expired_request_count=0
+                lock_acquired=False, expired_contact_count=0, expired_request_count=0, unbooked_request_count=0
             )
 
         # 1. sent_at <= now - 60초 인 sent 연락 -> no_response
@@ -792,12 +820,17 @@ class CareRequestExpireService:
         # 2. 남은 sent 연락이 없는 contacting 요청 -> expired + 환자 알림
         expired = await self.repo.expire_exhausted_requests()
         rows = [_expired_notification(patient_id, request_id, now) for request_id, patient_id in expired]
-        await self.repo.create_notifications(rows)  # 1·2번 변경과 알림을 한 번에 commit
+
+        # 3. 가능 응답 뒤 24시간 안에 예약이 없는 connected 요청 -> expired + 환자 알림 (12-09 결정 D2)
+        unbooked = await self.repo.expire_unbooked_requests(now - timedelta(hours=CARE_REQUEST_CONNECTED_HOURS))
+        rows += [_unbooked_notification(patient_id, request_id, now) for request_id, patient_id in unbooked]
+        await self.repo.create_notifications(rows)  # 1~3번 변경과 알림을 한 번에 commit
 
         return CareRequestExpireRunResultDTO(
             lock_acquired=True,
             expired_contact_count=contact_count,
             expired_request_count=len(expired),
+            unbooked_request_count=len(unbooked),
         )
 
 
@@ -812,8 +845,11 @@ async def run_care_request_expire_loop(
                 service = CareRequestExpireService(CareRequestRepository(db))
                 result = await service.run_once()
 
-            if result.expired_contact_count > 0 or result.expired_request_count > 0:
-                logger.info("진료 요청 무응답 처리: 연락 %s건, 요청 %s건", result.expired_contact_count, result.expired_request_count)
+            if result.expired_contact_count > 0 or result.expired_request_count > 0 or result.unbooked_request_count > 0:
+                logger.info(
+                    "진료 요청 무응답 처리: 연락 %s건, 요청 %s건, 예약 없이 마감 %s건",
+                    result.expired_contact_count, result.expired_request_count, result.unbooked_request_count
+                )
 
         except Exception:
             logger.exception("진료 요청 무응답 스케줄러 실행 중 오류")

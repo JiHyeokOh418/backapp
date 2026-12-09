@@ -105,6 +105,7 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
     check("요청: 응답에 위험·주소·위치 필드 없음, 연결 전 hospital null",
           d and not ({"riskLevel", "risk", "address", "latitude", "longitude"} & set(d)) and d["hospital"] is None, d)
     req1 = d["requestId"]
+    check("요청(D5): 위험 기록 없으면 crisisGuide false", d and d["crisisGuide"] is False, d)
 
     contacts = await rows("select hospital_id, status from request_contacts where request_id = :r", r=req1)
     contacted = sorted(hid for hid, _ in contacts)
@@ -135,15 +136,27 @@ async def run(c: httpx.AsyncClient, data: dict) -> None:
     check("최근 요청(2-1): 의사 계정 -> 403", s == 403, s)
 
     s, d = await send("GET", "/care-requests/me")
-    check("내 요청: 진행 중 요청 반환", s == 200 and d and d["requestId"] == req1, d)
+    check("내 요청: 진행 중 요청 반환, crisisGuide false", s == 200 and d and d["requestId"] == req1 and d["crisisGuide"] is False, d)
     s, d = await send("GET", "/care-requests/me", who="p2")
     check("내 요청: 없으면 data null", s == 200 and d is None, d)
 
-    # ===== 1단계: 위기 =====
+    # ===== 1단계: 위기 (12-09 결정 D5: 병원 연락은 그대로, crisisGuide로 상담전화 안내) =====
     s, d = await send("POST", "/care-requests", request_body(), who="p_crisis")
-    check("위기: open high 위험 기록 -> crisis, 연락 0", s == 201 and d["status"] == "crisis" and d["contactCount"] == 0, d)
-    n = await scalar("select count(*) from request_contacts where request_id = :r", r=d["requestId"])
-    check("DB: 위기 요청은 연락 내역 0건", n == 0, n)
+    check("위기(D5): open high 위험 기록 -> contacting, crisisGuide true, 연락 3곳",
+          s == 201 and d["status"] == "contacting" and d["crisisGuide"] is True and d["contactCount"] == 3, d)
+    req_crisis = d["requestId"]
+    n = await scalar("select count(*) from request_contacts where request_id = :r", r=req_crisis)
+    check("DB(D5): 위기 기록이 있어도 병원 연락 3건", n == 3, n)
+    s, d = await send("GET", "/care-requests/me", who="p_crisis")
+    check("위기(D5): /me crisisGuide true", s == 200 and d and d["crisisGuide"] is True, d)
+    s, d = await send("GET", "/care-requests/me/latest", who="p_crisis")
+    check("위기(D5): /me/latest 진행 중 crisisGuide true", s == 200 and d and d["crisisGuide"] is True, d)
+    s, _ = await send("POST", f"/care-requests/{req_crisis}/cancel", who="p_crisis")
+    n = await scalar("select count(*) from notifications where request_id = :r and title = '환자가 진료 요청을 취소했어요'", r=req_crisis)
+    check("취소(D2): contacting에서 취소 -> 의사 알림 없음", s == 200 and n == 0, (s, n))
+    s, d = await send("GET", "/care-requests/me/latest", who="p_crisis")
+    check("위기(D5): 끝난 요청의 /me/latest crisisGuide false",
+          s == 200 and d and d["status"] == "cancelled" and d["crisisGuide"] is False, d)
 
     # ===== 1단계: 주변 병원 없음 =====
     s, d = await send("POST", "/care-requests",
@@ -227,8 +240,9 @@ async def run_stage2(send, u: dict, h: dict, req_cancelled: int) -> None:
     item = find(d, req3)
     check("pending: d1(1km 병원)에 요청 보임, requestCode R-000000 형식",
           s == 200 and item and item["requestCode"] == f"R-{req3:06d}" and item["contactStatus"] == "sent", item)
-    check("pending: 연결 전 patient null, 상세 주소·위치 없음",
-          item and item["patient"] is None and not ({"address", "latitude", "longitude"} & set(item)), item)
+    check("pending: 연결 전 patient·appointment null, 상세 주소·위치 없음",
+          item and item["patient"] is None and item["appointment"] is None
+          and not ({"address", "latitude", "longitude"} & set(item)), item)
     s, d = await send("GET", "/doctor/care-requests?tab=pending", who="d4")
     check("pending: 연락 안 간 d4(8km 병원)에는 없음", s == 200 and find(d, req3) is None, d)
     s, _ = await send("POST", f"/doctor/care-requests/{req3}/respond", {"response": "available"}, who="d4")
@@ -482,6 +496,9 @@ async def run_stage4(send, u: dict, req3: int, winner: str, loser: str, winner_h
     item = next((x for x in d or [] if x["requestId"] == req3), None)
     check("connected 탭: booked도 보임, patient 이름 있음",
           item and item["requestStatus"] == "booked" and item["patient"]["name"] == u["p2"].name, item)
+    check("connected 탭(D1): 진행 중 예약 요약 appointment",
+          item and item["appointment"] and item["appointment"]["appointmentId"] == appointment_id
+          and item["appointment"]["status"] == "booked", item)
 
     # ===== 4단계: booked 채팅은 예약 진료일(KST)까지 (결정-47) =====
     s, _ = await send("POST", f"/care-requests/{req3}/messages", {"content": "내일 뵐게요"}, who="p2")
@@ -532,6 +549,14 @@ async def run_stage5(send, u: dict, h: dict, appointment_id: int, winner: str, w
         s, d = await send("PUT", f"/doctor/appointments/{appointment_id}/status", {"status": st}, who=winner)
         ok = ok and s == 200 and d["status"] == st
     check("F-07 상태 변경: 진료 연결 예약은 담당 관계 없이도 completed까지", ok, (s, d))
+
+    # 예약이 끝나면(completed) 연결됨 탭에서 종료 탭으로 (12-09 결정 D1)
+    req3 = await scalar("select request_id from appointments where appointment_id = :a", a=appointment_id)
+    _, connected = await send("GET", "/doctor/care-requests?tab=connected", who=winner)
+    _, closed = await send("GET", "/doctor/care-requests?tab=closed", who=winner)
+    item = find_item(closed, req3)
+    check("D1: 예약 완료 -> connected 탭에서 빠지고 closed 탭, appointment.status completed",
+          find_item(connected, req3) is None and item and item["appointment"]["status"] == "completed", item)
 
     s, d = await send("GET", pending, who="p2")
     check("선택 대기(2-4): 완료 후 그 예약이 나옴", s == 200 and d and d["appointmentId"] == appointment_id
@@ -633,13 +658,106 @@ async def run_stage5(send, u: dict, h: dict, appointment_id: int, winner: str, w
     s, d = await send("POST", f"/doctor/care-requests/{req6}/respond", {"response": "available"}, who=winner)
     check("직접 요청: 담당 의사 available -> connected", s == 200 and d["requestStatus"] == "connected", d)
 
-    # 위기 확인도 같다
+    await run_flow_fix(send, u, h, direct, winner, req6)
+
+    # 위기 확인도 같다 (12-09 결정 D5: 연락은 그대로 + crisisGuide)
     await execute(
         "insert into care_relations (patient_id, doctor_id, started_at, created_at) values (:p, :d, now(), now())",
         p=u["p_crisis"].id, d=u["d1"].id)
     s, d = await send("POST", "/care-requests/direct", direct, who="p_crisis")
-    check("직접 요청: open high 위험 기록 -> crisis, 연락 0",
-          s == 201 and d["status"] == "crisis" and d["contactCount"] == 0, d)
+    check("직접 요청(D5): open high 위험 기록 -> contacting, crisisGuide true, 연락 1곳",
+          s == 201 and d["status"] == "contacting" and d["crisisGuide"] is True and d["contactCount"] == 1, d)
+
+
+def find_item(items, request_id):
+    return next((x for x in items or [] if x["requestId"] == request_id), None)
+
+
+# 12-09 결정 D1·D2·D6: req6 = p2 - winner 병원 connected (직접 요청), p2의 담당은 winner
+async def run_flow_fix(send, u: dict, h: dict, direct: dict, winner: str, req6: int) -> None:
+    day = (datetime.now(KST) + timedelta(days=2)).date()
+
+    def at(hour: int) -> str:
+        return datetime(day.year, day.month, day.day, hour, 0, tzinfo=KST).isoformat()
+
+    def add(hour: int) -> dict:
+        return {"patientId": u["p2"].id, "scheduledAt": at(hour)}
+
+    # ===== D6-b: connected 요청이 있으면 예약 추가 409 =====
+    s, _ = await send("POST", "/doctor/appointments", add(13), who=winner)
+    check("D6: 우리 병원과 connected 요청이 있는 담당 환자 예약 추가 -> 409", s == 409, s)
+
+    # ===== D6-a: 같은 환자의 다른 의사(d5) 예약과 겹침 =====
+    start = datetime.fromisoformat(at(10))
+    await execute(
+        "insert into appointments (patient_id, doctor_id, hospital_id, contact_method, scheduled_at, end_at, status, "
+        "kind, booking_source, created_at) values (:p, :d, :h, 'phone', :s, :e, 'booked', 'treatment', 'doctor', now())",
+        p=u["p2"].id, d=u["d5"].id, h=h["h5"].hospital_id, s=start, e=start + timedelta(minutes=30))
+    confirm = f"/doctor/care-requests/{req6}/appointment"
+    s, _ = await send("POST", confirm, {"scheduledAt": at(10), "contactMethod": "phone"}, who=winner)
+    check("D6: 요청 예약 확정, 같은 환자 다른 의사 예약과 겹침 -> 409", s == 409, s)
+    s, d = await send("POST", confirm, {"scheduledAt": at(11), "contactMethod": "phone"}, who=winner)
+    check("요청 예약 확정 (겹침 없음) -> 201", s == 201, (s, d))
+    req6_appointment = d["appointmentId"] if d else None
+
+    s, d = await send("POST", "/doctor/appointments", add(13), who=winner)
+    check("D6: 요청이 booked면 예약 추가 가능 -> 201", s == 201, (s, d))
+    extra_id = d["appointmentId"] if d else None
+    s, _ = await send("POST", "/doctor/appointments", add(10), who=winner)
+    check("D6: 예약 추가, 같은 환자 다른 의사 예약과 겹침 -> 409", s == 409, s)
+    s, _ = await send("PUT", f"/doctor/appointments/{extra_id}", {"scheduledAt": at(10)}, who=winner)
+    check("D6: 일정 변경, 같은 환자 다른 의사 예약과 겹침 -> 409", s == 409, s)
+
+    # ===== D1: 요청 예약을 취소하면 종료 탭 =====
+    s, _ = await send("POST", f"/doctor/appointments/{req6_appointment}/cancel", {}, who=winner)
+    _, connected = await send("GET", "/doctor/care-requests?tab=connected", who=winner)
+    _, closed = await send("GET", "/doctor/care-requests?tab=closed", who=winner)
+    item = find_item(closed, req6)
+    check("D1: 예약 취소 -> connected 탭에서 빠지고 closed 탭, appointment.status cancelled",
+          s == 200 and find_item(connected, req6) is None and item and item["appointment"]["status"] == "cancelled", item)
+
+    # ===== D2: 연결 후 24시간 안에 예약이 없으면 마감 =====
+    # 실제 DB의 다른 요청을 건드리지 않도록 now를 미래로 넘기지 않고, 테스트 요청의 responded_at을 과거로 옮긴다.
+    async def accepted_ago(request_id: int, ago: timedelta) -> None:
+        await execute(
+            "update request_contacts set responded_at = :t where request_id = :r and status = 'available'",
+            t=datetime.now(KST) - ago, r=request_id)
+
+    async def request_status(request_id: int) -> str:
+        return await scalar("select status from care_requests where request_id = :r", r=request_id)
+
+    await execute("update care_requests set status = 'booked' where request_id = :r", r=req6)  # booked는 마감 대상 아님
+    await accepted_ago(req6, timedelta(hours=25))
+    s, d = await send("POST", "/care-requests/direct", direct, who="p2")
+    req7 = d["requestId"]
+    await send("POST", f"/doctor/care-requests/{req7}/respond", {"response": "available"}, who=winner)
+
+    await accepted_ago(req7, timedelta(hours=23, minutes=59))
+    await run_expire_once(datetime.now(KST))
+    check("D2: 가능 응답 뒤 24시간 전 -> connected 그대로", await request_status(req7) == "connected", await request_status(req7))
+
+    await accepted_ago(req7, timedelta(hours=24, seconds=1))
+    result = await run_expire_once(datetime.now(KST))
+    titles = [t for (t,) in await rows(
+        "select title from notifications where user_id = :u and request_id = :r", u=u["p2"].id, r=req7)]
+    check("D2: 24시간 지남 -> expired, unbookedRequestCount >= 1, 환자 알림 1건",
+          await request_status(req7) == "expired" and result.unbooked_request_count >= 1
+          and titles.count("예약이 잡히지 않아 요청이 마감됐어요") == 1, (await request_status(req7), result, titles))
+    check("D2: booked 요청은 24시간 지나도 그대로", await request_status(req6) == "booked", await request_status(req6))
+
+    s, _ = await send("POST", "/doctor/appointments", add(15), who=winner)
+    check("D6: 요청이 expired면 예약 추가 가능 -> 201", s == 201, s)
+
+    # ===== D2: connected 요청을 환자가 취소하면 수락한 의사에게 알림 =====
+    s, d = await send("POST", "/care-requests/direct", direct, who="p2")
+    req8 = d["requestId"]
+    await send("POST", f"/doctor/care-requests/{req8}/respond", {"response": "available"}, who=winner)
+    s, _ = await send("POST", f"/care-requests/{req8}/cancel", who="p2")
+    notes = await rows(
+        "select user_id, content from notifications where request_id = :r and title = '환자가 진료 요청을 취소했어요'", r=req8)
+    check("D2: connected 취소 -> 수락한 의사에게 알림 1건 (요청 번호, 환자 이름 없음)",
+          s == 200 and [n[0] for n in notes] == [u[winner].id]
+          and f"R-{req8:06d}" in notes[0][1] and u["p2"].name not in notes[0][1], notes)
 
 
 async def main() -> int:
