@@ -1087,15 +1087,17 @@ class DoctorService:
         return self._to_appointment_detail(await self._get_my_appointment(doctor_id, appointment_id))
 
 
-    # 17. 환자별 예약 (월) + 변경·취소·노쇼 횟수 (임의 결정 D-28)
+    # 17. 환자별 예약 (월, 없으면 전체 12-09 결정 E1) + 변경·취소·노쇼 횟수 (임의 결정 D-28)
     async def get_patient_appointments(
         self, doctor_id: int, patient_id: int, month: str | None
     ) -> PatientAppointmentsResponseDTO:
         await self._ensure_in_charge(doctor_id, patient_id)
 
-        month = month or today_kst().strftime("%Y-%m")
-        first_day = date(*map(int, month.split("-")), 1)
-        start, end = kst_day_range(first_day)[0], kst_day_range(add_months(first_day, 1))[0]
+        # month가 없으면 전체 기간 (12-09 결정 E1)
+        start = end = None
+        if month:
+            first_day = date(*map(int, month.split("-")), 1)
+            start, end = kst_day_range(first_day)[0], kst_day_range(add_months(first_day, 1))[0]
 
         appointments = await self.repo.find_patient_appointments(doctor_id, patient_id, start, end)
         reschedule_count, cancel_count, no_show_count = await self.repo.count_patient_appointment_stats(doctor_id, patient_id)
