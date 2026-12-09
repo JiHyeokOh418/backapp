@@ -1,6 +1,6 @@
 from datetime import date, datetime
 from datetime import timedelta, timezone
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic import model_validator
 from app.enums.user_enum import UserGender
 from app.schema.common_schema import BaseDTO
@@ -54,6 +54,7 @@ class MyProfileResponseDTO(BaseDTO):
     name: str | None = None
     gender: UserGender | None = None
     birth_date: date | None = None
+    profile_image: str | None = None    #프로필 그림 키 (없으면 기본 그림)
     linked_doctors: list[LinkedDoctorResponseDTO] = []
     setting: UserSettingResponseDTO
     age: int | None = None 
@@ -64,6 +65,7 @@ class MyProfileResponseDTO(BaseDTO):
 # 프로필 카드 (마이페이지 메인 상단)
 class MypageProfileCardDTO(BaseDTO):
     nickname: str | None = None
+    profile_image: str | None = None    #프로필 그림 키 (없으면 기본 그림)
     today: date
     days_together: int
 
@@ -75,12 +77,14 @@ class MypageSummaryResponseDTO(BaseDTO):
     setting: UserSettingResponseDTO
 
 
-# 내 정보 수정 요청 (닉네임, 이름, 생년월일, 성별) - 보낸 값만 수정
+# 내 정보 수정 요청 (닉네임, 이름, 생년월일, 성별, 프로필 그림) - 보낸 값만 수정
+# - profile_image: 앱 그림 목록의 key (영문 소문자·숫자·-). null을 보내면 기본 그림으로 돌아간다
 class MyProfileUpdateDTO(BaseDTO):
     nickname: str | None = None
     name: str | None = None
     gender: UserGender | None = None
     birth_date: date | None = None
+    profile_image: str | None = Field(default=None, max_length=50, pattern=r"^[a-z0-9-]+$")
 
 # 닉네임: 앞뒤 공백을 지우고 2~10자인지 확인 (결정-07)
     @field_validator("nickname", mode="before")
