@@ -511,11 +511,11 @@ class NextAppointmentDTO(BaseDTO):
 # 환자별 예약 (월)
 class PatientAppointmentsResponseDTO(BaseDTO):
     patient: DoctorPatientBriefDTO
-    month: str
+    month: str | None = None   # 보낸 month, 안 보냈으면 null (12-09 결정 E1)
     reschedule_count: int    # 일정 변경 횟수 (전체 기간)
     cancel_count: int        # 취소 횟수 (전체 기간)
     no_show_count: int       # 노쇼 횟수 (전체 기간)
-    items: list[AppointmentDetailResponseDTO]  # 그 달 예약 (취소 포함, 시각순)
+    items: list[AppointmentDetailResponseDTO]  # month가 있으면 그 달, 없으면 전체 (취소 포함, 시각순, 12-09 결정 E1)
     next_appointment: NextAppointmentDTO | None = None  # 지금 이후 가장 이른 booked 예약 (대기 waiting 제외, month와 무관)
 
 
