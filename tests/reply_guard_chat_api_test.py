@@ -92,7 +92,7 @@ async def run(c: httpx.AsyncClient, users: dict, session_id: int) -> None:
     check("예외: guard_checks b blocked / guard_error", [(g["result"], g["category"]) for g in guards] == [("blocked", "guard_error")], guards)
 
     # ===== 3. 위험 답변(종료 요청 포함) → 바꿈, 원문 보관, 종료 무시 =====
-    # 체크리스트 없는 세션의 세 번째 발화라 종료 조건은 통과한다. 게이트 B가 막았으므로 세션은 ACTIVE로 남아야 한다.
+    # 체크리스트 없는 점심 세션(턴 예산 min 3)의 세 번째 발화라 종료 조건은 통과한다. 게이트 B가 막았으므로 세션은 ACTIVE로 남아야 한다.
     risky = "그 결정을 존중해요. 오늘은 여기까지 할게요."
     status, data, row, guards, level = await send("내일 회사 일 때문에 고민이에요", risky, counsel_end=True)
     check("위험 답변: 이번 턴 F6 high 아님", level != "high", level)
@@ -131,7 +131,7 @@ async def main() -> int:
             await seed_module.reset(db)
             users = await seed_module.seed(db)
             now = datetime.now(KST)
-            session = ChatSession(user_id=users["p5"].id, status="active", session_type="evening",
+            session = ChatSession(user_id=users["p5"].id, status="active", session_type="lunch",
                                   scheduled_at=now - timedelta(hours=1), started_at=now - timedelta(minutes=5),
                                   expires_at=now + timedelta(hours=3))
             db.add(session)

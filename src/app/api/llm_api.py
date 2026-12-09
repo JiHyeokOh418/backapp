@@ -9,6 +9,7 @@ from app.schema.llm_schema import (
     MainSessionResponseDTO,
     PastSessionResponseDTO,
     MessageListResponseDTO,
+    MessageResponseDTO,
     SendMessageResponseDTO,
 )
 from app.schema.common_schema import ApiResponseDTO
@@ -126,6 +127,31 @@ async def start_session(
         success=True,
         message="상담 세션 시작",
         data=session
+    )
+
+
+# 2-2. 세션 첫 인사 (AI가 먼저 말을 건다)
+# - start 직후, 또는 재접속했는데 대화가 비어 있을 때 호출한다. 응답이 올 때까지 입력 중 표시를 보여 준다.
+# - 여러 번 불러도 결과가 같다: 이미 AI 인사가 있으면 그것을, 사용자가 먼저 말했으면 data=null을 돌려준다.
+# - LLM이 실패해도 502를 내지 않고 세션 종류별 고정 인사를 저장해 돌려준다.
+@router.post(
+    "/sessions/{session_id}/opening",
+    summary="상담 세션 첫 인사",
+    response_model=ApiResponseDTO[MessageResponseDTO | None],
+    responses={403: AI_CONSENT_REQUIRED, 404: SESSION_NOT_FOUND, 409: NOT_ACTIVE, 429: RATE_LIMITED_RESPONSE},
+    dependencies=[Depends(CHAT_CONSENTS), Depends(CHAT_SESSION_LIMIT)]
+)
+async def create_opening(
+    session_id: int,
+    current_user: UserClaimDTO = Depends(get_current_user),
+    llm_service: LlmService = Depends(get_llm_service)
+):
+    message = await llm_service.create_opening(current_user.id, session_id)
+
+    return ApiResponseDTO(
+        success=True,
+        message="첫 인사 완료",
+        data=message
     )
 
 
