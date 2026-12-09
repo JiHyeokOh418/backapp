@@ -81,6 +81,18 @@ class CareRequestRepository:
         )
         return result.scalar_one_or_none()
 
+    # 여러 요청의 가장 최근 예약 {request_id: Appointment} (취소 포함, find_latest_request_appointment의 여러 건 버전)
+    async def find_latest_request_appointments(self, request_ids: list[int]) -> dict[int, Appointment]:
+        if not request_ids:
+            return {}
+        result = await self.db.execute(
+            select(Appointment)
+            .where(Appointment.request_id.in_(request_ids))
+            .distinct(Appointment.request_id)
+            .order_by(Appointment.request_id, Appointment.created_at.desc(), Appointment.appointment_id.desc())
+        )
+        return {a.request_id: a for a in result.scalars().all()}
+
     # 같은 환자의 요청 만들기를 줄 세운다 (트랜잭션이 끝나면 자동으로 풀림)
     # - "진행 중 요청 확인 -> 저장" 사이에 같은 환자의 다른 요청이 끼어들지 못하게 한다.
     # - 두 정수 키 버전(int4, int4)이라 patient_id를 int4 범위로 맞춘다.
@@ -284,7 +296,7 @@ class CareRequestRepository:
     # 내 병원의 요청 목록 (탭별)
     # - pending: 우리 연락이 sent + 요청이 contacting + 응답 기한(deadline 이후에 보낸 것)이 남음
     #   (스케줄러가 최대 10초 늦게 no_response로 바꾸므로 기한 지난 것은 여기서 먼저 뺀다)
-    # - connected: 요청이 우리 병원과 연결되었고 connected·booked
+    # - connected: 요청이 우리 병원과 연결되었고 connected, 또는 booked이면서 예약이 아직 진행 중 (12-09 결정 D1)
     # - closed: 그 밖 (declined, no_response, 다른 병원과 연결, 취소, 만료), closed_since 이후만 (임의 결정 D-55)
     # - 정렬: pending은 기한이 가까운 순(= sent_at 오래된 순), 나머지는 sent_at 최신순
     async def find_hospital_contacts(
@@ -295,9 +307,17 @@ class CareRequestRepository:
             CareRequest.status == CareRequestStatus.CONTACTING,
             RequestContact.sent_at > deadline,
         )
+        # 이 요청으로 잡은 예약 중 아직 진행 중인 것 (12-09 결정 D1)
+        has_active_appointment = exists().where(
+            Appointment.request_id == CareRequest.request_id,
+            Appointment.status.in_((AppointmentStatus.BOOKED, AppointmentStatus.WAITING, AppointmentStatus.IN_PROGRESS)),
+        )
         connected = and_(
             CareRequest.matched_hospital_id == hospital_id,
-            CareRequest.status.in_((CareRequestStatus.CONNECTED, CareRequestStatus.BOOKED)),
+            or_(
+                CareRequest.status == CareRequestStatus.CONNECTED,
+                and_(CareRequest.status == CareRequestStatus.BOOKED, has_active_appointment),
+            ),
         )
 
         stmt = self._contact_query().where(RequestContact.hospital_id == hospital_id)

@@ -321,8 +321,11 @@ class CareRequestService:
     # 연락 내역 ORM -> 병원 측 DTO
     # - 환자 이름·성별·생년월일·신규 여부는 우리 병원과 연결된 뒤(connected·booked)에만 (결정-41·50) (임의 결정 D-56)
     # - completed_ids: 우리 병원 진료 완료가 있는 환자 id (find_completed_patient_ids)
+    # - appointments: 요청별 가장 최근 예약 (find_latest_request_appointments), 연결 뒤에만 채운다 (12-09 결정 D1)
     @staticmethod
-    def _to_hospital_dto(contact: RequestContact, completed_ids: set[int]) -> HospitalCareRequestDTO:
+    def _to_hospital_dto(
+        contact: RequestContact, completed_ids: set[int], appointments: dict[int, Appointment]
+    ) -> HospitalCareRequestDTO:
         request = contact.request
         is_ours = (
             request.matched_hospital_id == contact.hospital_id
@@ -351,6 +354,10 @@ class CareRequestService:
             patient=patient,
             request_mode=request.request_mode,
             is_new_patient=request.patient_id not in completed_ids if is_ours else None,
+            appointment=(
+                CareRequestAppointmentSummaryDTO.model_validate(appointments[request.request_id])
+                if is_ours and request.request_id in appointments else None
+            ),
         )
 
     # GET /doctor/care-requests?tab=
@@ -365,7 +372,8 @@ class CareRequestService:
             closed_since=now - timedelta(days=CLOSED_TAB_DAYS),
         )
         completed_ids = await self.repo.find_completed_patient_ids(hospital_id, [c.request.patient_id for c in contacts])
-        return [self._to_hospital_dto(c, completed_ids) for c in contacts]
+        appointments = await self.repo.find_latest_request_appointments([c.request_id for c in contacts])
+        return [self._to_hospital_dto(c, completed_ids, appointments) for c in contacts]
 
     # POST /doctor/care-requests/{request_id}/respond (한 트랜잭션)
     # 1. 우리 병원 연락 내역이 없으면 404
@@ -423,7 +431,8 @@ class CareRequestService:
         await self.repo.create_notifications(notifications)  # 연락·요청 변경과 알림을 한 번에 commit
 
         completed_ids = await self.repo.find_completed_patient_ids(hospital_id, [request.patient_id])
-        return self._to_hospital_dto(await self.repo.find_hospital_contact(request_id, hospital_id), completed_ids)
+        # 연결 직후라 예약이 없다
+        return self._to_hospital_dto(await self.repo.find_hospital_contact(request_id, hospital_id), completed_ids, {})
 
     # ------------------------------------------------------------
     # 예약 채팅 (3단계, 연결-05, 화면-26)
