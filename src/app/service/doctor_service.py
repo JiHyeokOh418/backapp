@@ -1058,8 +1058,10 @@ class DoctorService:
 
 
     # 시간 확인: 끝이 시작보다 뒤, 시작이 지금보다 뒤(임의 결정 D-24), 다른 예약과 안 겹침(D-23)
+    # - 같은 환자의 다른 예약과도 안 겹침 (12-09 결정 D6)
     async def _check_time(
-        self, doctor_id: int, room_id: int | None, start: datetime, end: datetime, exclude_id: int | None = None
+        self, doctor_id: int, room_id: int | None, start: datetime, end: datetime, exclude_id: int | None = None,
+        patient_id: int | None = None
     ) -> None:
         if end <= start:
             raise HTTPException(
@@ -1073,7 +1075,7 @@ class DoctorService:
                 detail="지난 시각으로는 예약할 수 없습니다."
             )
 
-        if await self.repo.exists_overlap(doctor_id, room_id, start, end, exclude_id):
+        if await self.repo.exists_overlap(doctor_id, room_id, start, end, exclude_id, patient_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="같은 시간에 다른 예약이 있습니다."
@@ -1152,7 +1154,7 @@ class DoctorService:
 
         start = request.scheduled_at
         end = request.end_at or start + timedelta(minutes=DEFAULT_APPOINTMENT_MINUTES)
-        await self._check_time(doctor_id, request.room_id, start, end)
+        await self._check_time(doctor_id, request.room_id, start, end, patient_id=request.patient_id)
 
         visited = await self.repo.has_completed_visit(request.patient_id, profile.hospital_id)
         schedule_type, title = SCHEDULE_BY_KIND[request.kind]
@@ -1196,7 +1198,7 @@ class DoctorService:
         duration = (appointment.end_at - old_start) if appointment.end_at else timedelta(minutes=DEFAULT_APPOINTMENT_MINUTES)
         start = request.scheduled_at
         end = request.end_at or start + duration
-        await self._check_time(doctor_id, appointment.room_id, start, end, exclude_id=appointment_id)
+        await self._check_time(doctor_id, appointment.room_id, start, end, exclude_id=appointment_id, patient_id=appointment.patient_id)
 
         if not await self.repo.reschedule_appointment(appointment_id, doctor_id, old_start, start, end, request.reason):
             raise HTTPException(

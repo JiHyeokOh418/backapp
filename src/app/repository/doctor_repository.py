@@ -872,15 +872,20 @@ class DoctorRepository:
 
     # 31. 시간 겹침 확인 (임의 결정 D-23)
     # - 같은 의사 또는 같은 진료실의 다른 예약(취소·노쇼 제외)과 [start, end)가 겹치면 True
+    # - patient_id를 주면 같은 환자의 다른 예약(다른 의사 것 포함)도 본다 (12-09 결정 D6)
     # - 끝 시각이 없는 예약은 30분으로 본다.
     # ponytail: 확인과 저장 사이에 다른 요청이 끼어들 수 있다. 동시 예약이 잦으면 DB 배타 제약(EXCLUDE)으로 옮긴다.
     async def exists_overlap(
-        self, doctor_id: int, room_id: int | None, start: datetime, end: datetime, exclude_id: int | None = None
+        self, doctor_id: int, room_id: int | None, start: datetime, end: datetime, exclude_id: int | None = None,
+        patient_id: int | None = None
     ) -> bool:
         other_end = func.coalesce(Appointment.end_at, Appointment.scheduled_at + timedelta(minutes=30))
-        same_owner = Appointment.doctor_id == doctor_id if room_id is None else or_(
-            Appointment.doctor_id == doctor_id, Appointment.room_id == room_id
-        )
+        owners = [Appointment.doctor_id == doctor_id]
+        if room_id is not None:
+            owners.append(Appointment.room_id == room_id)
+        if patient_id is not None:
+            owners.append(Appointment.patient_id == patient_id)
+        same_owner = or_(*owners)
 
         query = (
             select(Appointment.appointment_id)

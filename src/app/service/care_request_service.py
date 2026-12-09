@@ -596,10 +596,10 @@ class CareRequestService:
                     detail="사용할 수 없는 진료실입니다."
                 )
 
-        # 시간 검증은 F-07 그대로: 끝 > 시작, 지난 시각 400, 같은 시간 내 예약·진료실 겹침 409 (결정-48)
+        # 시간 검증은 F-07 그대로: 끝 > 시작, 지난 시각 400, 같은 시간 내 예약·진료실·같은 환자 예약 겹침 409 (결정-48, 12-09 결정 D6)
         start = dto.scheduled_at
         end = dto.end_at or start + timedelta(minutes=DEFAULT_APPOINTMENT_MINUTES)
-        await self.doctor_service._check_time(doctor_id, dto.room_id, start, end)
+        await self.doctor_service._check_time(doctor_id, dto.room_id, start, end, patient_id=request.patient_id)
 
         visited = await self.doctor_repo.has_completed_visit(request.patient_id, hospital_id)
         schedule_type, title = SCHEDULE_BY_KIND[dto.kind]
