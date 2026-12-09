@@ -44,7 +44,7 @@ class ConnectedHospitalDTO(BaseDTO):
 
 # 진료 요청 응답 (환자용)
 # - 위험도·위험 기록은 어떤 필드로도 내려 주지 않는다. (공통-05)
-# - status가 crisis면 프론트는 위기 안내 화면을 띄운다. (위험도 문구 없이)
+# - crisis_guide가 True면 모바일이 상담전화(109·1577-0199) 안내를 띄운다. (위험도 문구 없이, 12-09 결정 D5)
 class CareRequestResponseDTO(BaseDTO):
     request_id: int
     request_type: CareRequestType
@@ -56,6 +56,7 @@ class CareRequestResponseDTO(BaseDTO):
     contact_count: int                          # 연락한 병원 수
     expires_at: KstDateTime | None              # 응답 기한 = 가장 늦게 보낸 연락의 sent_at + 제한 시간
     hospital: ConnectedHospitalDTO | None = None
+    crisis_guide: bool = False   # 진행 중 요청이고 확인 전 high 위험 기록이 있으면 True. 모바일이 상담전화 안내를 띄운다. 위험도 값은 내려 주지 않는다 (공통-05, 12-09 결정 D5)
 
 
 # 요청으로 확정된 예약 요약 (S7·S8)
@@ -103,6 +104,7 @@ class HospitalCareRequestDTO(BaseDTO):
     patient: DoctorPatientBriefDTO | None = None
     request_mode: CareRequestMode               # nearby: 근처 병원 / direct: 병원 지정
     is_new_patient: bool | None = None          # 연결 후에만: 우리 병원 진료 완료 0회면 True. 연결 전 null (결정-50)
+    appointment: CareRequestAppointmentSummaryDTO | None = None   # 우리 병원과 연결된 뒤에만: 이 요청으로 잡은 가장 최근 예약 (12-09 결정 D1)
 
 
 # 가능·불가 응답 (POST /doctor/care-requests/{request_id}/respond)
@@ -206,3 +208,4 @@ class CareRequestExpireRunResultDTO(BaseDTO):
     lock_acquired: bool          # 다른 워커가 실행 중이라 건너뛰었으면 False
     expired_contact_count: int   # 이번에 no_response로 바꾼 연락 수
     expired_request_count: int   # 이번에 expired로 바꾼 요청 수
+    unbooked_request_count: int  # 이번에 연결 후 예약 없이 expired로 바꾼 요청 수 (12-09 결정 D2)
