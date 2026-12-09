@@ -295,6 +295,8 @@ class CareRequestService:
         )
 
     # POST /care-requests/{request_id}/cancel
+    # - connected에서 취소하면 연결을 수락한 의사에게 알림 (12-09 결정 D2). contacting에서 취소하면 알림 없음
+    # - 알림에 환자 이름은 넣지 않는다 (잠금 화면 노출 방지)
     async def cancel_request(self, current_user: UserClaimDTO, request_id: int) -> CareRequestResponseDTO:
         self._ensure_patient(current_user)
 
@@ -306,11 +308,21 @@ class CareRequestService:
             )
 
         # 확인한 뒤 병원이 응답·만료되었을 수 있어서 UPDATE 조건으로 한 번 더 막는다.
+        # - UPDATE가 세션의 request.status도 cancelled로 바꾸므로 취소 전 상태를 먼저 담아 둔다.
+        was_connected = request.status == CareRequestStatus.CONNECTED
         if request.status not in ACTIVE_STATUSES or not await self.repo.cancel_request(request_id):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="취소할 수 없는 상태의 요청입니다."
             )
+
+        if was_connected:
+            doctor_id = await self.repo.find_accepted_doctor_id(request_id, request.matched_hospital_id)
+            if doctor_id is not None:
+                await self.repo.create_notifications([_build_notification(
+                    doctor_id, "환자가 진료 요청을 취소했어요",
+                    f"연결된 진료 요청(R-{request_id:06d})이 취소됐어요.", now_kst(), request_id
+                )])
 
         return self._to_response(await self.repo.find_request(request_id))
 
