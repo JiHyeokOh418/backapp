@@ -19,7 +19,8 @@ class MemoSummaryDTO(BaseDTO):
 
 # 메모 작성 요청
 class MemoCreateDTO(BaseDTO):
-    category: DoctorMemoCategory
+    # 화면에서 분류를 없앰(12-09). 안 보내면 clinic으로 저장. 컬럼은 ERD 유지용
+    category: DoctorMemoCategory = DoctorMemoCategory.CLINIC
     content: str = Field(max_length=1000)
     is_pinned: bool = False
 

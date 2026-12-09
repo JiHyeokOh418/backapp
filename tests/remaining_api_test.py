@@ -389,6 +389,8 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     check("메모: 두 번 삭제 -> 404", s == 404, s)
     s, _ = await call("PUT", "/doctor/memos/999999999", {"content": "x"}, cookies=A)
     check("메모: 없는 메모 수정 -> 404", s == 404, s)
+    s, d = await call("POST", base, {"content": "분류 없이 작성"}, cookies=A)
+    check("메모: 분류 없이 작성 201 -> category clinic", s == 201 and d["category"] == "clinic", d)
 
     # ================= 7. 의사 승인 · 관리자 =================
     async with AsyncSessionLocal() as db:

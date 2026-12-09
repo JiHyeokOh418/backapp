@@ -424,7 +424,8 @@ class DoctorService:
         day = day or today_kst()
         start, end = kst_day_range(day)
 
-        patients = await self.repo.find_care_patients(doctor_id, q.strip() if q else None)
+        profile = await self.repo.find_doctor_profile(doctor_id)
+        patients = await self.repo.find_care_patients(doctor_id, q.strip() if q else None, profile.hospital_id if profile else None)
         if not patients:
             return []
 
@@ -449,7 +450,6 @@ class DoctorService:
 
         # 차트번호(내 병원, 프로필 없으면 모두 null)·PHQ-9·진료 이력·7일 상담 수 (환자 id 목록으로 한 번씩)
         now = datetime.now(KST)
-        profile = await self.repo.find_doctor_profile(doctor_id)
         chart_nos = await self.repo.find_chart_nos(patient_ids, profile.hospital_id) if profile else {}
         phq9 = await self.repo.find_latest_phq9(patient_ids)
         visit_times = await self.repo.find_visit_times(doctor_id, patient_ids, now)

@@ -215,8 +215,8 @@ class DoctorRepository:
         return list(result.scalars().all())
 
 
-    # 6. 담당 환자 (이름 검색, 탈퇴 회원 제외)
-    async def find_care_patients(self, doctor_id: int, q: str | None) -> list[User]:
+    # 6. 담당 환자 (이름·내 병원 차트번호 검색, 탈퇴 회원 제외)
+    async def find_care_patients(self, doctor_id: int, q: str | None, hospital_id: int | None = None) -> list[User]:
         query = (
             select(User)
             .where(
@@ -225,8 +225,14 @@ class DoctorRepository:
             )
         )
 
+        # 이름 또는 내 병원 차트번호 (부분 일치). 다른 병원 차트번호로는 찾지 않는다
         if q:
-            query = query.where(User.name.ilike(f"%{q}%"))
+            conditions = [User.name.ilike(f"%{q}%")]
+            if hospital_id is not None:
+                conditions.append(User.id.in_(
+                    select(PatientChart.patient_id).where(PatientChart.hospital_id == hospital_id, PatientChart.chart_no.ilike(f"%{q}%"))
+                ))
+            query = query.where(or_(*conditions))
 
         result = await self.db.execute(query)
         return list(result.scalars().all())
