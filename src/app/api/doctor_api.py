@@ -578,7 +578,13 @@ async def get_patient_appointments(
         400: error_example("시간·진료실 오류", "지난 시각으로는 예약할 수 없습니다."),
         403: NOT_IN_CHARGE,
         404: error_example("의사 프로필 없음", "의사 프로필이 없습니다."),
-        409: error_example("시간 겹침", "같은 시간에 다른 예약이 있습니다.")
+        409: {
+            "description": "시간 겹침(같은 의사·진료실·환자) / 진료 요청이 연결된 환자 (12-09 결정 D6)",
+            "content": {"application/json": {"examples": {
+                "시간 겹침": {"value": {"detail": "같은 시간에 다른 예약이 있습니다."}},
+                "진료 요청 연결됨": {"value": {"detail": "진료 요청이 연결된 환자예요. 진료 요청 화면에서 예약을 확정해 주세요."}},
+            }}}
+        }
     }
 )
 async def create_appointment(
