@@ -554,14 +554,18 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     async with AsyncSessionLocal() as db:
         waiting_next = p5_appt(now + timedelta(hours=1), "waiting")
         booked_next = p5_appt(now + timedelta(days=2), "booked")
-        db.add_all([waiting_next, booked_next])
+        booked_later = p5_appt(now + timedelta(days=40), "booked")   # 이번 달이 아닌 예약
+        db.add_all([waiting_next, booked_next, booked_later])
         await db.commit()
-        next_ids = [waiting_next.appointment_id, booked_next.appointment_id]
+        next_ids = [waiting_next.appointment_id, booked_next.appointment_id, booked_later.appointment_id]
     try:
         s, d = await get(f"/doctor/patients/{p5.id}/appointments")
         nxt = (d or {}).get("nextAppointment") or {}
         check("환자별 예약: 다음 예약은 waiting이 더 일러도 booked 예약 (dDay 2)",
               s == 200 and nxt.get("appointmentId") == booked_next.appointment_id and nxt.get("dDay") == 2, (s, nxt))
+        ids = [x["appointmentId"] for x in (d or {}).get("items", [])]
+        check("환자별 예약(E1): month 없으면 전체 기간, 이번 달 아닌 예약 포함, month null",
+              s == 200 and booked_later.appointment_id in ids and d["month"] is None, (s, ids, d and d["month"]))
     finally:
         async with AsyncSessionLocal() as db:
             await db.execute(text("delete from appointments where appointment_id = any(:ids)"), {"ids": next_ids})
