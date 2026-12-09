@@ -61,6 +61,7 @@ class MypageService:
         return MypageSummaryResponseDTO(
             profile=MypageProfileCardDTO(
                 nickname=user.nickname,
+                profile_image=user.profile_image,
                 today=today,
                 days_together=days_together
             ),
@@ -107,6 +108,7 @@ class MypageService:
             name=user.name,
             gender=user.gender,
             birth_date=user.birth_date,
+            profile_image=user.profile_image,
             linked_doctors=linked_doctors,
             setting=await self._get_setting_dto(user_id),
             age=calc_age(user.birth_date, today),
@@ -115,7 +117,7 @@ class MypageService:
         )
 
 
-    # 내 정보 수정 (닉네임, 이름, 생년월일, 성별)
+    # 내 정보 수정 (닉네임, 이름, 생년월일, 성별, 프로필 그림)
     async def update_profile(self, user_id: int, dto: MyProfileUpdateDTO) -> MyProfileResponseDTO:
         # exclude_unset=True: 요청에 보내지 않은 컬럼은 제외
         # 닉네임, 이름은 null로 비울 수 없다.(users.name NOT NULL)
