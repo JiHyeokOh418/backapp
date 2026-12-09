@@ -59,7 +59,7 @@ CARE_REQUEST_MESSAGE_LIMIT = rate_limit("care_request_message", 30, 60)
 CREATE_MESSAGES = {
     CareRequestStatus.CONTACTING: "주변 병원에 연락했어요.",
     CareRequestStatus.EXPIRED: "주변에 연락 가능한 병원이 없어요.",
-    CareRequestStatus.CRISIS: "진료 요청을 접수했어요.",
+    CareRequestStatus.CRISIS: "진료 요청을 접수했어요.",   # 기존 행 호환용, 새로 만들지 않는다 (12-09 결정 D5)
 }
 
 
@@ -68,7 +68,7 @@ CREATE_MESSAGES = {
 # ============================================================
 
 # 1. 진료 요청 (연결-01·02): 반경 안 가까운 병원 최대 3곳에 연락
-# - status: contacting(병원 응답 대기) / expired(주변 병원 없음) / crisis(위기 안내 화면)
+# - status: contacting(병원 응답 대기) / expired(주변 병원 없음). crisisGuide=true면 상담전화 안내 (12-09 결정 D5)
 @router.post(
     "",
     summary="진료 요청",
