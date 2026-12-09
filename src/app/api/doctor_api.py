@@ -549,13 +549,13 @@ APPOINTMENT_NOT_FOUND = error_example("예약 없음", "예약이 존재하지 �
 # 17. 환자별 예약
 @router.get(
     "/patients/{patient_id}/appointments",
-    summary="환자별 예약 (월) + 변경·취소·노쇼 횟수",
+    summary="환자별 예약 (월, 없으면 전체) + 변경·취소·노쇼 횟수",
     response_model=ApiResponseDTO[PatientAppointmentsResponseDTO],
     responses={403: NOT_IN_CHARGE}
 )
 async def get_patient_appointments(
     patient_id: int,
-    month: str | None = Query(default=None, pattern=MONTH_PATTERN, description="YYYY-MM (없으면 이번 달)"),
+    month: str | None = Query(default=None, pattern=MONTH_PATTERN, description="YYYY-MM (없으면 전체 기간, 12-09 결정 E1)"),
     current_doctor: UserClaimDTO = Depends(get_current_doctor),
     doctor_service: DoctorService = Depends(get_doctor_service)
 ):
