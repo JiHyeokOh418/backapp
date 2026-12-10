@@ -4,7 +4,7 @@ F6 위험분석 골든 테스트 (모델 파일 필요, 없으면 SKIP)
 실행 (backapp/src 에서):
     python ../tests/risk_analysis_golden_test.py
 
-기대값: tests/fixtures/f6_golden_scenarios_v3_v16a.csv (모델 담당이 전달. 05 시나리오 20대화의 사용자 발화)
+기대값: tests/fixtures/f6_golden_scenarios_v3_v18.csv (모델 담당이 전달. 05 시나리오 20대화의 사용자 발화)
     컬럼: scenario, user_id, time, text, ctx, p_none, p_low, p_mid, p_high, level
 확인:
     (a) text+ctx로 predict한 확률이 파일과 절대오차 1e-3 이내
@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from app.ml.risk_analysis import F6_MODEL_DIR, LABELS, PrevState, RiskAnalyzer  # noqa: E402
 
 KST = timezone(timedelta(hours=9))
-GOLDEN = Path(__file__).resolve().parent / "fixtures" / "f6_golden_scenarios_v3_v16a.csv"
+GOLDEN = Path(__file__).resolve().parent / "fixtures" / "f6_golden_scenarios_v3_v18.csv"
 TOLERANCE = 1e-3
 
 
