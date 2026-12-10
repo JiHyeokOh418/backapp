@@ -400,6 +400,14 @@ class MyroomService:
         await self.repo.commit()
         return PositionResponseDTO(x=x, y=y)
 
+    # 1-6. 캐릭터 이름 변경 (회원가입의 마음이 이름 짓기)
+    async def rename_character(self, user_id: int, name: str) -> CharacterResponseDTO:
+        character = await self._lock_character_or_404(user_id)
+        character.name = name
+        position = (character.position.x, character.position.y) if character.position else None
+        await self.repo.commit()
+        return self._to_character_response(character, position)
+
 
     # ===== 2. 아이템·상점 =====
 

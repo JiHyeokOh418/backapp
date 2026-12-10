@@ -1,5 +1,5 @@
 from datetime import datetime
-from pydantic import Field
+from pydantic import Field, field_validator
 from app.schema.common_schema import BaseDTO
 from app.enums.item_enum import ItemCategory, ItemOwnershipType
 from app.enums.common_enum import Season
@@ -8,6 +8,8 @@ from app.enums.expression_enum import ExpressionCategory
 # 마이룸(캐릭터·가구 배치·아이템 가방·상점·도감) 요청/응답 DTO
 # 규칙: BaseDTO 상속, XxxCreateDTO / XxxUpdateDTO / XxxResponseDTO 이름 사용
 # 좌표·크기는 모두 바닥 영역 기준 비율(0.0~1.0), (x, y)는 바닥 상자의 좌측 상단
+
+CHARACTER_NAME_MAX_LENGTH = 8  # 캐릭터 이름 최대 글자 수 (앱 PET_NAME_MAX_LENGTH 와 같게)
 
 
 # ===== 요청 =====
@@ -22,6 +24,19 @@ class PlacementUpdateDTO(BaseDTO):
 class CharacterPositionUpdateDTO(BaseDTO):
     x: float = Field(ge=0, le=1)
     y: float = Field(ge=0, le=1)
+
+# 캐릭터 이름 변경 (회원가입의 마음이 이름 짓기): 앞뒤 공백을 지우고 1~8자인지 확인 (앱 입력 최대 8자)
+class CharacterNameUpdateDTO(BaseDTO):
+    name: str
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def check_name(cls, value):
+        if isinstance(value, str):
+            value = value.strip()
+            if not 1 <= len(value) <= CHARACTER_NAME_MAX_LENGTH:
+                raise ValueError(f"이름은 1~{CHARACTER_NAME_MAX_LENGTH}자로 입력해 주세요.")
+        return value
 
 # 아이템 구매 (UNIQUE 아이템은 1개만)
 class PurchaseCreateDTO(BaseDTO):
