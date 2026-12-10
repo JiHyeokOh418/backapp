@@ -5,6 +5,7 @@ from app.schema.common_schema import ApiResponseDTO
 from app.schema.myroom_schema import (
     PlacementUpdateDTO,
     CharacterPositionUpdateDTO,
+    CharacterNameUpdateDTO,
     PurchaseCreateDTO,
     ItemUseCreateDTO,
     PositionResponseDTO,
@@ -54,6 +55,21 @@ async def move_character(
 ):
     data = await service.move_character(current_user.id, body.x, body.y)
     return ApiResponseDTO(success=True, message="캐릭터 위치 변경 완료", data=data)
+
+
+# 캐릭터 이름 변경 (앞뒤 공백을 지우고 1~8자, 회원가입의 마음이 이름 짓기)
+@router.put(
+    "/character/name",
+    summary="캐릭터 이름 변경",
+    response_model=ApiResponseDTO[CharacterResponseDTO]
+)
+async def rename_character(
+    body: CharacterNameUpdateDTO,
+    current_user: UserClaimDTO = Depends(get_current_user),
+    service: MyroomService = Depends(get_myroom_service)
+):
+    data = await service.rename_character(current_user.id, body.name)
+    return ApiResponseDTO(success=True, message="캐릭터 이름 변경 완료", data=data)
 
 
 # 마이룸에 배치한 가구 목록
