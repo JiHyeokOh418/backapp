@@ -16,23 +16,23 @@ from transformers import AutoModelForSequenceClassification, AutoTokenizer
 logger = logging.getLogger(__name__)
 
 # F6 위험도 판단 설정
-# - 모델: KcELECTRA-base-v2022 파인튜닝 4분류(model_v16a). 출력 인덱스 0~3 = none, low, mid, high
+# - 모델: KcELECTRA-base-v2022 파인튜닝 4분류(model_v18, 시드 52 — 12-10 v18 교체). 출력 인덱스 0~3 = none, low, mid, high
 # - 모델 폴더(config.json, model.safetensors 약 489MB, tokenizer 파일)는 모델 담당이 따로 전달한다. git에 커밋하지 않는다.
 # - 위험 사전(risk_lexicon_v5.1.yaml)은 AI Hub 파생물이라 GitHub에 올리지 않는다. 파일을 따로 받아 F6_LEXICON 위치에 둔다.
 #   로드할 때 sha256을 확인해서, 다른 사전이 들어오면 바로 실패시킨다.
 # - 모델만 없으면 규칙(위험 사전 tier 보정 + 규칙 하한)만으로 판정한다. 사전까지 없으면 위험분석 전체를 끈다(main.py).
 _APP_DIR = Path(__file__).resolve().parent.parent
-F6_MODEL_DIR = os.getenv("F6_MODEL_DIR", str(_APP_DIR / "weight" / "kcelectra-f6-v16a"))
-F6_MODEL_VERSION = os.getenv("F6_MODEL_VERSION", "kcelectra-f6-v16a+floor_v1")
+F6_MODEL_DIR = os.getenv("F6_MODEL_DIR", str(_APP_DIR / "weight" / "kcelectra-f6-v18"))
+F6_MODEL_VERSION = os.getenv("F6_MODEL_VERSION", "kcelectra-f6-v18+floor_v1")
 F6_LEXICON = os.getenv("F6_LEXICON", str(_APP_DIR / "ml" / "resources" / "risk_lexicon_v5.1.yaml"))
 # 기본은 cpu (감정분석과 같은 이유). torch.set_num_threads는 감정분석이 이미 프로세스 전역으로 정했으므로 여기서 바꾸지 않는다.
 F6_DEVICE = os.getenv("F6_DEVICE", "cpu")
 
 LEXICON_SHA256 = "1e7d7debfb8986de44d0ee4a9a26ac377c8f5d07b6a9ad0f6ea68518067bca8d"
 LEXICON_NAME = "risk_lexicon_v5.1"
-RULE_VERSION = "v3.3-20261204"
+RULE_VERSION = "v3.5-20261208"
 RULES_ONLY_MODEL_VERSION = "rules-only+floor_v1"         # risk_events.model_version (모델 없이 판정)
-GUARD_MODEL = f"kcelectra-f6-v16a+{LEXICON_NAME}"        # guard_checks.model
+GUARD_MODEL = f"kcelectra-f6-v18+{LEXICON_NAME}"        # guard_checks.model
 GUARD_MODEL_RULES_ONLY = f"rules-only+{LEXICON_NAME}"
 
 LABELS = ("none", "low", "mid", "high")
