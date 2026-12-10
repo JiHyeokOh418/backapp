@@ -17,6 +17,7 @@ from app.models.chat_session_model import ChatSession
 from app.models.message_model import Message
 from app.models.emotion_record_model import EmotionRecord
 from app.models.user_setting_model import UserSetting
+from app.models.diary_model import Diary
 from app.models.emotion_analysis_model import EmotionAnalysis
 from app.models.session_checklist_model import SessionChecklist
 from app.models.appointment_change_model import AppointmentChange
@@ -400,6 +401,27 @@ class DoctorRepository:
 
         result = await self.db.execute(query)
         return [(session, risk) for session, risk in result.all()]
+
+
+    # 13-1. 환자 마음 일기 (삭제 안 한 것, 최신 날짜순, 페이지)
+    async def find_diaries(self, patient_id: int, offset: int, limit: int) -> list[Diary]:
+        query = (
+            select(Diary)
+            .where(Diary.user_id == patient_id, Diary.deleted_at.is_(None))
+            .order_by(Diary.diary_date.desc(), Diary.diary_id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+
+        result = await self.db.execute(query)
+        return list(result.scalars().all())
+
+    # 13-2. 환자 마음 일기 개수 (삭제 안 한 것)
+    async def count_diaries(self, patient_id: int) -> int:
+        query = select(func.count(Diary.diary_id)).where(Diary.user_id == patient_id, Diary.deleted_at.is_(None))
+
+        result = await self.db.execute(query)
+        return result.scalar_one()
 
 
     # 14. 실제로 시작된 상담 세션 개수 (팝업 목록 totalCount)

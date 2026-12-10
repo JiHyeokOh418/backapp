@@ -26,7 +26,8 @@ CONSENT_POLICIES: dict[ConsentType, dict] = {
     ConsentType.PRIVACY_COLLECTION: {"title": "개인정보 수집·이용", "is_sensitive": False, "version": "2026-11-27"},
     ConsentType.HEALTH_INFO: {"title": "건강정보 수집·이용", "is_sensitive": True, "version": "2026-11-27"},
     ConsentType.MEDICAL_STAFF_SHARING: {
-        "title": "의료진 제공 (위기 신호 발생 시 담당 의료진 알림 포함)", "is_sensitive": True, "version": "2026-11-27"
+        "title": "의료진 제공 (마음 일기 내용 포함, 위기 신호 발생 시 담당 의료진 알림 포함)",
+        "is_sensitive": True, "version": "2026-12-10"
     },
     ConsentType.AI_ANALYSIS: {"title": "AI 분석 (일기·상담 대화)", "is_sensitive": True, "version": "2026-11-27"},
     ConsentType.AGE_14_OVER: {"title": "만 14세 이상 확인", "is_sensitive": False, "version": "2026-11-27"},

@@ -43,7 +43,7 @@ from app.models.appointment_model import Appointment
 from app.enums.appointment_followup_enum import AppointmentFollowupChoice
 from app.models.request_message_model import RequestMessage
 from app.repository.doctor_repository import DoctorRepository, get_doctor_repository
-from app.service.doctor_service import DoctorService, SCHEDULE_BY_KIND, DEFAULT_APPOINTMENT_MINUTES
+from app.service.doctor_service import DoctorService, get_doctor_service, SCHEDULE_BY_KIND, DEFAULT_APPOINTMENT_MINUTES
 from app.enums.appointment_enum import AppointmentStatus, AppointmentVisitType, AppointmentBookingSource
 from app.util.date_util import now_kst, KST
 from app.util.geo_util import haversine_km, bounding_box
@@ -144,12 +144,12 @@ def _unbooked_notification(patient_id: int, request_id: int, now: datetime) -> d
 
 class CareRequestService:
 
-    # doctor_repo: 예약 확정(4단계)에서 F-07의 예약 생성·시간 검증을 그대로 쓰기 위해 받는다.
-    # - 두 레포지토리는 같은 요청 안에서 get_postgresql_db 세션 1개를 같이 쓴다 (FastAPI Depends 캐시).
-    def __init__(self, repo: CareRequestRepository, doctor_repo: DoctorRepository):
+    # doctor_repo·doctor_service: 예약 확정(4단계)에서 F-07의 예약 생성·시간 검증을 그대로 쓰기 위해 받는다.
+    # - 레포지토리들은 같은 요청 안에서 get_postgresql_db 세션 1개를 같이 쓴다 (FastAPI Depends 캐시).
+    def __init__(self, repo: CareRequestRepository, doctor_repo: DoctorRepository, doctor_service: DoctorService):
         self.repo = repo
         self.doctor_repo = doctor_repo
-        self.doctor_service = DoctorService(doctor_repo)
+        self.doctor_service = doctor_service
 
     @staticmethod
     def _ensure_patient(current_user: UserClaimDTO) -> None:
@@ -860,5 +860,6 @@ async def run_care_request_expire_loop(
 def get_care_request_service(
     repo: CareRequestRepository = Depends(get_care_request_repository),
     doctor_repo: DoctorRepository = Depends(get_doctor_repository),
+    doctor_service: DoctorService = Depends(get_doctor_service),
 ):
-    return CareRequestService(repo, doctor_repo)
+    return CareRequestService(repo, doctor_repo, doctor_service)

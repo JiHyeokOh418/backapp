@@ -197,6 +197,15 @@ class ChatRecordResponseDTO(BaseDTO):
     has_risk: bool                     # 이 세션 대화에서 위험 감지가 있었는지
 
 
+# 8-1. 환자 마음 일기 1건 (환자가 의료진 제공에 동의했을 때만, 모든 일기)
+class DoctorDiaryResponseDTO(BaseDTO):
+    diary_id: int
+    diary_date: KstDateTime            # 일기 날짜 (한국 시간 자정)
+    content: str
+    created_at: KstDateTime
+    updated_at: KstDateTime | None = None   # 고친 적이 없으면 null
+
+
 # ===== F-06 AI 상담 내역 팝업 (Figma: Doctor_detailCounsil) =====
 # - 세션 목록은 PageResponseDTO[ChatRecordResponseDTO]를 그대로 쓴다.
 
