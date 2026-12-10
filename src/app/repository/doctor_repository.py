@@ -16,6 +16,7 @@ from app.models.assessment_result_model import AssessmentResult
 from app.models.chat_session_model import ChatSession
 from app.models.message_model import Message
 from app.models.emotion_record_model import EmotionRecord
+from app.models.user_setting_model import UserSetting
 from app.models.emotion_analysis_model import EmotionAnalysis
 from app.models.session_checklist_model import SessionChecklist
 from app.models.appointment_change_model import AppointmentChange
@@ -617,11 +618,14 @@ class DoctorRepository:
     # ===== F-04 감정 그래프 팝업 =====
 
     # 의사에게 보여 줄 감정 기록 조건: 그 환자, 의사에게 공유함(is_shared), 삭제 안 함
+    # - 환자가 설정에서 '마음 리포트 공유'(share_report)를 끄면 기록별 공유와 상관없이 모두 숨긴다.
+    #   다시 켜면 기록별 공유 상태 그대로 보인다. 설정이 없으면 공유 (mood_record_service 기본값과 같게)
     @staticmethod
     def _shared_emotion_records(patient_id: int, start: date, end: date) -> tuple:
         return (
             EmotionRecord.user_id == patient_id,
             EmotionRecord.is_shared.is_(True),
+            ~exists().where(UserSetting.user_id == patient_id, UserSetting.share_report.is_(False)),
             EmotionRecord.deleted_at.is_(None),
             EmotionRecord.record_date >= start,
             EmotionRecord.record_date < end

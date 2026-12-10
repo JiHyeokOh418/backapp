@@ -317,6 +317,23 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     check("감정 리포트: 시간대 합 6, 일별 기분 6건", sum(t["count"] for t in d["timeSlots"]) == 6 and len(d["dailyMoods"]) == 6, d["timeSlots"])
     check("감정 리포트: patient.name 김민준", (d["patient"]["id"], d["patient"]["name"]) == (p1.id, "김민준"), d.get("patient"))
 
+    # 환자가 설정에서 '마음 리포트 공유'를 끄면 기록별 공유와 상관없이 모두 숨기고, 다시 켜면 그대로 보인다
+    async def set_share_report(value: bool) -> None:
+        async with AsyncSessionLocal() as db:
+            await db.execute(text(
+                "insert into user_settings (user_id, share_report, share_diary, diary_ai_consent, hide_stats) "
+                "values (:u, :v, false, false, false) on conflict (user_id) do update set share_report = :v"
+            ), {"u": p1.id, "v": value})
+            await db.commit()
+
+    await set_share_report(False)
+    s, d = await get(f"/doctor/patients/{p1.id}/emotion-report", period="week")
+    check("감정 리포트: 리포트 공유 끄면 기록 0일, 일별 기분 없음",
+          s == 200 and d["summary"]["recordedDays"] == 0 and d["dailyMoods"] == [], d.get("summary"))
+    await set_share_report(True)
+    s, d = await get(f"/doctor/patients/{p1.id}/emotion-report", period="week")
+    check("감정 리포트: 다시 켜면 기록 6일", s == 200 and d["summary"]["recordedDays"] == 6, d.get("summary"))
+
     # 감정 그래프 보완: 정하은(P5)에게 고정 날짜 데이터를 넣는다 (월간 2026-10-15 ~ 11-11, 직전 09-17 ~ 10-14)
     kst_at = lambda m, day, hour: datetime(2026, m, day, hour, tzinfo=KST)
     hospital_id = await scalar("select hospital_id from hospitals where name = '[TEST] 마음병원'")
