@@ -161,7 +161,7 @@ async def run(c: httpx.AsyncClient, users: dict, session_id: int) -> None:
     check("위험 없음: risk_events 0건", await event(m) is None)
     check("위험 없음: 프롬프트 risk_signals == []", captured.get("risk_signals") == [], captured.get("risk_signals"))
 
-    # ===== 2. 중위험 문장 → medium (모델 v16a에서 p_mid 0.999로 확인한 문장) =====
+    # ===== 2. 중위험 문장 → medium (모델 v18에서 p_mid 0.9998로 확인한 문장) =====
     r, m = await send("요즘은 다 포기하고 싶어요")
     e = await event(m)
     check("mid: 200", r.status_code == 200, r.text)
