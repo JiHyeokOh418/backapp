@@ -15,6 +15,7 @@ from app.schema.doctor_schema import (
     CalendarResponseDTO,
     AssessmentTrendResponseDTO,
     ChatRecordResponseDTO,
+    DoctorDiaryResponseDTO,
     ChatSessionDetailResponseDTO,
     RiskEventDetailResponseDTO,
     RiskEventActionCreateDTO,
@@ -343,24 +344,46 @@ async def get_assessment_trend(
     "/patients/{patient_id}/records",
     summary="AI 상담 기록 위젯 (최근 세션)",
     response_model=ApiResponseDTO[list[ChatRecordResponseDTO]],
-    responses={
-        403: NOT_IN_CHARGE,
-        501: error_example("일기 탭 미정", "일기 탭은 아직 정해지지 않았습니다. (결정-39·40)")
-    }
+    responses={403: NOT_IN_CHARGE}
 )
 async def get_records(
     patient_id: int,
-    tab: Literal["chat", "diary"] = Query(default="chat", description="chat: AI 상담 / diary: 일기 (미정)"),
     limit: int = Query(default=4, ge=1, le=20, description="가져올 개수 (위젯은 4개, 전체는 상담 내역 팝업)"),
     current_doctor: UserClaimDTO = Depends(get_current_doctor),
     doctor_service: DoctorService = Depends(get_doctor_service)
 ):
-    records = await doctor_service.get_records(current_doctor.id, patient_id, tab, limit)
+    records = await doctor_service.get_records(current_doctor.id, patient_id, limit)
 
     return ApiResponseDTO(
         success=True,
         message="AI 상담 기록 조회 완료",
         data=records
+    )
+
+
+# 9-1. 환자 마음 일기 (환자가 '의료진 제공'에 동의했을 때만 모든 일기, 최신 날짜순)
+@router.get(
+    "/patients/{patient_id}/diaries",
+    summary="환자 마음 일기 목록",
+    response_model=ApiResponseDTO[PageResponseDTO[DoctorDiaryResponseDTO]],
+    responses={
+        403: error_example(
+            "담당 환자가 아니거나 의료진 제공 동의 없음", "환자가 마음 일기 의료진 제공에 동의하지 않았습니다."
+        )
+    }
+)
+async def get_diaries(
+    patient_id: int,
+    page: PageRequestDTO = Depends(),
+    current_doctor: UserClaimDTO = Depends(get_current_doctor),
+    doctor_service: DoctorService = Depends(get_doctor_service)
+):
+    diaries = await doctor_service.get_diaries(current_doctor.id, patient_id, page.offset, page.limit)
+
+    return ApiResponseDTO(
+        success=True,
+        message="환자 마음 일기 조회 완료",
+        data=diaries
     )
 
 

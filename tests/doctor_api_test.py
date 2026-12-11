@@ -32,6 +32,8 @@ from app.models.appointment_model import Appointment  # noqa: E402
 from app.models.assessment_result_model import AssessmentResult  # noqa: E402
 from app.models.risk_event_model import RiskEvent  # noqa: E402
 from app.models.patient_chart_model import PatientChart  # noqa: E402
+from app.service.consent_service import CONSENT_POLICIES  # noqa: E402
+from app.enums.consent_enum import ConsentType  # noqa: E402
 import seed_doctor_test_data as seed_module  # noqa: E402
 from app.dependencie import rate_limit_dependency  # noqa: E402
 
@@ -97,6 +99,7 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
         ("다른 의사 환자(P4) 경과 그래프", f"/doctor/patients/{p4.id}/assessments"),
         ("담당 끝난 환자(P3) 상담 기록", f"/doctor/patients/{p3.id}/records"),
         ("다른 의사 환자(P4) 감정 리포트", f"/doctor/patients/{p4.id}/emotion-report"),
+        ("다른 의사 환자(P4) 마음 일기", f"/doctor/patients/{p4.id}/diaries"),
         ("다른 의사 환자(P4) 예약", f"/doctor/patients/{p4.id}/appointments"),
     ]:
         s, _ = await get(path)
@@ -153,9 +156,35 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     s, d = await get(f"/doctor/patients/{p1.id}/records")
     check("AI 상담 기록: 시작된 세션 2개, 최신 상담 hasRisk", s == 200 and len(d) == 2 and d[0]["hasRisk"] is True
           and d[0]["sessionType"] == "counseling" and d[0]["preview"] and d[1]["sessionType"] == "intake", d)
-    s, _ = await get(f"/doctor/patients/{p1.id}/records", tab="diary")
-    check("AI 상담 기록: 일기 탭 -> 501", s == 501, s)
     counsel_id = d[0]["id"]
+
+    # ===== 환자 마음 일기 (의료진 제공 동의가 있을 때만 모든 일기) =====
+    s, dd = await get(f"/doctor/patients/{p1.id}/diaries")
+    check("마음 일기: 지운 일기 빼고 2개, 최신 날짜순",
+          s == 200 and dd["totalCount"] == 2 and [i["content"] for i in dd["items"]][1] == "잠을 잘 못 잤다."
+          and dd["items"][0]["diaryDate"] > dd["items"][1]["diaryDate"], dd)
+    s, dd = await get(f"/doctor/patients/{p1.id}/diaries", limit=1)
+    check("마음 일기: limit 1 -> 1개, totalPages 2", s == 200 and len(dd["items"]) == 1 and dd["totalPages"] == 2, dd)
+
+    # 동의 행을 직접 넣는다 (API로 철회하면 담당 관계가 끝나서 동의만 따로 확인할 수 없다)
+    async def add_staff_consent(version: str, agreed: bool) -> None:
+        async with AsyncSessionLocal() as db:
+            await db.execute(text(
+                "insert into user_consents (user_id, consent_type, version, agreed, created_at) "
+                "values (:u, 'medical_staff_sharing', :v, :a, now())"
+            ), {"u": p1.id, "v": version, "a": agreed})
+            await db.commit()
+
+    staff_version = CONSENT_POLICIES[ConsentType.MEDICAL_STAFF_SHARING]["version"]
+    await add_staff_consent(staff_version, False)
+    s, _ = await get(f"/doctor/patients/{p1.id}/diaries")
+    check("마음 일기: 의료진 제공 철회 -> 403", s == 403, s)
+    await add_staff_consent("2026-11-27", True)
+    s, _ = await get(f"/doctor/patients/{p1.id}/diaries")
+    check("마음 일기: 일기 내용이 없던 이전 버전 동의 -> 403", s == 403, s)
+    await add_staff_consent(staff_version, True)
+    s, _ = await get(f"/doctor/patients/{p1.id}/diaries")
+    check("마음 일기: 현재 버전에 다시 동의 -> 200", s == 200, s)
 
     # ===== F-06 상담 내역 =====
     s, d = await get(f"/doctor/patients/{p1.id}/chat-sessions", limit=1)
@@ -316,6 +345,23 @@ async def run(c: httpx.AsyncClient, users: dict) -> None:
     check("감정 리포트: 키워드 불안2·피곤2 먼저", [(k["keyword"], k["count"]) for k in d["keywords"][:2]] in ([("불안", 2), ("피곤", 2)], [("피곤", 2), ("불안", 2)]), d["keywords"])
     check("감정 리포트: 시간대 합 6, 일별 기분 6건", sum(t["count"] for t in d["timeSlots"]) == 6 and len(d["dailyMoods"]) == 6, d["timeSlots"])
     check("감정 리포트: patient.name 김민준", (d["patient"]["id"], d["patient"]["name"]) == (p1.id, "김민준"), d.get("patient"))
+
+    # 환자가 설정에서 '마음 리포트 공유'를 끄면 기록별 공유와 상관없이 모두 숨기고, 다시 켜면 그대로 보인다
+    async def set_share_report(value: bool) -> None:
+        async with AsyncSessionLocal() as db:
+            await db.execute(text(
+                "insert into user_settings (user_id, share_report, share_diary, diary_ai_consent, hide_stats) "
+                "values (:u, :v, false, false, false) on conflict (user_id) do update set share_report = :v"
+            ), {"u": p1.id, "v": value})
+            await db.commit()
+
+    await set_share_report(False)
+    s, d = await get(f"/doctor/patients/{p1.id}/emotion-report", period="week")
+    check("감정 리포트: 리포트 공유 끄면 기록 0일, 일별 기분 없음",
+          s == 200 and d["summary"]["recordedDays"] == 0 and d["dailyMoods"] == [], d.get("summary"))
+    await set_share_report(True)
+    s, d = await get(f"/doctor/patients/{p1.id}/emotion-report", period="week")
+    check("감정 리포트: 다시 켜면 기록 6일", s == 200 and d["summary"]["recordedDays"] == 6, d.get("summary"))
 
     # 감정 그래프 보완: 정하은(P5)에게 고정 날짜 데이터를 넣는다 (월간 2026-10-15 ~ 11-11, 직전 09-17 ~ 10-14)
     kst_at = lambda m, day, hour: datetime(2026, m, day, hour, tzinfo=KST)

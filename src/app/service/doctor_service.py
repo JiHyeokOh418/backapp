@@ -3,6 +3,8 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 from fastapi import Depends, HTTPException, status
 from app.repository.doctor_repository import DoctorRepository, get_doctor_repository
+from app.service.consent_service import ConsentService, get_consent_service
+from app.enums.consent_enum import ConsentType
 from app.enums.appointment_enum import AppointmentStatus, AppointmentKind, AppointmentVisitType, AppointmentBookingSource
 from app.enums.schedule_enum import ScheduleType
 from app.enums.risk_event_enum import RiskEventLevel, RiskEventStatus
@@ -64,6 +66,7 @@ from app.schema.doctor_schema import (
     AppointmentRescheduleDTO,
     AppointmentCancelDTO,
     AppointmentStatusUpdateDTO,
+    DoctorDiaryResponseDTO,
 )
 from app.schema.common_schema import PageResponseDTO
 from app.util.date_util import kst_day_range, today_kst, add_months
@@ -209,8 +212,9 @@ def input_type_of(messages: list[Message]) -> SessionInputType | None:
 # 트랜잭션 관리
 class DoctorService:
 
-    def __init__(self, repo: DoctorRepository):
+    def __init__(self, repo: DoctorRepository, consent_service: ConsentService):
         self.repo = repo
+        self.consent_service = consent_service
 
 
     # 담당 환자인지 확인 (보안-02, 공통-04) - 아니면 403
@@ -603,21 +607,35 @@ class DoctorService:
         )
 
 
-    # 9. AI 상담 기록 위젯 (의사-04·05)
-    # - 임의 결정 D-04 (결정-39·40 미정): ERD에 일기 열람 동의를 저장할 곳이 없어 일기 탭은 열지 않는다(501).
-    async def get_records(
-        self, doctor_id: int, patient_id: int, tab: Literal["chat", "diary"], limit: int
-    ) -> list[ChatRecordResponseDTO]:
+    # 9. AI 상담 기록 위젯 (의사-04·05). 일기는 9-1 환자 마음 일기에서 따로 본다.
+    async def get_records(self, doctor_id: int, patient_id: int, limit: int) -> list[ChatRecordResponseDTO]:
         await self._ensure_in_charge(doctor_id, patient_id)
-
-        if tab == "diary":
-            raise HTTPException(
-                status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                detail="일기 탭은 아직 정해지지 않았습니다. (결정-39·40)"
-            )
 
         sessions = await self.repo.find_chat_sessions(patient_id, limit)
         return [self._to_chat_record(session, has_risk) for session, has_risk in sessions]
+
+    # 9-1. 환자 마음 일기 (최신 날짜순, 페이지)
+    # - 환자가 지금 버전의 '의료진 제공'(마음 일기 내용 포함)에 동의했을 때만 모든 일기를 보여 준다. 아니면 403
+    async def get_diaries(
+        self, doctor_id: int, patient_id: int, offset: int, limit: int
+    ) -> PageResponseDTO[DoctorDiaryResponseDTO]:
+        await self._ensure_in_charge(doctor_id, patient_id)
+        if not await self.consent_service.has_consents(patient_id, ConsentType.MEDICAL_STAFF_SHARING):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="환자가 마음 일기 의료진 제공에 동의하지 않았습니다."
+            )
+
+        diaries = await self.repo.find_diaries(patient_id, offset, limit)
+        total_count = await self.repo.count_diaries(patient_id)
+
+        return PageResponseDTO(
+            total_count=total_count,
+            total_pages=(total_count + limit - 1) // limit,
+            offset=offset,
+            limit=limit,
+            items=[DoctorDiaryResponseDTO.model_validate(diary) for diary in diaries]
+        )
 
 
     # ===== F-06 AI 상담 내역 팝업 (의사-04·05) =====
@@ -1270,5 +1288,8 @@ class DoctorService:
 
 
 # 레포지토리 주입 팩토리 함수
-def get_doctor_service(repo: DoctorRepository = Depends(get_doctor_repository)):
-    return DoctorService(repo)
+def get_doctor_service(
+    repo: DoctorRepository = Depends(get_doctor_repository),
+    consent_service: ConsentService = Depends(get_consent_service)
+):
+    return DoctorService(repo, consent_service)

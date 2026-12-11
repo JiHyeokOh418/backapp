@@ -16,6 +16,8 @@ from app.models.assessment_result_model import AssessmentResult
 from app.models.chat_session_model import ChatSession
 from app.models.message_model import Message
 from app.models.emotion_record_model import EmotionRecord
+from app.models.user_setting_model import UserSetting
+from app.models.diary_model import Diary
 from app.models.emotion_analysis_model import EmotionAnalysis
 from app.models.session_checklist_model import SessionChecklist
 from app.models.appointment_change_model import AppointmentChange
@@ -401,6 +403,27 @@ class DoctorRepository:
         return [(session, risk) for session, risk in result.all()]
 
 
+    # 13-1. 환자 마음 일기 (삭제 안 한 것, 최신 날짜순, 페이지)
+    async def find_diaries(self, patient_id: int, offset: int, limit: int) -> list[Diary]:
+        query = (
+            select(Diary)
+            .where(Diary.user_id == patient_id, Diary.deleted_at.is_(None))
+            .order_by(Diary.diary_date.desc(), Diary.diary_id.desc())
+            .offset(offset)
+            .limit(limit)
+        )
+
+        result = await self.db.execute(query)
+        return list(result.scalars().all())
+
+    # 13-2. 환자 마음 일기 개수 (삭제 안 한 것)
+    async def count_diaries(self, patient_id: int) -> int:
+        query = select(func.count(Diary.diary_id)).where(Diary.user_id == patient_id, Diary.deleted_at.is_(None))
+
+        result = await self.db.execute(query)
+        return result.scalar_one()
+
+
     # 14. 실제로 시작된 상담 세션 개수 (팝업 목록 totalCount)
     async def count_chat_sessions(self, patient_id: int) -> int:
         query = (
@@ -617,11 +640,14 @@ class DoctorRepository:
     # ===== F-04 감정 그래프 팝업 =====
 
     # 의사에게 보여 줄 감정 기록 조건: 그 환자, 의사에게 공유함(is_shared), 삭제 안 함
+    # - 환자가 설정에서 '마음 리포트 공유'(share_report)를 끄면 기록별 공유와 상관없이 모두 숨긴다.
+    #   다시 켜면 기록별 공유 상태 그대로 보인다. 설정이 없으면 공유 (mood_record_service 기본값과 같게)
     @staticmethod
     def _shared_emotion_records(patient_id: int, start: date, end: date) -> tuple:
         return (
             EmotionRecord.user_id == patient_id,
             EmotionRecord.is_shared.is_(True),
+            ~exists().where(UserSetting.user_id == patient_id, UserSetting.share_report.is_(False)),
             EmotionRecord.deleted_at.is_(None),
             EmotionRecord.record_date >= start,
             EmotionRecord.record_date < end
